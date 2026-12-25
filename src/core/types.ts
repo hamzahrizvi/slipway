@@ -314,6 +314,8 @@ export interface Evidence {
   sweepRecovered: { provider: Provider; eventId: string; at: Date }[];
   /** Jobs whose worker stopped renewing its lease. */
   expiredLeases: { jobId: string; at: Date }[];
+  /** Providers the engine has stopped calling because several calls in a row failed. */
+  openCircuits: Provider[];
 }
 
 export interface Finding {
@@ -419,8 +421,10 @@ export interface World {
   hubspot: HubSpotSim;
   faults: FaultLayer;
   engine: SyncEngine;
-  /** One scheduler step: deliver due webhooks through the fault layer to the receiver, then run one job. Resolves false when there was nothing to do at the current time. */
+  /** One scheduler step: deliver due webhooks through the fault layer to the receiver, then run one job (or, under worker_crash, lose one). Resolves false when there was nothing to do at the current time. */
   step(): Promise<boolean>;
   /** Keep stepping, sweeping and ticking, advancing the clock where needed, until the queue is empty and a sweep finds nothing. */
   settle(): Promise<void>;
+  /** End a fault and do what the customer would do to put it right: reconnect, or restore the field. */
+  cure(faultId: FaultId): Promise<void>;
 }

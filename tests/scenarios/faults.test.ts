@@ -3,11 +3,7 @@ import { FAULT_TRUTH } from '../../src/core/types.ts';
 import type { FaultId, World } from '../../src/core/types.ts';
 import { createManualClock } from '../../src/lab/clock.ts';
 import { checkWorld } from '../../src/lab/oracle.ts';
-import { createWorld, DRIFT_PROPERTY, WEBHOOK_EVENTS } from '../../src/lab/world.ts';
-import { createHubSpotClient } from '../../src/providers/hubspot.ts';
-import { createStripeClient } from '../../src/providers/stripe.ts';
-import { claim } from '../../src/queue/jobs.ts';
-import { LEASE_MS } from '../../src/sync/engine.ts';
+import { createWorld } from '../../src/lab/world.ts';
 import { createTestDb } from '../helpers/db.ts';
 import type { TestDb } from '../helpers/db.ts';
 
@@ -56,28 +52,8 @@ async function scenario(fault: FaultId | null) {
   pay(later[0]!.id);
   pay(first[2]!.id);
   edit(first[3]!.id);
-  if (fault === 'worker_crash') {
-    // Deliver, then a worker takes a job and dies with it.
-    for (const d of s.dueDeliveries()) s.reportDelivery(d.deliveryId, (await w.engine.receiveWebhook(w.tenantId, 'stripe', d.request)).status);
-    expect(await claim(db.sql, 'crashed-worker', clock.now())).not.toBeNull();
-    clock.advance(LEASE_MS + 1_000);
-    await w.engine.tick();
-  }
   await drain(w);
-  if (fault) w.faults.clear(fault);
-
-  // The cures that are the customer's to apply.
-  if (fault === 'bad_signature') {
-    // The simulator does not show a rotated secret, so the customer registers the endpoint again.
-    const endpoint = await createStripeClient({ transport: w.stripe.handle, apiKey: s.apiKey(), clock, onAttempt: () => {} })
-      .createWebhookEndpoint('https://slipway.test/webhooks/stripe', WEBHOOK_EVENTS);
-    await w.engine.reconnect(w.tenantId, 'stripe', { webhookSecret: endpoint.secret });
-  }
-  if (fault === 'auth_expired') await w.engine.reconnect(w.tenantId, 'hubspot', { token: w.hubspot.admin.issueToken() });
-  if (fault === 'schema_drift') {
-    await createHubSpotClient({ transport: w.hubspot.handle, token: w.hubspot.admin.issueToken(), clock, onAttempt: () => {} })
-      .createProperty(DRIFT_PROPERTY.objectType, { name: DRIFT_PROPERTY.name, label: 'Deal Name', type: 'string', fieldType: 'text', groupName: 'dealinformation' });
-  }
+  if (fault) await w.cure(fault);
   await w.settle();
 
   const incidents = await db.admin<{ cause: string; side: string }[]>`select cause, side from incidents where tenant_id = ${w.tenantId}`;

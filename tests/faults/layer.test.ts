@@ -91,7 +91,14 @@ describe('stripe webhook faults', () => {
     expect(layer.releaseHeld('stripe')).toEqual([]);
     layer.inbound('stripe', evt(3, 'cus_1'));
     expect(layer.releaseHeld('stripe').map(idOf)).toEqual(['evt_3', 'evt_2', 'evt_1']);
-    // Cleared with one event still held: it is let go as a plain late delivery, not lost.
+    // It has hit a record, so it is over: the next event is not held.
+    expect(layer.truth()[0]!.endedAt).not.toBeNull();
+    expect(layer.inbound('stripe', evt(4, 'cus_3')).map(idOf)).toEqual(['evt_4']);
+  });
+
+  it('out_of_order cleared with one event still held lets it go as a plain late delivery', () => {
+    const { layer } = setup();
+    layer.inject('out_of_order');
     layer.inbound('stripe', evt(4, 'cus_3'));
     expect(layer.releaseHeld('stripe')).toEqual([]);
     layer.clear('out_of_order');

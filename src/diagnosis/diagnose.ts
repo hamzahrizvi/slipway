@@ -69,7 +69,9 @@ export function diagnose(evidence: Evidence): Finding[] {
     // ponytail: a run of timeouts after an earlier success in the same window stays AMBIGUOUS_TIMEOUT, because
     // parallel jobs that each lose one answer look the same; telling them apart needs per-job evidence.
     const ok = attempts.filter((a) => a.errorClass === null).length;
-    const outage = down >= OUTAGE_AT || (ok === 0 && down + timeouts >= OUTAGE_AT);
+    // An open circuit means the failures in a row were already counted, perhaps over several windows.
+    const open = evidence.openCircuits.includes(provider) && down > 0;
+    const outage = open || down >= OUTAGE_AT || (ok === 0 && down + timeouts >= OUTAGE_AT);
     add('PROVIDER_OUTAGE', 'provider', provider, 'incident', outage ? down + timeouts : 0,
       `${n(down + timeouts, 'call')} to ${name} failed with a server error, a connection error or a timeout.`,
       `Nothing to do: jobs are held and will resume when a probe call to ${name} succeeds.`);

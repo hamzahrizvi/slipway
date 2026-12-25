@@ -11,8 +11,8 @@ import type {
   StripeSimAdmin,
 } from '../core/types.ts';
 
-/** mulberry32: the layer's only source of randomness, so a seed replays exactly. */
-function seeded(seed: number): () => number {
+/** mulberry32: the lab's only source of randomness, so a seed replays exactly. */
+export function seeded(seed: number): () => number {
   let a = seed >>> 0;
   return () => {
     a = (a + 0x6d2b79f5) >>> 0;
@@ -57,6 +57,12 @@ export function createFaultLayer(opts: {
   let serial = 0;
   /** Writes already answered with a timeout once; their retry passes through. */
   const timedOut = new Set<string>();
+
+  const end = (faultId: FaultId) => {
+    if (!active.delete(faultId)) return;
+    const open = log.findLast((g) => g.faultId === faultId);
+    if (open) open.endedAt = opts.clock.now();
+  };
 
   return {
     outbound(provider, next) {
@@ -108,6 +114,7 @@ export function createFaultLayer(opts: {
       if (active.has('out_of_order')) {
         const ids = held.map(recordOf).filter((id) => id !== undefined);
         if (new Set(ids).size === ids.length) return [];
+        end('out_of_order'); // it has hit a record: later events are not held
       }
       const out = held.reverse();
       held = [];
@@ -127,11 +134,7 @@ export function createFaultLayer(opts: {
 
     // Clearing never undoes a provider-side change (rotated secret, revoked token, archived property):
     // those are cured by the customer, not by the lab.
-    clear(faultId) {
-      if (!active.delete(faultId)) return;
-      const open = log.findLast((g) => g.faultId === faultId);
-      if (open) open.endedAt = opts.clock.now();
-    },
+    clear: end,
 
     truth: () => log.map((g) => ({ ...g })),
   };

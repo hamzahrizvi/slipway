@@ -11,6 +11,7 @@ const evidence = (part: Partial<Evidence>): Evidence => ({
   outOfOrderEvents: [],
   sweepRecovered: [],
   expiredLeases: [],
+  openCircuits: [],
   ...part,
 });
 
@@ -119,6 +120,16 @@ const cases: [string, Partial<Evidence>, Partial<Finding>[]][] = [
     'a crashed worker',
     { expiredLeases: [{ jobId: 'job_1', at }] },
     [{ cause: 'WORKER_CRASH', side: 'platform', provider: null, severity: 'incident', evidenceCount: 1 }],
+  ],
+  [
+    'one server error is an outage once the circuit is open',
+    { attempts: [attempt('server'), attempt(null)], openCircuits: ['hubspot'] },
+    [{ cause: 'PROVIDER_OUTAGE', provider: 'hubspot', severity: 'incident', evidenceCount: 1 }],
+  ],
+  [
+    'an open circuit with only timeouts and a success stays an ambiguous timeout',
+    { attempts: [attempt('timeout'), attempt(null)], openCircuits: ['hubspot'] },
+    [{ cause: 'AMBIGUOUS_TIMEOUT', provider: 'hubspot', severity: 'incident', evidenceCount: 1 }],
   ],
   [
     'three causes at once',

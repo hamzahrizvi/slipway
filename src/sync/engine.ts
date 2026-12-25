@@ -19,6 +19,9 @@ export const LEASE_MS = 60_000;
 const CIRCUIT_AT = 3; // failures in a row before the circuit opens
 const PROBE_EVERY_MS = 15_000;
 const FLOW_RETRY_MS = 60_000;
+/** An event younger than this may still be on its way as a webhook, so the sweep does not call it missed yet. */
+export const SWEEP_GRACE_MS = 30_000;
+const TIMEOUT_VERDICT_MS = 60_000;
 
 export interface EngineDeps {
   sql: Sql;
@@ -108,6 +111,16 @@ export async function provisionTenant(
   return tenantId;
 }
 
+/**
+ * Nothing but timeouts from a provider can be an outage or answers lost on the way back. The next answer
+ * tells which, so diagnosis waits for one, but not for ever.
+ */
+function undecided(attempts: Attempt[], provider: Provider, now: Date): boolean {
+  const mine = attempts.filter((a) => a.provider === provider);
+  return mine.length > 0 && mine.every((a) => a.errorClass === 'timeout')
+    && mine.every((a) => now.getTime() - a.at.getTime() < TIMEOUT_VERDICT_MS);
+}
+
 /** Which job an event asks for. Events are hints: the handler fetches the object itself. */
 function targetOf(event: StripeEvent): { kind: string; key: string } | null {
   const obj = event.data.object as { id?: string; payment_intent?: string | null };
@@ -126,10 +139,12 @@ async function storeEvent(
   const target = targetOf(event);
   const created = new Date(event.created * 1000);
   // Only a webhook can arrive late; the sweep lists events in whatever order it likes.
+  // Stripe's timestamps are whole seconds, so within one second only a "created" can be told to be late.
   const late = disposition === 'accepted' && target
     ? (await tx`
         select 1 from inbox_events
-        where provider = 'stripe' and object_key = ${target.key} and event_created > ${created} limit 1`).length > 0
+        where provider = 'stripe' and object_key = ${target.key}
+          and (event_created > ${created} or ${event.type === 'customer.created'}) and event_id <> ${event.id} limit 1`).length > 0
     : false;
   const [row] = await tx<{ fresh: boolean }[]>`
     insert into inbox_events (tenant_id, provider, event_id, event_type, event_created, disposition, reason,
@@ -338,13 +353,12 @@ export function createSyncEngine(deps: EngineDeps): SyncEngine {
         if (!page.has_more || page.data.length === 0) break;
         after = page.data.at(-1)!.id;
       }
-      if (events.length === 0) return 0;
       const now = clock.now();
-      // ponytail: no grace period. An event whose webhook is still on its way is recovered here and its
-      // delivery then counts as a duplicate. Skip events younger than a minute if that noise shows up.
+      const settled = events.filter((e) => now.getTime() - e.created * 1000 >= SWEEP_GRACE_MS);
+      if (settled.length === 0) return 0;
       return withTenant(sql, tenantId, async (tx) => {
         let recovered = 0;
-        for (const event of events.reverse()) {
+        for (const event of settled.reverse()) {
           if ((await tx`select 1 from inbox_events where provider = 'stripe' and event_id = ${event.id}`).length) continue;
           // A delivery we turned away is the signature problem again, not a webhook that never came.
           const rejected = await tx`
@@ -352,7 +366,7 @@ export function createSyncEngine(deps: EngineDeps): SyncEngine {
           await storeEvent(tx, tenantId, event, JSON.stringify(event), 'recovered', rejected.length ? 'was_rejected' : null, now);
           recovered++;
         }
-        await tx`update connections set sweep_checkpoint = ${Math.max(...events.map((e) => e.created))} where provider = 'stripe'`;
+        await tx`update connections set sweep_checkpoint = ${Math.max(...settled.map((e) => e.created))} where provider = 'stripe'`;
         return recovered;
       });
     },
@@ -365,10 +379,14 @@ export function createSyncEngine(deps: EngineDeps): SyncEngine {
           ? await tx<{ id: string; tenant_id: string }[]>`select id, tenant_id from jobs where id = any(${reaped}::uuid[])`
           : [];
         const tenants = await tx<{ id: string }[]>`select id from tenants`;
+        const paused = await tx<{ tenant_id: string; provider: Provider }[]>`
+          select tenant_id, provider from connections where status = 'paused_outage'`;
         for (const { id } of tenants) {
-          const attempts = await tx<Attempt[]>`
-            update attempts set diagnosed = true where tenant_id = ${id} and not diagnosed
-            returning provider, route, status, error_class as "errorClass", code, latency_ms as "latencyMs", at`;
+          const unread = await tx<(Attempt & { id: string })[]>`
+            select id, provider, route, status, error_class as "errorClass", code, latency_ms as "latencyMs", at
+            from attempts where tenant_id = ${id} and not diagnosed`;
+          const attempts = unread.filter((a) => !undecided(unread, a.provider, now));
+          await tx`update attempts set diagnosed = true where id = any(${attempts.map((a) => a.id)}::bigint[])`;
           const inbox = await tx<{
             provider: Provider; event_id: string | null; disposition: string; reason: string | null;
             out_of_order: boolean; received_at: Date; dupes: number; diagnosed: boolean;
@@ -383,7 +401,7 @@ export function createSyncEngine(deps: EngineDeps): SyncEngine {
           const fresh = inbox.filter((r) => !r.diagnosed);
           const seen = (r: (typeof inbox)[number]) => ({ provider: r.provider, eventId: r.event_id ?? '', at: r.received_at });
           const evidence: Evidence = {
-            attempts: [...attempts],
+            attempts,
             webhookRejections: fresh.filter((r) => r.disposition === 'rejected').map((r) => ({
               provider: r.provider, reason: (r.reason ?? 'malformed') as Evidence['webhookRejections'][number]['reason'], at: r.received_at,
             })),
@@ -391,6 +409,7 @@ export function createSyncEngine(deps: EngineDeps): SyncEngine {
             outOfOrderEvents: fresh.filter((r) => r.out_of_order).map(seen),
             sweepRecovered: fresh.filter((r) => r.disposition === 'recovered' && !r.reason).map(seen),
             expiredLeases: crashed.filter((j) => j.tenant_id === id).map((j) => ({ jobId: j.id, at: now })),
+            openCircuits: paused.filter((c) => c.tenant_id === id).map((c) => c.provider),
           };
           const findings = diagnose(evidence);
           for (const f of findings) {

@@ -36,24 +36,20 @@ jobs:
           node-version: 24
           cache: npm
 
-      # The scoring script arrives in a later stage; until then this workflow does nothing.
-      - id: script
-        run: |
-          node -e "console.log('present=' + Boolean(require('./package.json').scripts?.['score:nightly']))" >> "$GITHUB_OUTPUT"
+      - run: npm ci
 
-      - if: steps.script.outputs.present == 'true'
-        run: npm ci
-
-      - if: steps.script.outputs.present == 'true'
-        # pipefail: without it the step takes the exit code of tee and goes green when the script fails.
-        run: |
+      # pipefail: without it the step takes the exit code of tee and goes green when the script fails.
+      - run: |
           set -o pipefail
           npm run score:nightly 2>&1 | tee score-nightly.log
 
-      # ponytail: uploads what the script printed. If it starts writing result files, add their path here.
-      - if: always() && steps.script.outputs.present == 'true'
+      # ponytail: the run's result file is kept as an artifact, not committed. To show nightly runs on the
+      # public Score page, commit score/history (needs contents: write) or store the runs in the database.
+      - if: always()
         uses: actions/upload-artifact@v4
         with:
           name: score-nightly-${{ github.run_id }}
-          path: score-nightly.log
+          path: |
+            score-nightly.log
+            score/history/*.json
           if-no-files-found: warn

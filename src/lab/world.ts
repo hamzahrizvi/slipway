@@ -1,12 +1,14 @@
 // Lab code: one simulated customer. Both simulators, the fault layer and the engine wired together.
-import type { Clock, Provider, World } from '../core/types.ts';
+import type { Clock, FaultId, Provider, World } from '../core/types.ts';
 import { withTenant } from '../db/pool.ts';
 import type { Sql } from '../db/pool.ts';
 import { createFaultLayer } from '../faults/layer.ts';
+import { createHubSpotClient } from '../providers/hubspot.ts';
 import { createStripeClient } from '../providers/stripe.ts';
+import { claim } from '../queue/jobs.ts';
 import { createHubSpotSim } from '../sim/hubspot.ts';
 import { createStripeSim } from '../sim/stripe.ts';
-import { createSyncEngine, provisionTenant } from '../sync/engine.ts';
+import { createSyncEngine, provisionTenant, SWEEP_GRACE_MS } from '../sync/engine.ts';
 import type { ManualClock } from './clock.ts';
 
 export const WEBHOOK_EVENTS = [
@@ -19,13 +21,14 @@ export async function createWorld(opts: { sql: Sql; clock: Clock; seed: number; 
   const { sql, clock, seed } = opts;
   const stripe = createStripeSim({ clock, seed });
   const hubspot = createHubSpotSim({ clock, seed });
-  const token = hubspot.admin.issueToken();
+  let token = hubspot.admin.issueToken();
   const faults = createFaultLayer({
     clock, seed, stripe: stripe.admin, hubspot: hubspot.admin, hubspotToken: () => token, driftProperty: DRIFT_PROPERTY,
   });
-  const endpoint = await createStripeClient({
-    transport: stripe.handle, apiKey: stripe.admin.apiKey(), clock, onAttempt: () => {},
-  }).createWebhookEndpoint('https://slipway.test/webhooks/stripe', WEBHOOK_EVENTS);
+  const registerEndpoint = () =>
+    createStripeClient({ transport: stripe.handle, apiKey: stripe.admin.apiKey(), clock, onAttempt: () => {} })
+      .createWebhookEndpoint('https://slipway.test/webhooks/stripe', WEBHOOK_EVENTS);
+  let endpoint = await registerEndpoint();
 
   let s = seed >>> 0;
   const deps = {
@@ -60,21 +63,53 @@ export async function createWorld(opts: { sql: Sql; clock: Clock; seed: number; 
       did = true;
       await engine.receiveWebhook(tenantId, 'stripe', req);
     }
+    if (faults.truth().some((t) => t.faultId === 'worker_crash' && t.endedAt === null)) {
+      // A worker takes a job and dies with it. One crash per injection, so the fault ends here.
+      if (!(await claim(sql, 'crashed-worker', clock.now()))) return did;
+      faults.clear('worker_crash');
+      return true;
+    }
     return (await engine.runOnce('world')) || did;
   }
 
   async function settle(): Promise<void> {
+    let quietMs = 0; // the sweep leaves young events alone, so rest means quiet for longer than its grace period
     for (let round = 0; round < 300; round++) {
       for (let i = 0; i < 2000 && (await step()); i++);
       const recovered = await engine.sweep(tenantId);
       await engine.tick();
       const [row] = await withTenant(sql, tenantId, (tx) =>
         tx<{ n: number }[]>`select count(*)::int as n from jobs where state in ('ready', 'running')`);
-      if (row!.n === 0 && recovered === 0) return;
+      quietMs = row!.n === 0 && recovered === 0 ? quietMs + 5_000 : 0;
+      if (quietMs > SWEEP_GRACE_MS + 5_000) return;
       advance?.(5_000);
     }
     throw new Error('world did not settle in 300 rounds');
   }
 
-  return { tenantId, stripe, hubspot, faults, engine, step, settle };
+  async function cure(faultId: FaultId): Promise<void> {
+    faults.clear(faultId);
+    if (faultId === 'bad_signature') {
+      // Stripe shows a secret only when an endpoint is made, so the customer replaces the endpoint.
+      const old = endpoint.id;
+      endpoint = await registerEndpoint();
+      await stripe.handle({
+        method: 'DELETE', url: `https://api.stripe.com/v1/webhook_endpoints/${old}`,
+        headers: { authorization: `Bearer ${stripe.admin.apiKey()}` },
+      });
+      await engine.reconnect(tenantId, 'stripe', { webhookSecret: endpoint.secret });
+    }
+    if (faultId === 'auth_expired') {
+      token = hubspot.admin.issueToken();
+      await engine.reconnect(tenantId, 'hubspot', { token });
+    }
+    if (faultId === 'schema_drift') {
+      const { objectType, name } = DRIFT_PROPERTY;
+      if (hubspot.admin.snapshot().properties[objectType].some((p) => p.name === name)) return;
+      await createHubSpotClient({ transport: hubspot.handle, token, clock, onAttempt: () => {} })
+        .createProperty(objectType, { name, label: 'Deal Name', type: 'string', fieldType: 'text', groupName: 'dealinformation' });
+    }
+  }
+
+  return { tenantId, stripe, hubspot, faults, engine, step, settle, cure };
 }

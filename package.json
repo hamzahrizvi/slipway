@@ -11,6 +11,8 @@
     "check": "tsc --noEmit && vitest run",
     "dev:web": "vite",
     "build:web": "vite build",
+    "score": "node src/score/cli.ts",
+    "score:nightly": "node src/score/cli.ts --faults 500 --record",
     "db:start": "node src/db/embedded.ts start",
     "db:stop": "node src/db/embedded.ts stop",
     "db:migrate": "node src/db/migrate.ts"
