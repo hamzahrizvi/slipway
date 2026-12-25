@@ -1,0 +1,398 @@
+// Shared contracts. Every module codes against these. Change deliberately, never in passing.
+
+export type Provider = 'stripe' | 'hubspot';
+export type TenantId = string; // uuid
+
+// ---------- time and network: always injected, so seeded runs repeat exactly ----------
+
+export interface Clock {
+  now(): Date;
+  sleep(ms: number): Promise<void>;
+}
+
+export interface HttpRequest {
+  method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
+  /** Absolute URL, e.g. https://api.stripe.com/v1/customers/cus_1 */
+  url: string;
+  /** Header names are lower-case. */
+  headers: Record<string, string>;
+  body?: string;
+}
+
+export interface HttpResponse {
+  status: number;
+  /** Header names are lower-case. */
+  headers: Record<string, string>;
+  body: string;
+}
+
+/** The only way product code reaches a provider. Throws TransportError when no response arrives. */
+export type Transport = (req: HttpRequest, opts?: { timeoutMs?: number }) => Promise<HttpResponse>;
+
+export class TransportError extends Error {
+  kind: 'timeout' | 'connection';
+  constructor(kind: 'timeout' | 'connection', message?: string) {
+    super(message ?? kind);
+    this.name = 'TransportError';
+    this.kind = kind;
+  }
+}
+
+// ---------- provider errors and the evidence trail ----------
+
+export type ErrorClass =
+  | 'auth' // 401, or 403 for a missing permission
+  | 'rate_limit' // 429
+  | 'server' // 5xx
+  | 'timeout' // no response in time; the call may still have succeeded
+  | 'connection' // could not connect
+  | 'validation' // 400 or 422: our request is wrong for this account, e.g. a property no longer exists
+  | 'not_found' // 404
+  | 'conflict' // 409
+  | 'unknown';
+
+export class ProviderError extends Error {
+  provider: Provider;
+  /** null when no response arrived. */
+  status: number | null;
+  errorClass: ErrorClass;
+  /** The provider's own code, e.g. PROPERTY_DOESNT_EXIST or resource_missing. */
+  code: string | null;
+  retryAfterMs: number | null;
+  /** Parsed response body, if any. Never contains our credentials. */
+  detail: unknown;
+  constructor(init: {
+    provider: Provider;
+    status: number | null;
+    errorClass: ErrorClass;
+    code?: string | null;
+    retryAfterMs?: number | null;
+    detail?: unknown;
+    message?: string;
+  }) {
+    super(init.message ?? `${init.provider} ${init.errorClass}${init.code ? ` ${init.code}` : ''}`);
+    this.name = 'ProviderError';
+    this.provider = init.provider;
+    this.status = init.status;
+    this.errorClass = init.errorClass;
+    this.code = init.code ?? null;
+    this.retryAfterMs = init.retryAfterMs ?? null;
+    this.detail = init.detail;
+  }
+}
+
+/** One outbound call, recorded whether it worked or not. Diagnosis reads these. */
+export interface Attempt {
+  provider: Provider;
+  /** Templated, never with ids in it: "GET /v1/customers/:id". */
+  route: string;
+  status: number | null;
+  errorClass: ErrorClass | null;
+  code: string | null;
+  latencyMs: number;
+  at: Date;
+}
+
+export type AttemptSink = (a: Attempt) => void | Promise<void>;
+
+// ---------- Stripe: the subset we use ----------
+
+export interface StripeAddress {
+  line1: string | null;
+  line2: string | null;
+  city: string | null;
+  state: string | null;
+  postal_code: string | null;
+  country: string | null;
+}
+
+export interface StripeCustomer {
+  id: string; // cus_...
+  object: 'customer';
+  email: string | null;
+  name: string | null;
+  phone: string | null;
+  address: StripeAddress | null;
+  metadata: Record<string, string>;
+  created: number; // unix seconds
+  /** Present and true only on a deleted customer. */
+  deleted?: true;
+}
+
+export interface StripePaymentIntent {
+  id: string; // pi_...
+  object: 'payment_intent';
+  amount: number; // smallest currency unit
+  amount_received: number;
+  currency: string; // lower-case ISO code
+  status: 'succeeded' | 'processing' | 'requires_payment_method' | 'canceled';
+  customer: string | null;
+  description: string | null;
+  latest_charge: string | null; // ch_...
+  metadata: Record<string, string>;
+  created: number;
+}
+
+export interface StripeCharge {
+  id: string; // ch_...
+  object: 'charge';
+  amount: number;
+  amount_refunded: number;
+  refunded: boolean;
+  currency: string;
+  payment_intent: string | null;
+  customer: string | null;
+  created: number;
+}
+
+export interface StripeEvent {
+  id: string; // evt_...
+  object: 'event';
+  type: string; // customer.created | customer.updated | customer.deleted | payment_intent.succeeded | charge.refunded
+  created: number;
+  livemode: false;
+  data: { object: Record<string, unknown> };
+}
+
+export interface StripeList<T> {
+  object: 'list';
+  data: T[];
+  has_more: boolean;
+}
+
+export interface StripeClient {
+  getAccount(): Promise<{ id: string }>;
+  /** A deleted customer comes back with `deleted: true`, not as an error. */
+  getCustomer(id: string): Promise<StripeCustomer>;
+  getPaymentIntent(id: string): Promise<StripePaymentIntent>;
+  getCharge(id: string): Promise<StripeCharge>;
+  listCustomers(params?: { startingAfter?: string; limit?: number }): Promise<StripeList<StripeCustomer>>;
+  /** Newest first, as Stripe returns them. Used by the sweep to find events whose webhook never arrived. */
+  listEvents(params?: { createdGte?: number; startingAfter?: string; limit?: number; types?: string[] }): Promise<StripeList<StripeEvent>>;
+  createWebhookEndpoint(url: string, enabledEvents: string[]): Promise<{ id: string; secret: string }>;
+}
+
+// ---------- HubSpot: the subset we use ----------
+
+export type HubSpotObjectType = 'contacts' | 'deals';
+
+export interface HubSpotObject {
+  id: string; // numeric string
+  properties: Record<string, string | null>;
+  createdAt: string; // ISO
+  updatedAt: string; // ISO
+  archived: boolean;
+}
+
+export interface HubSpotProperty {
+  name: string;
+  label: string;
+  type: 'string' | 'number' | 'date' | 'datetime' | 'enumeration' | 'bool';
+  fieldType: string;
+  groupName: string;
+  hasUniqueValue: boolean;
+  modificationMetadata?: { readOnlyValue: boolean };
+}
+
+export interface HubSpotClient {
+  getTokenInfo(): Promise<{ hubId: number; scopes: string[] }>;
+  listProperties(objectType: HubSpotObjectType): Promise<HubSpotProperty[]>;
+  createProperty(
+    objectType: HubSpotObjectType,
+    p: Pick<HubSpotProperty, 'name' | 'label' | 'type' | 'fieldType' | 'groupName'> & { hasUniqueValue?: boolean },
+  ): Promise<HubSpotProperty>;
+  /** Create or update keyed on a unique property. Safe to repeat: the same call twice leaves one record. */
+  upsert(
+    objectType: HubSpotObjectType,
+    idProperty: string,
+    idValue: string,
+    properties: Record<string, string>,
+  ): Promise<{ id: string; created: boolean }>;
+  update(objectType: HubSpotObjectType, id: string, properties: Record<string, string>): Promise<HubSpotObject>;
+  search(objectType: HubSpotObjectType, propertyName: string, value: string): Promise<HubSpotObject[]>;
+  /** Idempotent. */
+  associateDealToContact(dealId: string, contactId: string): Promise<void>;
+}
+
+// ---------- mapping ----------
+
+export type Transform =
+  | 'identity'
+  | 'first_name' // "Ada Lovelace" -> "Ada"
+  | 'last_name' // "Ada Lovelace" -> "Lovelace"
+  | 'cents_to_units' // 1250 -> "12.50"
+  | 'unix_to_ms' // 1700000000 -> "1700000000000" (HubSpot datetime)
+  | 'upper'
+  | 'lower';
+
+export interface FieldMap {
+  /** Dot path in the source object, e.g. "address.city" or "metadata.plan". */
+  from: string;
+  /** HubSpot property name. */
+  to: string;
+  transform?: Transform;
+}
+
+export type Flow = 'customer_to_contact' | 'payment_to_deal';
+
+export interface MappingDoc {
+  flow: Flow;
+  version: number;
+  fields: FieldMap[];
+  /** Properties set to a fixed value, e.g. { dealstage: "closedwon" }. */
+  constants?: Record<string, string>;
+  /** When no link exists yet, adopt an existing HubSpot record with the same value instead of creating one. */
+  matchBy?: 'email';
+}
+
+export interface MappingProblem {
+  field: string;
+  problem: string;
+}
+
+// ---------- faults, ground truth and diagnosis ----------
+
+export type FaultId =
+  | 'duplicate_webhook'
+  | 'out_of_order'
+  | 'dropped_webhook'
+  | 'bad_signature'
+  | 'auth_expired'
+  | 'rate_limit'
+  | 'provider_down'
+  | 'timeout_after_success'
+  | 'schema_drift'
+  | 'worker_crash';
+
+export type Cause =
+  | 'DUPLICATE_DELIVERY'
+  | 'OUT_OF_ORDER'
+  | 'MISSED_WEBHOOK'
+  | 'SIGNATURE_MISMATCH'
+  | 'AUTH_EXPIRED'
+  | 'RATE_LIMITED'
+  | 'PROVIDER_OUTAGE'
+  | 'AMBIGUOUS_TIMEOUT'
+  | 'SCHEMA_DRIFT'
+  | 'WORKER_CRASH';
+
+/** Whose side the problem is on: the customer's setup, the provider, or our own platform. */
+export type Side = 'customer_config' | 'provider' | 'platform';
+
+/** The answer key for each fault. Lab code and the scorer may read this; diagnosis must never import it. */
+export const FAULT_TRUTH: Record<FaultId, { cause: Cause; side: Side; provider: Provider | null }> = {
+  duplicate_webhook: { cause: 'DUPLICATE_DELIVERY', side: 'provider', provider: 'stripe' },
+  out_of_order: { cause: 'OUT_OF_ORDER', side: 'provider', provider: 'stripe' },
+  dropped_webhook: { cause: 'MISSED_WEBHOOK', side: 'provider', provider: 'stripe' },
+  bad_signature: { cause: 'SIGNATURE_MISMATCH', side: 'customer_config', provider: 'stripe' },
+  auth_expired: { cause: 'AUTH_EXPIRED', side: 'customer_config', provider: 'hubspot' },
+  rate_limit: { cause: 'RATE_LIMITED', side: 'provider', provider: 'hubspot' },
+  provider_down: { cause: 'PROVIDER_OUTAGE', side: 'provider', provider: 'hubspot' },
+  timeout_after_success: { cause: 'AMBIGUOUS_TIMEOUT', side: 'provider', provider: 'hubspot' },
+  schema_drift: { cause: 'SCHEMA_DRIFT', side: 'customer_config', provider: 'hubspot' },
+  worker_crash: { cause: 'WORKER_CRASH', side: 'platform', provider: null },
+};
+
+export interface GroundTruth {
+  faultId: FaultId;
+  cause: Cause;
+  side: Side;
+  provider: Provider | null;
+  startedAt: Date;
+  endedAt: Date | null;
+}
+
+/** What the product itself observed. The only input diagnosis gets. */
+export interface Evidence {
+  attempts: Attempt[];
+  webhookRejections: { provider: Provider; reason: 'bad_signature' | 'stale_timestamp' | 'malformed'; at: Date }[];
+  /** Deliveries dropped at the inbox because the event id was already stored. */
+  duplicateDeliveries: { provider: Provider; eventId: string; at: Date }[];
+  /** An event that arrived after a newer event for the same object had been processed. */
+  outOfOrderEvents: { provider: Provider; eventId: string; at: Date }[];
+  /** Events the sweep found at the provider that never arrived as a webhook. */
+  sweepRecovered: { provider: Provider; eventId: string; at: Date }[];
+  /** Jobs whose worker stopped renewing its lease. */
+  expiredLeases: { jobId: string; at: Date }[];
+}
+
+export interface Finding {
+  cause: Cause;
+  side: Side;
+  provider: Provider | null;
+  /** "note" is counted but raises nothing (a duplicate webhook). "incident" needs someone to know. */
+  severity: 'note' | 'incident';
+  /** One plain sentence saying what happened. */
+  summary: string;
+  /** One plain sentence saying what to do, or what the platform already did. */
+  fix: string;
+  /** How many pieces of evidence support it. */
+  evidenceCount: number;
+}
+
+// ---------- the lab: simulators and the fault layer ----------
+
+export type CustomerInput = Partial<Pick<StripeCustomer, 'email' | 'name' | 'phone' | 'address' | 'metadata'>>;
+
+export interface StripeSimAdmin {
+  /** The secret key that the simulated API accepts as a Bearer token. */
+  apiKey(): string;
+  createCustomer(input: CustomerInput): StripeCustomer;
+  updateCustomer(id: string, patch: CustomerInput): StripeCustomer;
+  deleteCustomer(id: string): void;
+  createSucceededPayment(input: { customer: string | null; amount: number; currency: string; description?: string }): StripePaymentIntent;
+  /** Full refund when amount is omitted. */
+  refund(paymentIntentId: string, amount?: number): StripeCharge;
+  /** The customer rotated the signing secret without telling us. Later deliveries are signed with the new one. */
+  rotateWebhookSecret(): void;
+  snapshot(): { customers: StripeCustomer[]; paymentIntents: StripePaymentIntent[]; charges: StripeCharge[]; events: StripeEvent[] };
+  /** Webhook deliveries due at clock.now(), already signed. The caller sends each and reports back. */
+  dueDeliveries(): { deliveryId: string; request: HttpRequest }[];
+  /** A non-2xx status or 'failed' schedules a retry with backoff, as Stripe does. */
+  reportDelivery(deliveryId: string, result: number | 'failed'): void;
+}
+
+export interface HubSpotSimAdmin {
+  issueToken(scopes?: string[]): string;
+  /** The token expired or the customer uninstalled the app. Calls with it now get 401. */
+  revokeToken(token: string): void;
+  /** The customer's admin removed a field. Writes naming it now get 400 PROPERTY_DOESNT_EXIST. */
+  archiveProperty(objectType: HubSpotObjectType, name: string): void;
+  renameProperty(objectType: HubSpotObjectType, from: string, to: string): void;
+  /** null restores the default limit. */
+  setRateLimit(maxPer10s: number | null): void;
+  /** Data that was in the CRM before we connected. */
+  createContact(properties: Record<string, string>): HubSpotObject;
+  snapshot(): {
+    contacts: HubSpotObject[];
+    deals: HubSpotObject[];
+    associations: { dealId: string; contactId: string }[];
+    properties: Record<HubSpotObjectType, HubSpotProperty[]>;
+  };
+}
+
+export interface StripeSim {
+  /** Serves https://api.stripe.com/... requests. */
+  handle: Transport;
+  admin: StripeSimAdmin;
+}
+
+export interface HubSpotSim {
+  /** Serves https://api.hubapi.com/... requests. */
+  handle: Transport;
+  admin: HubSpotSimAdmin;
+}
+
+/** Sits between the product and the providers. The product cannot tell it is there. */
+export interface FaultLayer {
+  /** Wrap the transport the product uses for one provider. */
+  outbound(provider: Provider, next: Transport): Transport;
+  /** A webhook on its way in. Returns what the receiver should get now: none (dropped or held), one, or several. */
+  inbound(provider: Provider, delivery: HttpRequest): HttpRequest[];
+  /** Deliveries that were held back to arrive late or out of order. */
+  releaseHeld(provider: Provider): HttpRequest[];
+  inject(faultId: FaultId): void;
+  clear(faultId: FaultId): void;
+  /** The answer key: what was injected and when. */
+  truth(): GroundTruth[];
+}
