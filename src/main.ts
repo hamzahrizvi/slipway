@@ -1,0 +1,63 @@
+// The composition root: the one place that joins the product to the lab for the public demo.
+// Settings come from the environment, all optional:
+//   DATABASE_URL_ADMIN  superuser connection, used for migrations. Absent: the local dev Postgres is started.
+//   DATABASE_URL        the product's connection (role slipway_app). Absent: the admin URL with that role and
+//                       APP_DB_PASSWORD, or the dev password that migration 001 gives the role.
+//   SESSION_SECRET      signs the sandbox cookie. Absent: a random one for this process. Sandboxes live in
+//                       this process's memory, so a cookie could not outlive a restart anyway.
+//   TRUST_PROXY=1       read the visitor's address from X-Forwarded-For. Set it behind a gateway, or the
+//                       rate limit counts every visitor as one address.
+//   PORT (8080), HOST (0.0.0.0), MAX_SANDBOXES (50), SANDBOX_TTL_MS (3600000)
+import { randomBytes } from 'node:crypto';
+import postgres from 'postgres';
+import { buildServer } from './api/server.ts';
+import type { Clock } from './core/types.ts';
+import { migrate } from './db/migrate.ts';
+import { startLoop } from './demo/loop.ts';
+import { createWorld } from './lab/world.ts';
+
+const env = process.env;
+const number = (name: string): number | undefined => (env[name] ? Number(env[name]) : undefined);
+const quiet = { onnotice: () => {} };
+
+let adminUrl = env.DATABASE_URL_ADMIN;
+if (!adminUrl) {
+  // Local dev, as in src/db/migrate.ts: the product lives in its own database, "slipway".
+  const local = new URL(await (await import('./db/embedded.ts')).startDb());
+  const root = postgres(local.href, { max: 1, ...quiet });
+  if (!(await root`select 1 from pg_database where datname = 'slipway'`).length) await root`create database slipway`;
+  await root.end();
+  local.pathname = '/slipway';
+  adminUrl = local.href;
+}
+const admin = postgres(adminUrl, { max: 1, ...quiet });
+console.log('migrations applied:', await migrate(admin));
+await admin.end();
+
+const appUrl = new URL(adminUrl);
+appUrl.username = 'slipway_app';
+appUrl.password = env.APP_DB_PASSWORD ?? 'slipway_app_dev';
+
+const clock: Clock = { now: () => new Date(), sleep: (ms) => new Promise((done) => setTimeout(done, ms)) };
+const sql = postgres(env.DATABASE_URL ?? appUrl.href, quiet);
+const app = buildServer({
+  sql,
+  clock,
+  createWorld,
+  sessionSecret: env.SESSION_SECRET ?? randomBytes(32).toString('hex'),
+  maxSandboxes: number('MAX_SANDBOXES'),
+  sandboxTtlMs: number('SANDBOX_TTL_MS'),
+  trustProxy: env.TRUST_PROXY === '1',
+  logger: true,
+});
+const stopLoop = startLoop(app.worlds);
+
+for (const signal of ['SIGINT', 'SIGTERM'] as const) {
+  process.once(signal, async () => {
+    stopLoop();
+    await app.close();
+    await sql.end();
+  });
+}
+
+console.log('listening on', await app.listen({ port: number('PORT') ?? 8080, host: env.HOST ?? '0.0.0.0' }));

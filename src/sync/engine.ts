@@ -1,0 +1,437 @@
+// The sync engine: receiver, job handlers, sweep, connection health and the incident book-keeping.
+import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
+import { ProviderError } from '../core/types.ts';
+import type {
+  Attempt, Clock, Evidence, Flow, HubSpotClient, HttpResponse, MappingDoc, Provider, StripeClient, StripeEvent,
+  SyncEngine, TenantId, Transport,
+} from '../core/types.ts';
+import { withSystem, withTenant } from '../db/pool.ts';
+import type { Sql, Tx } from '../db/pool.ts';
+import { diagnose } from '../diagnosis/diagnose.ts';
+import { applyMapping, defaultMappings } from '../mapping/mapping.ts';
+import { createHubSpotClient } from '../providers/hubspot.ts';
+import { createStripeClient } from '../providers/stripe.ts';
+import { verifyStripeSignature } from '../providers/webhook.ts';
+import { claim, complete, enqueue, fail, reapExpired } from '../queue/jobs.ts';
+import type { Job } from '../queue/jobs.ts';
+
+export const LEASE_MS = 60_000;
+const CIRCUIT_AT = 3; // failures in a row before the circuit opens
+const PROBE_EVERY_MS = 15_000;
+const FLOW_RETRY_MS = 60_000;
+
+export interface EngineDeps {
+  sql: Sql;
+  clock: Clock;
+  transportFor: (tenantId: TenantId, provider: Provider) => Transport;
+  secretsKey: Buffer;
+  rand?: () => number;
+}
+
+interface Secrets { apiKey?: string; token?: string; webhookSecret?: string }
+interface Clients { stripe: StripeClient; hubspot: HubSpotClient }
+
+// AES-256-GCM: 12 bytes of iv, 16 of tag, then the ciphertext.
+function seal(key: Buffer, secrets: Secrets): Buffer {
+  const iv = randomBytes(12);
+  const c = createCipheriv('aes-256-gcm', key, iv);
+  const body = Buffer.concat([c.update(JSON.stringify(secrets), 'utf8'), c.final()]);
+  return Buffer.concat([iv, c.getAuthTag(), body]);
+}
+
+function unseal(key: Buffer, sealed: Buffer): Secrets {
+  const d = createDecipheriv('aes-256-gcm', key, sealed.subarray(0, 12));
+  d.setAuthTag(sealed.subarray(12, 28));
+  return JSON.parse(Buffer.concat([d.update(sealed.subarray(28)), d.final()]).toString('utf8')) as Secrets;
+}
+
+async function secretsFor(deps: EngineDeps, tenantId: TenantId): Promise<Record<Provider, Secrets>> {
+  const rows = await withTenant(deps.sql, tenantId, (tx) =>
+    tx<{ provider: Provider; secrets_encrypted: Buffer }[]>`select provider, secrets_encrypted from connections`);
+  const out: Record<Provider, Secrets> = { stripe: {}, hubspot: {} };
+  for (const r of rows) out[r.provider] = unseal(deps.secretsKey, r.secrets_encrypted);
+  return out;
+}
+
+async function clientsFor(deps: EngineDeps, tenantId: TenantId, jobId: string | null): Promise<Clients> {
+  const secrets = await secretsFor(deps, tenantId);
+  const onAttempt = async (a: Attempt) => {
+    await withTenant(deps.sql, tenantId, (tx) => tx`
+      insert into attempts (tenant_id, job_id, provider, route, status, error_class, code, latency_ms, at)
+      values (${tenantId}, ${jobId}, ${a.provider}, ${a.route}, ${a.status}, ${a.errorClass}, ${a.code},
+        ${Math.round(a.latencyMs)}, ${a.at})`);
+  };
+  return {
+    stripe: createStripeClient({
+      transport: deps.transportFor(tenantId, 'stripe'), apiKey: secrets.stripe.apiKey ?? '', clock: deps.clock, onAttempt,
+    }),
+    hubspot: createHubSpotClient({
+      transport: deps.transportFor(tenantId, 'hubspot'), token: secrets.hubspot.token ?? '', clock: deps.clock, onAttempt,
+    }),
+  };
+}
+
+/** Creates a tenant with both connections and the default mappings, and makes sure our HubSpot properties exist. */
+export async function provisionTenant(
+  deps: EngineDeps,
+  input: { name: string; stripe: { apiKey: string; webhookSecret: string }; hubspot: { token: string } },
+): Promise<TenantId> {
+  const now = deps.clock.now();
+  const tenantId = await withSystem(deps.sql, async (tx) => {
+    const [t] = await tx<{ id: string }[]>`insert into tenants (name, created_at) values (${input.name}, ${now}) returning id`;
+    const conns = [
+      ['stripe', input.stripe, 'https://api.stripe.com'],
+      ['hubspot', input.hubspot, 'https://api.hubapi.com'],
+    ] as const;
+    for (const [provider, secrets, url] of conns) {
+      await tx`
+        insert into connections (tenant_id, provider, secrets_encrypted, api_base_url, created_at)
+        values (${t!.id}, ${provider}, ${seal(deps.secretsKey, secrets)}, ${url}, ${now})`;
+    }
+    for (const doc of Object.values(defaultMappings())) {
+      await tx`
+        insert into mappings (tenant_id, flow, version, doc, active, created_at)
+        values (${t!.id}, ${doc.flow}, ${doc.version}, ${tx.json(doc as never)}, true, ${now})`;
+    }
+    return t!.id;
+  });
+  const { hubspot } = await clientsFor(deps, tenantId, null);
+  const wanted = [
+    ['contacts', 'stripe_customer_id', 'contactinformation', true],
+    ['contacts', 'stripe_customer_deleted', 'contactinformation', false],
+    ['deals', 'stripe_payment_intent_id', 'dealinformation', true],
+  ] as const;
+  for (const [type, name, groupName, hasUniqueValue] of wanted) {
+    if ((await hubspot.listProperties(type)).some((p) => p.name === name)) continue;
+    await hubspot.createProperty(type, { name, label: name, type: 'string', fieldType: 'text', groupName, hasUniqueValue });
+  }
+  return tenantId;
+}
+
+/** Which job an event asks for. Events are hints: the handler fetches the object itself. */
+function targetOf(event: StripeEvent): { kind: string; key: string } | null {
+  const obj = event.data.object as { id?: string; payment_intent?: string | null };
+  const key = event.type === 'charge.refunded' ? obj.payment_intent : obj.id;
+  if (!key) return null;
+  if (event.type.startsWith('customer.')) return { kind: 'customer', key };
+  if (event.type === 'payment_intent.succeeded' || event.type === 'charge.refunded') return { kind: 'payment', key };
+  return null;
+}
+
+/** Inbox row and job in the caller's transaction. False when the event id was already stored. */
+async function storeEvent(
+  tx: Tx, tenantId: TenantId, event: StripeEvent, body: string, disposition: 'accepted' | 'recovered',
+  reason: string | null, now: Date,
+): Promise<boolean> {
+  const target = targetOf(event);
+  const created = new Date(event.created * 1000);
+  // Only a webhook can arrive late; the sweep lists events in whatever order it likes.
+  const late = disposition === 'accepted' && target
+    ? (await tx`
+        select 1 from inbox_events
+        where provider = 'stripe' and object_key = ${target.key} and event_created > ${created} limit 1`).length > 0
+    : false;
+  const [row] = await tx<{ fresh: boolean }[]>`
+    insert into inbox_events (tenant_id, provider, event_id, event_type, event_created, disposition, reason,
+      object_key, out_of_order, body, received_at)
+    values (${tenantId}, 'stripe', ${event.id}, ${event.type}, ${created}, ${disposition}, ${reason},
+      ${target?.key ?? null}, ${late}, ${body}, ${now})
+    on conflict (tenant_id, provider, event_id)
+    do update set duplicate_count = inbox_events.duplicate_count + 1, last_duplicate_at = ${now}
+    returning (xmax = 0) as fresh`;
+  if (row!.fresh && target) await enqueue(tx, { tenantId, kind: target.kind, objectKey: target.key }, now);
+  return row!.fresh;
+}
+
+export function createSyncEngine(deps: EngineDeps): SyncEngine {
+  const { sql, clock } = deps;
+  const rand = deps.rand ?? Math.random;
+  // ponytail: failures in a row are counted in memory, per process. Move to the connections row when
+  // more than one worker process shares a tenant.
+  const failures = new Map<string, number>();
+
+  const activeDoc = async (tenantId: TenantId, flow: Flow): Promise<MappingDoc> => {
+    const [row] = await withTenant(sql, tenantId, (tx) =>
+      tx<{ doc: MappingDoc }[]>`select doc from mappings where flow = ${flow} and active order by version desc limit 1`);
+    if (!row) throw new Error(`no active mapping for ${flow}`);
+    return row.doc;
+  };
+  const linkOf = async (tenantId: TenantId, stripeType: string, stripeId: string): Promise<string | undefined> => {
+    const [row] = await withTenant(sql, tenantId, (tx) =>
+      tx<{ hubspot_id: string }[]>`select hubspot_id from links where stripe_type = ${stripeType} and stripe_id = ${stripeId}`);
+    return row?.hubspot_id;
+  };
+  const saveLink = (tenantId: TenantId, stripeType: string, stripeId: string, hubspotType: string, hubspotId: string) =>
+    withTenant(sql, tenantId, (tx) => tx`
+      insert into links (tenant_id, stripe_type, stripe_id, hubspot_type, hubspot_id, synced_at)
+      values (${tenantId}, ${stripeType}, ${stripeId}, ${hubspotType}, ${hubspotId}, ${clock.now()})
+      on conflict (tenant_id, stripe_type, stripe_id)
+      do update set hubspot_id = excluded.hubspot_id, synced_at = excluded.synced_at`);
+
+  /** Resolves the contact id, or null for a deleted customer we never synced. */
+  async function syncCustomer(c: Clients, tenantId: TenantId, id: string): Promise<string | null> {
+    const customer = await c.stripe.getCustomer(id);
+    const link = await linkOf(tenantId, 'customer', id);
+    if (customer.deleted) {
+      if (link) await c.hubspot.update('contacts', link, { stripe_customer_deleted: 'true' });
+      return link ?? null;
+    }
+    const doc = await activeDoc(tenantId, 'customer_to_contact');
+    const props = applyMapping(doc, customer);
+    let adopted: string | undefined;
+    if (!link && doc.matchBy === 'email' && customer.email) {
+      const found = await c.hubspot.search('contacts', 'email', customer.email);
+      adopted = found.find((o) => !o.properties.stripe_customer_id || o.properties.stripe_customer_id === id)?.id;
+    }
+    if (adopted) await c.hubspot.update('contacts', adopted, props);
+    const contactId = adopted ?? (await c.hubspot.upsert('contacts', 'stripe_customer_id', id, props)).id;
+    await saveLink(tenantId, 'customer', id, 'contacts', contactId);
+    return contactId;
+  }
+
+  async function syncPayment(c: Clients, tenantId: TenantId, id: string): Promise<void> {
+    const pi = await c.stripe.getPaymentIntent(id);
+    if (pi.status !== 'succeeded') return;
+    // A refund shows on the charge, not on the payment intent: the deal carries what is left.
+    const refunded = pi.latest_charge ? (await c.stripe.getCharge(pi.latest_charge)).amount_refunded : 0;
+    const doc = await activeDoc(tenantId, 'payment_to_deal');
+    const props = applyMapping(doc, { ...pi, amount: pi.amount - refunded });
+    const dealId = (await c.hubspot.upsert('deals', 'stripe_payment_intent_id', id, props)).id;
+    await saveLink(tenantId, 'payment_intent', id, 'deals', dealId);
+    if (!pi.customer) return;
+    const contactId = (await linkOf(tenantId, 'customer', pi.customer)) ?? (await syncCustomer(c, tenantId, pi.customer));
+    if (contactId) await c.hubspot.associateDealToContact(dealId, contactId);
+  }
+
+  const flowOf = (kind: string): Flow | null =>
+    kind === 'customer' ? 'customer_to_contact' : kind === 'payment' ? 'payment_to_deal' : null;
+
+  /** Back to ready without using up the attempt: the job was held, it did not fail. */
+  const release = (job: Job, error: string, runAt: Date) =>
+    withSystem(sql, async (tx) => {
+      await tx`
+        delete from jobs where tenant_id = ${job.tenantId} and kind = ${job.kind} and object_key = ${job.objectKey}
+          and state = 'ready'`;
+      await tx`
+        update jobs set state = 'ready', attempts = attempts - 1, locked_by = null, locked_at = null,
+          last_error = ${error}, run_at = ${runAt}
+        where id = ${job.id} and state = 'running'`;
+    });
+
+  const probe = (tx: Tx, tenantId: TenantId, provider: Provider, now: Date) =>
+    enqueue(tx, { tenantId, kind: 'probe', objectKey: provider, runAt: new Date(now.getTime() + PROBE_EVERY_MS), bypassHold: true }, now);
+
+  async function onError(job: Job, workerId: string, e: unknown): Promise<void> {
+    const now = clock.now();
+    const message = e instanceof Error ? e.message : String(e);
+    if (job.kind === 'probe') {
+      // Still down: look again later. A probe never dies, the circuit would stay open for ever.
+      await complete(sql, job.id, workerId);
+      await withTenant(sql, job.tenantId, (tx) => probe(tx, job.tenantId, job.objectKey as Provider, now));
+      return;
+    }
+    if (e instanceof ProviderError) {
+      const provider = e.provider;
+      if (e.errorClass === 'auth') {
+        await withTenant(sql, job.tenantId, (tx) =>
+          tx`update connections set status = 'paused_auth' where provider = ${provider} and status = 'active'`);
+        await release(job, message, now);
+        return;
+      }
+      if (e.errorClass === 'rate_limit') {
+        const until = new Date(now.getTime() + (e.retryAfterMs ?? 10_000));
+        await withTenant(sql, job.tenantId, (tx) => tx`update connections set not_before = ${until} where provider = ${provider}`);
+        await release(job, message, until);
+        return;
+      }
+      if (e.errorClass === 'server' || e.errorClass === 'connection' || e.errorClass === 'timeout') {
+        const key = `${job.tenantId}:${provider}`;
+        const count = (failures.get(key) ?? 0) + 1;
+        failures.set(key, count);
+        if (count >= CIRCUIT_AT) {
+          failures.delete(key);
+          await withTenant(sql, job.tenantId, async (tx) => {
+            await tx`update connections set status = 'paused_outage' where provider = ${provider} and status = 'active'`;
+            await probe(tx, job.tenantId, provider, now);
+          });
+          await release(job, message, now);
+          return;
+        }
+      }
+      const flow = flowOf(job.kind);
+      if (e.errorClass === 'validation' && e.code === 'PROPERTY_DOESNT_EXIST' && flow) {
+        // ponytail: each job of a paused flow tries again once a minute and the first success resumes the
+        // flow. One probe per flow instead, if those calls ever matter.
+        await withTenant(sql, job.tenantId, (tx) => tx`update mappings set flow_paused = true where flow = ${flow} and active`);
+        await release(job, message, new Date(now.getTime() + FLOW_RETRY_MS));
+        return;
+      }
+    }
+    await fail(sql, job.id, workerId, message, now, rand);
+  }
+
+  return {
+    async receiveWebhook(tenantId, provider, req) {
+      const answer = (status: number, body: string): HttpResponse => ({ status, headers: {}, body });
+      if (provider !== 'stripe') return answer(404, 'no receiver for this provider');
+      const now = clock.now();
+      const body = req.body ?? '';
+      const secret = (await secretsFor(deps, tenantId)).stripe.webhookSecret ?? '';
+      const check = verifyStripeSignature(body, req.headers['stripe-signature'], secret, now);
+      let reason = check.ok ? null : check.reason;
+      let event: StripeEvent | null = null;
+      if (check.ok) {
+        try {
+          event = JSON.parse(body) as StripeEvent;
+          if (typeof event?.id !== 'string' || typeof event.type !== 'string') reason = 'malformed';
+        } catch {
+          reason = 'malformed';
+        }
+      }
+      if (reason || !event) {
+        await withTenant(sql, tenantId, (tx) => tx`
+          insert into inbox_events (tenant_id, provider, disposition, reason, body, received_at)
+          values (${tenantId}, 'stripe', 'rejected', ${reason}, ${body}, ${now})`);
+        return answer(400, reason ?? 'malformed');
+      }
+      const accepted = event;
+      const fresh = await withTenant(sql, tenantId, (tx) => storeEvent(tx, tenantId, accepted, body, 'accepted', null, now));
+      return answer(200, fresh ? 'accepted' : 'duplicate');
+    },
+
+    async runOnce(workerId) {
+      const job = await claim(sql, workerId, clock.now());
+      if (!job) return false;
+      try {
+        const c = await clientsFor(deps, job.tenantId, job.id);
+        if (job.kind === 'probe') {
+          const provider = job.objectKey as Provider;
+          await (provider === 'stripe' ? c.stripe.getAccount() : c.hubspot.getTokenInfo());
+          await withTenant(sql, job.tenantId, (tx) =>
+            tx`update connections set status = 'active' where provider = ${provider} and status = 'paused_outage'`);
+        } else if (job.kind === 'customer') await syncCustomer(c, job.tenantId, job.objectKey);
+        else if (job.kind === 'payment') await syncPayment(c, job.tenantId, job.objectKey);
+        else throw new Error(`unknown job kind ${job.kind}`);
+        const flow = flowOf(job.kind);
+        if (flow) {
+          await withTenant(sql, job.tenantId, (tx) =>
+            tx`update mappings set flow_paused = false where flow = ${flow} and flow_paused`);
+        }
+        failures.delete(`${job.tenantId}:stripe`);
+        failures.delete(`${job.tenantId}:hubspot`);
+        await complete(sql, job.id, workerId);
+      } catch (e) {
+        await onError(job, workerId, e);
+      }
+      return true;
+    },
+
+    async sweep(tenantId) {
+      const { stripe } = await clientsFor(deps, tenantId, null);
+      const [conn] = await withTenant(sql, tenantId, (tx) =>
+        tx<{ sweep_checkpoint: string | null }[]>`select sweep_checkpoint from connections where provider = 'stripe'`);
+      const since = conn?.sweep_checkpoint == null ? undefined : Number(conn.sweep_checkpoint);
+      const events: StripeEvent[] = [];
+      for (let after: string | undefined; ;) {
+        const page = await stripe.listEvents({ createdGte: since, startingAfter: after, limit: 100 });
+        events.push(...page.data);
+        if (!page.has_more || page.data.length === 0) break;
+        after = page.data.at(-1)!.id;
+      }
+      if (events.length === 0) return 0;
+      const now = clock.now();
+      // ponytail: no grace period. An event whose webhook is still on its way is recovered here and its
+      // delivery then counts as a duplicate. Skip events younger than a minute if that noise shows up.
+      return withTenant(sql, tenantId, async (tx) => {
+        let recovered = 0;
+        for (const event of events.reverse()) {
+          if ((await tx`select 1 from inbox_events where provider = 'stripe' and event_id = ${event.id}`).length) continue;
+          // A delivery we turned away is the signature problem again, not a webhook that never came.
+          const rejected = await tx`
+            select 1 from inbox_events where disposition = 'rejected' and position(${event.id}::text in body) > 0 limit 1`;
+          await storeEvent(tx, tenantId, event, JSON.stringify(event), 'recovered', rejected.length ? 'was_rejected' : null, now);
+          recovered++;
+        }
+        await tx`update connections set sweep_checkpoint = ${Math.max(...events.map((e) => e.created))} where provider = 'stripe'`;
+        return recovered;
+      });
+    },
+
+    async tick() {
+      const now = clock.now();
+      const reaped = await reapExpired(sql, now, LEASE_MS);
+      await withSystem(sql, async (tx) => {
+        const crashed = reaped.length
+          ? await tx<{ id: string; tenant_id: string }[]>`select id, tenant_id from jobs where id = any(${reaped}::uuid[])`
+          : [];
+        const tenants = await tx<{ id: string }[]>`select id from tenants`;
+        for (const { id } of tenants) {
+          const attempts = await tx<Attempt[]>`
+            update attempts set diagnosed = true where tenant_id = ${id} and not diagnosed
+            returning provider, route, status, error_class as "errorClass", code, latency_ms as "latencyMs", at`;
+          const inbox = await tx<{
+            provider: Provider; event_id: string | null; disposition: string; reason: string | null;
+            out_of_order: boolean; received_at: Date; dupes: number; diagnosed: boolean;
+          }[]>`
+            select provider, event_id, disposition, reason, out_of_order, received_at, diagnosed,
+              duplicate_count - diagnosed_duplicates as dupes
+            from inbox_events
+            where tenant_id = ${id} and (not diagnosed or duplicate_count > diagnosed_duplicates) for update`;
+          await tx`
+            update inbox_events set diagnosed = true, diagnosed_duplicates = duplicate_count
+            where tenant_id = ${id} and (not diagnosed or duplicate_count > diagnosed_duplicates)`;
+          const fresh = inbox.filter((r) => !r.diagnosed);
+          const seen = (r: (typeof inbox)[number]) => ({ provider: r.provider, eventId: r.event_id ?? '', at: r.received_at });
+          const evidence: Evidence = {
+            attempts: [...attempts],
+            webhookRejections: fresh.filter((r) => r.disposition === 'rejected').map((r) => ({
+              provider: r.provider, reason: (r.reason ?? 'malformed') as Evidence['webhookRejections'][number]['reason'], at: r.received_at,
+            })),
+            duplicateDeliveries: inbox.flatMap((r) => Array.from({ length: r.dupes }, () => seen(r))),
+            outOfOrderEvents: fresh.filter((r) => r.out_of_order).map(seen),
+            sweepRecovered: fresh.filter((r) => r.disposition === 'recovered' && !r.reason).map(seen),
+            expiredLeases: crashed.filter((j) => j.tenant_id === id).map((j) => ({ jobId: j.id, at: now })),
+          };
+          const findings = diagnose(evidence);
+          for (const f of findings) {
+            if (f.severity === 'note') {
+              const detail = { cause: f.cause, side: f.side, provider: f.provider, count: f.evidenceCount };
+              await tx`
+                insert into audit_log (tenant_id, actor, action, detail, at)
+                values (${id}, 'system', 'diagnosis.note', ${tx.json(detail as never)}, ${now})`;
+              continue;
+            }
+            const open = await tx`
+              select 1 from incidents
+              where tenant_id = ${id} and cause = ${f.cause} and coalesce(provider, '') = ${f.provider ?? ''}
+                and state <> 'resolved'`;
+            if (open.length) continue;
+            await tx`
+              insert into incidents (tenant_id, cause, side, provider, detected_at, summary, fix)
+              values (${id}, ${f.cause}, ${f.side}, ${f.provider}, ${now}, ${f.summary}, ${f.fix})`;
+          }
+          const busy = await tx`select 1 from jobs where tenant_id = ${id} and state in ('ready', 'running') limit 1`;
+          if (busy.length) continue;
+          await tx`
+            update incidents set state = 'resolved', resolved_at = ${now}
+            where tenant_id = ${id} and state <> 'resolved' and not (cause = any(${findings.map((f) => f.cause)}::text[]))`;
+        }
+      });
+    },
+
+    async reconnect(tenantId, provider, secrets) {
+      await withTenant(sql, tenantId, async (tx) => {
+        const [row] = await tx<{ secrets_encrypted: Buffer }[]>`
+          select secrets_encrypted from connections where provider = ${provider} for update`;
+        if (!row) throw new Error(`no ${provider} connection`);
+        const merged: Secrets = { ...unseal(deps.secretsKey, row.secrets_encrypted) };
+        if (secrets.token) merged[provider === 'stripe' ? 'apiKey' : 'token'] = secrets.token;
+        if (secrets.webhookSecret) merged.webhookSecret = secrets.webhookSecret;
+        await tx`
+          update connections set secrets_encrypted = ${seal(deps.secretsKey, merged)},
+            status = case when status = 'paused_auth' then 'active' else status end
+          where provider = ${provider}`;
+      });
+    },
+  };
+}
