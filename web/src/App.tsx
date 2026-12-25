@@ -1,0 +1,550 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import type { FormEvent, ReactNode } from 'react';
+import { api, DEMO, FAULTS } from './api.ts';
+import type { Cause, FaultId, FeedEntry, GateId, Provider, Side } from './api.ts';
+
+// ---------- small shared pieces ----------
+
+const PROVIDER: Record<Provider, string> = { stripe: 'Stripe', hubspot: 'HubSpot' };
+const time = (iso: string) => new Date(iso).toLocaleTimeString();
+const when = (iso: string | null) => (iso ? new Date(iso).toLocaleString() : 'Not yet');
+const money = (amount: number, currency = 'eur') => `${(amount / 100).toFixed(2)} ${currency.toUpperCase()}`;
+
+/** Load once, optionally keep polling, and run actions that reload afterwards. */
+function useData<T>(load: () => Promise<T>, pollMs = 0) {
+  const [data, setData] = useState<T>();
+  const [error, setError] = useState<string | null>(null);
+  const loadRef = useRef(load);
+  loadRef.current = load;
+  const fail = (e: unknown) => setError(e instanceof Error ? e.message : String(e));
+  const reload = useCallback(
+    () =>
+      loadRef.current().then((d) => {
+        setData(d);
+        setError(null);
+      }, fail),
+    [],
+  );
+  useEffect(() => {
+    void reload();
+    if (!pollMs) return;
+    const timer = setInterval(reload, pollMs);
+    return () => clearInterval(timer);
+  }, [reload, pollMs]);
+  const act = (p: Promise<unknown>) => void p.then(reload, fail);
+  return { data, error, act };
+}
+
+/** A status word in a pill. The word carries the meaning; the outline style only backs it up. */
+function Mark({ tone, children }: { tone: 'ok' | 'wait' | 'bad'; children: ReactNode }) {
+  return <span className={`mark mark-${tone}`}>{children}</span>;
+}
+
+function Problem({ error }: { error: string | null }) {
+  return error ? (
+    <p className="problem" role="alert">
+      Problem: {error}
+    </p>
+  ) : null;
+}
+
+// ---------- 1. Connections ----------
+
+const CONNECTION_STATUS = {
+  active: ['ok', 'Connected'],
+  paused_auth: ['bad', 'Paused: login refused'],
+  paused_outage: ['wait', 'Paused: provider not answering'],
+  disconnected: ['bad', 'Disconnected'],
+} as const;
+
+function Connections() {
+  const { data, error, act } = useData(api.connections, 2000);
+  return (
+    <section>
+      <h1>Connections</h1>
+      <p className="lead">The two accounts Slipway reads from and writes to.</p>
+      <Problem error={error} />
+      <div className="cards">
+        {data?.map((c) => {
+          const [tone, label] = CONNECTION_STATUS[c.status];
+          return (
+            <article className="card" key={c.provider}>
+              <div className="row">
+                <h2>{PROVIDER[c.provider]}</h2>
+                <Mark tone={c.note && tone === 'ok' ? 'wait' : tone}>{c.note && tone === 'ok' ? 'Connected, with a problem' : label}</Mark>
+              </div>
+              <dl>
+                <dt>Account</dt>
+                <dd>{c.account}</dd>
+                <dt>Last event</dt>
+                <dd>{c.lastEvent && c.lastEventAt ? `${c.lastEvent}, ${when(c.lastEventAt)}` : 'None yet'}</dd>
+              </dl>
+              {c.note && <p className="note">{c.note}</p>}
+              <button type="button" onClick={() => act(api.reconnect(c.provider))}>
+                Reconnect {PROVIDER[c.provider]}
+              </button>
+            </article>
+          );
+        })}
+      </div>
+    </section>
+  );
+}
+
+// ---------- 2. Go-live ----------
+
+const GATES: Record<GateId, string> = {
+  credentials: 'Credentials valid',
+  permissions: 'Permissions checked',
+  required_fields: 'Required fields exist',
+  mapping: 'Mapping valid',
+  dry_run: 'Dry run on 20 records',
+  test_run: 'Test run',
+  sign_off: 'Named sign-off',
+  live: 'Live',
+};
+
+function GoLive() {
+  const { data, error, act } = useData(api.gates);
+  const next = data?.findIndex((g) => g.status !== 'passed') ?? -1;
+  const failed = data?.find((g) => g.status === 'failed');
+  const signOff = (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    act(api.checkGate('sign_off', String(new FormData(e.currentTarget).get('name') ?? '')));
+  };
+  return (
+    <section>
+      <h1>Go-live checklist</h1>
+      <p className="lead">Eight gates, in order. Each must pass before the next can be checked.</p>
+      <Problem error={error} />
+      <ol className="gates">
+        {data?.map((g, i) => {
+          const blocked = next !== -1 && i > next;
+          return (
+            <li className="card" key={g.id}>
+              <div className="row">
+                <h2>
+                  {i + 1}. {GATES[g.id]}
+                </h2>
+                {g.status === 'passed' ? (
+                  <Mark tone="ok">Passed</Mark>
+                ) : g.status === 'failed' ? (
+                  <Mark tone="bad">Failed</Mark>
+                ) : (
+                  <Mark tone="wait">{blocked && failed ? 'Blocked' : 'Waiting'}</Mark>
+                )}
+              </div>
+              <p>{g.evidence}</p>
+              {blocked && failed && <p className="note">Blocked until "{GATES[failed.id]}" passes.</p>}
+              {g.checkedAt && <p className="meta">Checked {when(g.checkedAt)}</p>}
+              {i === next &&
+                (g.id === 'sign_off' ? (
+                  <form className="inline" onSubmit={signOff}>
+                    <label>
+                      Name of the person signing off
+                      <input name="name" required autoComplete="off" />
+                    </label>
+                    <button type="submit">Record sign-off</button>
+                  </form>
+                ) : (
+                  <button type="button" onClick={() => act(api.checkGate(g.id))}>
+                    {g.id === 'live' ? 'Go live' : g.status === 'failed' ? 'Run this check again' : 'Run this check'}
+                  </button>
+                ))}
+            </li>
+          );
+        })}
+      </ol>
+    </section>
+  );
+}
+
+// ---------- 3. Break it ----------
+
+const NEW_PEOPLE = ['Dara Whitlock', 'Teun Okonjo', 'Marit Solheimer', 'Aske Velloran', 'Noor Ibekwe', 'Stig Ravensholt'];
+const FEED_KIND: Record<FeedEntry['kind'], string> = { action: 'Action', fault: 'Fault', effect: 'Effect', recovery: 'Recovery' };
+
+function BreakIt() {
+  const { data, error, act } = useData(api.lab, 500);
+  if (!data) return <Problem error={error} />;
+  const { customers, payments } = data.stripe;
+  const { contacts, deals } = data.hubspot;
+  const person = NEW_PEOPLE[customers.length % NEW_PEOPLE.length]!;
+  const nameOf = (id: string) => customers.find((c) => c.id === id)?.name ?? id;
+
+  const submit = (run: (f: FormData) => Promise<unknown>) => (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    act(run(new FormData(e.currentTarget)));
+  };
+  const picker = (
+    <label>
+      Customer
+      <select name="customer">
+        {customers.map((c) => (
+          <option key={c.id} value={c.id}>
+            {c.name}
+          </option>
+        ))}
+      </select>
+    </label>
+  );
+  const sync = (mark: 'in_sync' | 'pending') => (mark === 'in_sync' ? <Mark tone="ok">In sync</Mark> : <Mark tone="wait">Pending</Mark>);
+
+  return (
+    <section>
+      <h1>Break it</h1>
+      <p className="lead">
+        Change something in Stripe on the left and watch it arrive in HubSpot on the right. Then switch on a fault and see how Slipway
+        notices and recovers.
+      </p>
+      <Problem error={error} />
+
+      <div className="actions">
+        <form
+          className="card"
+          key={customers.length}
+          onSubmit={submit((f) => api.addCustomer({ name: String(f.get('name')), email: String(f.get('email')) }))}
+        >
+          <h2>Add a customer</h2>
+          <label>
+            Name
+            <input name="name" required defaultValue={person} />
+          </label>
+          <label>
+            Email
+            <input name="email" type="email" required defaultValue={`${person.toLowerCase().replace(' ', '.')}@example.test`} />
+          </label>
+          <button type="submit">Add customer</button>
+        </form>
+        <form
+          className="card"
+          onSubmit={submit((f) => api.takePayment({ customerId: String(f.get('customer')), amount: Math.round(Number(f.get('amount')) * 100) }))}
+        >
+          <h2>Take a payment</h2>
+          {picker}
+          <label>
+            Amount in EUR
+            <input name="amount" type="number" min="1" step="0.01" required defaultValue="49.00" />
+          </label>
+          <button type="submit">Take payment</button>
+        </form>
+        <form className="card" onSubmit={submit((f) => api.editCustomer(String(f.get('customer')), { name: String(f.get('name')) }))}>
+          <h2>Edit a customer</h2>
+          {picker}
+          <label>
+            New name
+            <input name="name" required defaultValue="Renamed Customer" />
+          </label>
+          <button type="submit">Save edit</button>
+        </form>
+      </div>
+
+      <div className="break">
+        <table className="sync">
+          <caption>Each row is one Stripe record and its copy in HubSpot.</caption>
+          <thead>
+            <tr>
+              <th scope="col">Stripe (simulated)</th>
+              <th scope="col">HubSpot (simulated)</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <th colSpan={2} scope="rowgroup" className="group">
+                Customers and their contacts
+              </th>
+            </tr>
+            {customers.map((c) => {
+              const h = contacts.find((x) => x.stripeCustomerId === c.id);
+              return (
+                <tr key={c.id}>
+                  <td>
+                    <strong>{c.name}</strong>
+                    <span>{c.email}</span>
+                    <code>{c.id}</code>
+                  </td>
+                  <td>
+                    {h ? (
+                      <>
+                        <strong>{h.name}</strong>
+                        <span>{h.email}</span>
+                        <code>contact {h.id}</code>
+                      </>
+                    ) : (
+                      <span>No contact yet</span>
+                    )}
+                    {sync(c.sync)}
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+          <tbody>
+            <tr>
+              <th colSpan={2} scope="rowgroup" className="group">
+                Payments and their deals
+              </th>
+            </tr>
+            {payments.map((p) => {
+              const d = deals.find((x) => x.stripePaymentId === p.id);
+              return (
+                <tr key={p.id}>
+                  <td>
+                    <strong>{money(p.amount, p.currency)}</strong>
+                    <span>from {nameOf(p.customerId)}</span>
+                    <code>{p.id}</code>
+                  </td>
+                  <td>
+                    {d ? (
+                      <>
+                        <strong>{money(d.amount, p.currency)}</strong>
+                        <span>{d.contactId ? `linked to contact ${d.contactId}` : 'not linked to a contact'}</span>
+                        <code>deal {d.id}</code>
+                      </>
+                    ) : (
+                      <span>No deal yet</span>
+                    )}
+                    {sync(p.sync)}
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+
+        <div>
+          <h2>Faults</h2>
+          <p className="meta">Switch one on, then make a change above.</p>
+          <ul className="faults">
+            {(Object.keys(FAULTS) as FaultId[]).map((id) => {
+              const on = data.activeFaults.includes(id);
+              return (
+                <li key={id}>
+                  <button
+                    type="button"
+                    className={on ? 'on' : 'quiet'}
+                    aria-pressed={on}
+                    aria-describedby={`fault-${id}`}
+                    onClick={() => act(on ? api.clearFault(id) : api.injectFault(id))}
+                  >
+                    {FAULTS[id].title}: {on ? 'on' : 'off'}
+                  </button>
+                  <p id={`fault-${id}`}>{FAULTS[id].simulates}</p>
+                </li>
+              );
+            })}
+          </ul>
+        </div>
+
+        <div>
+          <h2>Activity</h2>
+          <p className="meta">Newest first. Every cause is followed by its effect.</p>
+          <ol className="feed" aria-live="polite">
+            {data.feed.length === 0 && <li>Nothing has happened yet. Add a customer to start.</li>}
+            {data.feed.map((f) => (
+              <li key={f.id} className={`feed-${f.kind}`}>
+                <span className="meta">
+                  {time(f.at)} <b>{FEED_KIND[f.kind]}</b>
+                </span>
+                {f.text}
+              </li>
+            ))}
+          </ol>
+        </div>
+      </div>
+    </section>
+  );
+}
+
+// ---------- 4. Incidents ----------
+
+const CAUSES: Record<Cause, string> = {
+  DUPLICATE_DELIVERY: 'Webhook delivered twice',
+  OUT_OF_ORDER: 'Events arrived out of order',
+  MISSED_WEBHOOK: 'Webhook never arrived',
+  SIGNATURE_MISMATCH: 'Webhook signature does not match',
+  AUTH_EXPIRED: 'Login expired',
+  RATE_LIMITED: 'Rate limit reached',
+  PROVIDER_OUTAGE: 'Provider outage',
+  AMBIGUOUS_TIMEOUT: 'Timeout with an unknown result',
+  SCHEMA_DRIFT: 'A mapped field was removed or changed',
+  WORKER_CRASH: 'Worker crashed',
+};
+const SIDES: Record<Side, string> = {
+  customer_config: "The customer's setup",
+  provider: 'The provider',
+  platform: 'Slipway itself',
+};
+const STATES = { open: ['bad', 'Open'], recovering: ['wait', 'Recovering'], resolved: ['ok', 'Resolved'] } as const;
+
+function Incidents({ id }: { id: string | undefined }) {
+  const { data, error, act } = useData(api.incidents, 2000);
+  const shown = data?.find((i) => i.id === id) ?? data?.[0];
+  return (
+    <section>
+      <h1>Incidents</h1>
+      <p className="lead">What went wrong, whose side it was on, and what was done about it.</p>
+      <Problem error={error} />
+      {data?.length === 0 && <p>No incidents so far.</p>}
+      <div className="split">
+        <ul className="list">
+          {data?.map((i) => (
+            <li key={i.id}>
+              <a href={`#/incidents/${i.id}`} aria-current={i === shown ? 'true' : undefined}>
+                <strong>{CAUSES[i.cause]}</strong>
+                <span className="meta">
+                  {i.id}, {when(i.detectedAt)}
+                </span>
+                <Mark tone={STATES[i.state][0]}>{STATES[i.state][1]}</Mark>
+              </a>
+            </li>
+          ))}
+        </ul>
+        {shown && (
+          <article className="card">
+            <div className="row">
+              <h2>{shown.summary}</h2>
+              <Mark tone={STATES[shown.state][0]}>{STATES[shown.state][1]}</Mark>
+            </div>
+            <dl>
+              <dt>Cause</dt>
+              <dd>
+                {CAUSES[shown.cause]} <code>{shown.cause}</code>
+              </dd>
+              <dt>Whose side</dt>
+              <dd>
+                {SIDES[shown.side]}
+                {shown.provider ? ` (${PROVIDER[shown.provider]})` : ''}
+              </dd>
+              <dt>Detected</dt>
+              <dd>{when(shown.detectedAt)}</dd>
+              <dt>Resolved</dt>
+              <dd>{when(shown.resolvedAt)}</dd>
+              <dt>What to do</dt>
+              <dd>{shown.fix}</dd>
+            </dl>
+            <h3>Affected records ({shown.affected.length})</h3>
+            <ul className="plain">
+              {shown.affected.map((r) => (
+                <li key={r}>
+                  <code>{r}</code>
+                </li>
+              ))}
+            </ul>
+            <h3>What was done</h3>
+            {shown.actions.length === 0 ? (
+              <p>Nothing yet.</p>
+            ) : (
+              <ol className="plain">
+                {shown.actions.map((a, n) => (
+                  <li key={n}>{a}</li>
+                ))}
+              </ol>
+            )}
+            <button type="button" onClick={() => act(api.replayIncident(shown.id))}>
+              Replay affected records
+            </button>
+          </article>
+        )}
+      </div>
+    </section>
+  );
+}
+
+// ---------- 5. Score ----------
+
+function Score() {
+  const { data, error } = useData(api.runs);
+  return (
+    <section>
+      <h1>Score</h1>
+      <p className="lead">
+        Every nightly run, including the ones that failed. Nightly runs use simulated Stripe and HubSpot, not the real services.
+      </p>
+      <Problem error={error} />
+      <div className="scroll">
+        <table className="runs">
+          <thead>
+            <tr>
+              <th scope="col">Night</th>
+              <th scope="col">Result</th>
+              <th scope="col">Faults injected</th>
+              <th scope="col">Records lost</th>
+              <th scope="col">Records duplicated</th>
+              <th scope="col">Causes identified</th>
+              <th scope="col">Note</th>
+            </tr>
+          </thead>
+          <tbody>
+            {data?.map((r) => (
+              <tr key={r.id}>
+                <th scope="row">
+                  {new Date(r.startedAt).toLocaleDateString()} <span className="meta">seed {r.seed}</span>
+                </th>
+                <td>{r.status === 'passed' ? <Mark tone="ok">Passed</Mark> : <Mark tone="bad">Failed</Mark>}</td>
+                <td>{r.faultsInjected}</td>
+                <td>{r.recordsLost}</td>
+                <td>{r.recordsDuplicated}</td>
+                <td>
+                  {r.causesCorrect} of {r.causesTotal}
+                </td>
+                <td>{r.note ?? ''}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </section>
+  );
+}
+
+// ---------- shell and hash router ----------
+
+const PAGES = [
+  ['connections', 'Connections'],
+  ['go-live', 'Go-live'],
+  ['break-it', 'Break it'],
+  ['incidents', 'Incidents'],
+  ['score', 'Score'],
+] as const;
+
+function useRoute(): string[] {
+  const [hash, setHash] = useState(location.hash);
+  useEffect(() => {
+    const onChange = () => setHash(location.hash);
+    addEventListener('hashchange', onChange);
+    return () => removeEventListener('hashchange', onChange);
+  }, []);
+  return hash.replace(/^#\/?/, '').split('/');
+}
+
+export function App() {
+  const [first, arg] = useRoute();
+  const page = PAGES.some(([p]) => p === first) ? first : 'break-it';
+  return (
+    <>
+      <header>
+        <a className="brand" href="#/break-it">
+          Slipway
+        </a>
+        <nav aria-label="Pages">
+          {PAGES.map(([p, label]) => (
+            <a key={p} href={`#/${p}`} aria-current={p === page ? 'page' : undefined}>
+              {label}
+            </a>
+          ))}
+        </nav>
+      </header>
+      {DEMO && (
+        <p className="demo">Demo mode: everything here is invented data held in this browser tab. No real Stripe or HubSpot account is involved.</p>
+      )}
+      <main>
+        {page === 'connections' && <Connections />}
+        {page === 'go-live' && <GoLive />}
+        {page === 'break-it' && <BreakIt />}
+        {page === 'incidents' && <Incidents id={arg} />}
+        {page === 'score' && <Score />}
+      </main>
+    </>
+  );
+}

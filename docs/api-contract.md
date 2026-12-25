@@ -1,0 +1,109 @@
+# API contract for the web UI
+
+Written by the web module so the server (`src/api`) can be built to it. The TypeScript source of truth is
+`web/src/api.ts`: the types below are defined there, and `realApi` in that file makes exactly these calls.
+
+All paths are under `/api`. Bodies and responses are JSON. Times are ISO 8601 strings. Money amounts are in
+the smallest currency unit. A failed call answers with a non-2xx status and `{ "error": "one plain sentence" }`,
+which the UI shows as written.
+
+## Endpoints
+
+| Method and path | Request body | Response |
+|---|---|---|
+| `GET /api/connections` | none | `Connection[]`, one per provider |
+| `POST /api/connections/:provider/reconnect` | none | `Connection` (the reconnected one) |
+| `GET /api/golive` | none | `Gate[]`, all eight, in checklist order |
+| `POST /api/golive/:gate/check` | `{ signedOffBy?: string }` (required for `sign_off`) | `Gate[]` after the check; `409` if an earlier gate has not passed |
+| `GET /api/lab` | none | `LabState` |
+| `POST /api/lab/customers` | `{ name: string, email: string }` | `LabState` |
+| `PATCH /api/lab/customers/:id` | `{ name?: string, email?: string }` | `LabState` |
+| `POST /api/lab/payments` | `{ customerId: string, amount: number }` | `LabState` |
+| `POST /api/lab/faults/:faultId` | none | `LabState` (fault switched on) |
+| `DELETE /api/lab/faults/:faultId` | none | `LabState` (fault switched off) |
+| `GET /api/incidents` | none | `Incident[]`, newest first |
+| `POST /api/incidents/:id/replay` | none | `Incident` after its affected records were queued again |
+| `GET /api/score/runs` | none | `NightlyRun[]`, newest first, failed runs included |
+
+`:provider` is `stripe` or `hubspot`. `:gate` is a `GateId`. `:faultId` is a `FaultId` from `src/core/types.ts`.
+
+The UI polls: `GET /api/lab` every 0.5 s on the Break it page, `GET /api/connections` and `GET /api/incidents`
+every 2 s on their pages. The other pages load once and again after each action.
+
+## Shapes
+
+```ts
+interface Connection {
+  provider: 'stripe' | 'hubspot';
+  status: 'active' | 'paused_auth' | 'paused_outage' | 'disconnected';
+  account: string;              // name shown on the card
+  lastEvent: string | null;     // e.g. "customer.updated received"
+  lastEventAt: string | null;
+  note: string | null;          // why it is not healthy, when it is not
+}
+
+type GateId = 'credentials' | 'permissions' | 'required_fields' | 'mapping'
+            | 'dry_run' | 'test_run' | 'sign_off' | 'live';
+
+interface Gate {
+  id: GateId;
+  status: 'passed' | 'failed' | 'waiting';
+  evidence: string;             // one or two plain sentences
+  checkedAt: string | null;
+}
+
+interface LabState {
+  stripe: {
+    customers: { id: string; name: string; email: string; sync: 'in_sync' | 'pending' }[];
+    payments: { id: string; customerId: string; amount: number; currency: string; sync: 'in_sync' | 'pending' }[];
+  };
+  hubspot: {
+    contacts: { id: string; stripeCustomerId: string; name: string; email: string }[];
+    deals: { id: string; stripePaymentId: string; amount: number; contactId: string | null }[];
+  };
+  activeFaults: FaultId[];
+  feed: { id: number; at: string; kind: 'action' | 'fault' | 'effect' | 'recovery'; text: string }[]; // newest first, at most 50
+}
+
+interface Incident {
+  id: string;
+  cause: Cause;                 // src/core/types.ts
+  side: Side;                   // src/core/types.ts
+  provider: 'stripe' | 'hubspot' | null;
+  state: 'open' | 'recovering' | 'resolved';
+  detectedAt: string;
+  resolvedAt: string | null;
+  summary: string;
+  fix: string;
+  affected: string[];           // Stripe ids of the records it touched
+  actions: string[];            // what was done, oldest first
+}
+
+interface NightlyRun {
+  id: string;
+  startedAt: string;
+  seed: number;
+  status: 'passed' | 'failed';  // passed: nothing lost, nothing duplicated, every cause identified
+  faultsInjected: number;
+  recordsLost: number;
+  recordsDuplicated: number;
+  causesCorrect: number;
+  causesTotal: number;
+  note: string | null;          // why it failed, when it did
+}
+```
+
+## What the UI relies on
+
+- `sync` on a Stripe-side row is the server's own verdict: `in_sync` only when the HubSpot copy matches the
+  current Stripe record. The UI pairs rows by `stripeCustomerId` and `stripePaymentId` and does not compare fields.
+- A one-off fault (duplicate, out of order, dropped, timeout after success, worker crash) leaves `activeFaults`
+  once it has hit a record. A lasting one stays until it is cleared, or for `bad_signature` and `auth_expired`
+  until the provider is reconnected.
+- `feed` entries are full sentences. The UI adds nothing to them but the time and the kind.
+- Sign-off is refused without a name.
+
+## Demo mode
+
+Until the server exists the UI runs on the in-memory demo in `web/src/api.ts` (clearly marked there). Build or
+run with `VITE_API=real` to make the UI call the endpoints above instead.

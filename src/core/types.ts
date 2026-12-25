@@ -396,3 +396,31 @@ export interface FaultLayer {
   /** The answer key: what was injected and when. */
   truth(): GroundTruth[];
 }
+
+// ---------- the sync engine (product) and the world it runs in (lab) ----------
+
+export interface SyncEngine {
+  /** The receiver. Checks the signature, stores the event in the inbox (dropping duplicates), enqueues a job, answers fast. */
+  receiveWebhook(tenantId: TenantId, provider: Provider, req: HttpRequest): Promise<HttpResponse>;
+  /** Claim and run one job. Resolves false when nothing was claimable. */
+  runOnce(workerId: string): Promise<boolean>;
+  /** List the provider's own event log since the last checkpoint and enqueue anything that never arrived. Resolves how many events were recovered. */
+  sweep(tenantId: TenantId): Promise<number>;
+  /** Housekeeping: return expired leases to the queue, turn new evidence into incidents, resolve incidents whose cause has gone. */
+  tick(): Promise<void>;
+  /** The customer supplied new credentials. Stores them and lifts an auth pause. */
+  reconnect(tenantId: TenantId, provider: Provider, secrets: { token?: string; webhookSecret?: string }): Promise<void>;
+}
+
+/** One simulated customer: both simulators, the fault layer between them and the engine, and the engine itself. */
+export interface World {
+  tenantId: TenantId;
+  stripe: StripeSim;
+  hubspot: HubSpotSim;
+  faults: FaultLayer;
+  engine: SyncEngine;
+  /** One scheduler step: deliver due webhooks through the fault layer to the receiver, then run one job. Resolves false when there was nothing to do at the current time. */
+  step(): Promise<boolean>;
+  /** Keep stepping, sweeping and ticking, advancing the clock where needed, until the queue is empty and a sweep finds nothing. */
+  settle(): Promise<void>;
+}

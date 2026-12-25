@@ -1,0 +1,480 @@
+// The server contract the web UI codes against. The same contract is written out in docs/api-contract.md.
+// Two implementations behind one flag: `realApi` calls the server, `createDemoApi` is an in-memory stand-in.
+import type { Cause, FaultId, Provider, Side } from '../../src/core/types.ts';
+import { FAULT_TRUTH } from '../../src/core/types.ts';
+
+export type { Cause, FaultId, Provider, Side };
+
+// ---------- types ----------
+
+export interface Connection {
+  provider: Provider;
+  status: 'active' | 'paused_auth' | 'paused_outage' | 'disconnected';
+  account: string;
+  /** What the last event was, e.g. "customer.updated received". */
+  lastEvent: string | null;
+  lastEventAt: string | null; // ISO
+  /** Why it is not healthy, when it is not. */
+  note: string | null;
+}
+
+export type GateId =
+  | 'credentials'
+  | 'permissions'
+  | 'required_fields'
+  | 'mapping'
+  | 'dry_run'
+  | 'test_run'
+  | 'sign_off'
+  | 'live';
+
+/** Always returned in checklist order. A gate can only be checked when every gate before it has passed. */
+export interface Gate {
+  id: GateId;
+  status: 'passed' | 'failed' | 'waiting';
+  evidence: string;
+  checkedAt: string | null; // ISO
+}
+
+export type SyncMark = 'in_sync' | 'pending';
+export interface LabCustomer { id: string; name: string; email: string; sync: SyncMark }
+/** amount is in the smallest currency unit. */
+export interface LabPayment { id: string; customerId: string; amount: number; currency: string; sync: SyncMark }
+export interface LabContact { id: string; stripeCustomerId: string; name: string; email: string }
+export interface LabDeal { id: string; stripePaymentId: string; amount: number; contactId: string | null }
+export interface FeedEntry { id: number; at: string; kind: 'action' | 'fault' | 'effect' | 'recovery'; text: string }
+
+export interface LabState {
+  stripe: { customers: LabCustomer[]; payments: LabPayment[] };
+  hubspot: { contacts: LabContact[]; deals: LabDeal[] };
+  activeFaults: FaultId[];
+  /** Newest first, at most 50. */
+  feed: FeedEntry[];
+}
+
+export interface Incident {
+  id: string;
+  cause: Cause;
+  side: Side;
+  provider: Provider | null;
+  state: 'open' | 'recovering' | 'resolved';
+  detectedAt: string; // ISO
+  resolvedAt: string | null;
+  summary: string;
+  fix: string;
+  /** Stripe ids of the records it touched. */
+  affected: string[];
+  /** What was done about it, oldest first. */
+  actions: string[];
+}
+
+export interface NightlyRun {
+  id: string;
+  startedAt: string; // ISO
+  seed: number;
+  /** passed: nothing lost, nothing duplicated, every cause identified. */
+  status: 'passed' | 'failed';
+  faultsInjected: number;
+  recordsLost: number;
+  recordsDuplicated: number;
+  causesCorrect: number;
+  causesTotal: number;
+  /** Why it failed, when it did. */
+  note: string | null;
+}
+
+export interface Api {
+  connections(): Promise<Connection[]>;
+  reconnect(provider: Provider): Promise<Connection>;
+  gates(): Promise<Gate[]>;
+  checkGate(id: GateId, signedOffBy?: string): Promise<Gate[]>;
+  lab(): Promise<LabState>;
+  addCustomer(input: { name: string; email: string }): Promise<LabState>;
+  editCustomer(id: string, patch: { name?: string; email?: string }): Promise<LabState>;
+  takePayment(input: { customerId: string; amount: number }): Promise<LabState>;
+  injectFault(id: FaultId): Promise<LabState>;
+  clearFault(id: FaultId): Promise<LabState>;
+  incidents(): Promise<Incident[]>;
+  replayIncident(id: string): Promise<Incident>;
+  runs(): Promise<NightlyRun[]>;
+}
+
+/** The ten faults, in plain words. Typed against FaultId so a new fault cannot be forgotten here. */
+export const FAULTS: Record<FaultId, { title: string; simulates: string }> = {
+  duplicate_webhook: { title: 'Duplicate webhook', simulates: 'Stripe sends the next event twice.' },
+  out_of_order: { title: 'Out of order', simulates: 'The next event arrives after a newer event for the same record.' },
+  dropped_webhook: { title: 'Dropped webhook', simulates: 'Stripe sends the next event but it never arrives.' },
+  bad_signature: { title: 'Bad signature', simulates: 'The Stripe signing secret was changed, so every webhook fails its signature check.' },
+  auth_expired: { title: 'Expired login', simulates: 'The HubSpot token has expired, so HubSpot refuses every call.' },
+  rate_limit: { title: 'Rate limit', simulates: 'HubSpot refuses calls for a short while because too many were made.' },
+  provider_down: { title: 'HubSpot down', simulates: 'HubSpot answers every call with a server error for a short while.' },
+  timeout_after_success: { title: 'Timeout after success', simulates: 'HubSpot saves the next write but its answer never comes back.' },
+  schema_drift: { title: 'Field removed', simulates: 'A HubSpot admin deleted a contact field that the mapping writes to.' },
+  worker_crash: { title: 'Worker crash', simulates: 'The Slipway worker stops halfway through the next job.' },
+};
+
+// ---------- real implementation: the server in src/api ----------
+
+async function call<T>(method: string, path: string, body?: unknown): Promise<T> {
+  const res = await fetch(`/api${path}`, {
+    method,
+    headers: body === undefined ? undefined : { 'content-type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  if (!res.ok) {
+    const problem = (await res.json().catch(() => null)) as { error?: string } | null;
+    throw new Error(problem?.error ?? `${method} /api${path} failed with status ${res.status}`);
+  }
+  return (await res.json()) as T;
+}
+
+const realApi: Api = {
+  connections: () => call('GET', '/connections'),
+  reconnect: (provider) => call('POST', `/connections/${provider}/reconnect`),
+  gates: () => call('GET', '/golive'),
+  checkGate: (id, signedOffBy) => call('POST', `/golive/${id}/check`, { signedOffBy }),
+  lab: () => call('GET', '/lab'),
+  addCustomer: (input) => call('POST', '/lab/customers', input),
+  editCustomer: (id, patch) => call('PATCH', `/lab/customers/${id}`, patch),
+  takePayment: (input) => call('POST', '/lab/payments', input),
+  injectFault: (id) => call('POST', `/lab/faults/${id}`),
+  clearFault: (id) => call('DELETE', `/lab/faults/${id}`),
+  incidents: () => call('GET', '/incidents'),
+  replayIncident: (id) => call('POST', `/incidents/${id}/replay`),
+  runs: () => call('GET', '/score/runs'),
+};
+
+// =====================================================================================================
+// DEMO IMPLEMENTATION. Not the product. Invented data held in the browser tab, with a small imitation of
+// the sync pipeline so the pages behave: a change in Stripe reaches HubSpot a moment later, and an
+// injected fault changes what happens next. Delete this block once every page runs against the server.
+// =====================================================================================================
+
+type Job = { kind: 'customer' | 'payment'; id: string; runAt: number; held: FaultId | null; retry: 'sweep' | 'lease' | 'timeout' | null };
+
+/** Faults that stop HubSpot writes until they are lifted. */
+const BLOCKERS = ['auth_expired', 'rate_limit', 'provider_down', 'schema_drift'] as const;
+
+const HOLD_TEXT: Record<(typeof BLOCKERS)[number], (id: string) => string> = {
+  auth_expired: (id) => `HubSpot answered 401 for ${id}: the token has expired. The connection is paused and the job is held without using up an attempt.`,
+  rate_limit: (id) => `HubSpot answered 429 for ${id}. The job waits for as long as HubSpot asked.`,
+  provider_down: (id) => `HubSpot answered 503 for ${id}. Calls to HubSpot are paused until a single probe call succeeds.`,
+  schema_drift: (id) => `HubSpot answered 400 for ${id}: a mapped contact field no longer exists. Customer updates are paused; payments keep flowing.`,
+};
+
+const LIFT_TEXT: Partial<Record<FaultId, string>> = {
+  bad_signature: "Signing secret updated. The sweep read Stripe's event log and queued every event that had been rejected.",
+  auth_expired: 'HubSpot token renewed. Held jobs were released; none used up an attempt.',
+  rate_limit: "HubSpot's rate limit window passed. Waiting jobs continue.",
+  provider_down: 'A probe call to HubSpot succeeded, so held jobs continue.',
+  schema_drift: 'The contact field exists again. Customer updates are flowing.',
+};
+
+const INCIDENT_TEXT: Partial<Record<FaultId, [summary: string, fix: string]>> = {
+  dropped_webhook: ['Stripe sent an event that never arrived as a webhook.', "The sweep of Stripe's event log finds it and syncs the record."],
+  bad_signature: ['Stripe webhooks are failing their signature check.', 'Reconnect Stripe so the current signing secret is stored. The sweep then recovers what was missed.'],
+  auth_expired: ['HubSpot is refusing the stored token (401).', 'Reconnect HubSpot. Held jobs continue afterwards and none is lost.'],
+  rate_limit: ['HubSpot refused calls because its rate limit was reached (429).', 'Slipway waits for as long as HubSpot asked, then continues.'],
+  provider_down: ['HubSpot answered with server errors (503).', 'Slipway paused HubSpot calls and probes with a single call until it answers again.'],
+  timeout_after_success: ['A HubSpot write timed out, so it was unclear whether it had been saved.', 'Slipway retried with an upsert keyed on the Stripe id, which cannot create a second record.'],
+  schema_drift: ['HubSpot rejected a contact write because a mapped field no longer exists.', 'Restore the field in HubSpot or take it out of the mapping. Only customer updates are paused.'],
+  worker_crash: ['A worker stopped while it held a job.', 'The lease ran out and another worker ran the job again. The job is safe to repeat.'],
+};
+
+function createDemoApi(): Api {
+  const iso = (msAgo = 0) => new Date(Date.now() - msAgo).toISOString();
+  const out = <T,>(value: T) => Promise.resolve(structuredClone(value));
+  const HOUR = 3_600_000;
+  const DAY = 24 * HOUR;
+  let seq = 1003;
+  let hubSeq = 5504;
+  let feedSeq = 0;
+
+  const customers: LabCustomer[] = [
+    { id: 'cus_1001', name: 'Ilse Brandvold', email: 'ilse.brandvold@example.test', sync: 'in_sync' },
+    { id: 'cus_1002', name: 'Joren Akintola', email: 'joren.akintola@example.test', sync: 'in_sync' },
+    { id: 'cus_1003', name: 'Pim Castellane', email: 'pim.castellane@example.test', sync: 'in_sync' },
+  ];
+  const payments: LabPayment[] = [
+    { id: 'pi_0901', customerId: 'cus_1001', amount: 4900, currency: 'eur', sync: 'in_sync' },
+    { id: 'pi_0902', customerId: 'cus_1003', amount: 12900, currency: 'eur', sync: 'in_sync' },
+  ];
+  const contacts: LabContact[] = customers.map((c, i) => ({ id: String(5501 + i), stripeCustomerId: c.id, name: c.name, email: c.email }));
+  const deals: LabDeal[] = [
+    { id: '5504', stripePaymentId: 'pi_0901', amount: 4900, contactId: '5501' },
+    { id: '5505', stripePaymentId: 'pi_0902', amount: 12900, contactId: '5503' },
+  ];
+  hubSeq = 5505;
+
+  const feed: FeedEntry[] = [];
+  const faults = new Map<FaultId, number | null>(); // value: when a timed fault ends by itself
+  const jobs: Job[] = [];
+  const rejected: Job[] = []; // webhooks refused for a bad signature, waiting for the sweep
+
+  const conns: Record<Provider, Connection> = {
+    stripe: { provider: 'stripe', status: 'active', account: 'Fernhollow Cycles (test account acct_demo_7Q2)', lastEvent: 'payment_intent.succeeded received', lastEventAt: iso(2 * HOUR), note: null },
+    hubspot: { provider: 'hubspot', status: 'active', account: 'Fernhollow Cycles sandbox (hub 40021)', lastEvent: 'deal 5505 written', lastEventAt: iso(2 * HOUR), note: null },
+  };
+
+  const incidents: Incident[] = [
+    {
+      id: 'inc_0007', ...FAULT_TRUTH.rate_limit, state: 'resolved', detectedAt: iso(26 * HOUR), resolvedAt: iso(26 * HOUR - 40_000),
+      summary: INCIDENT_TEXT.rate_limit![0], fix: INCIDENT_TEXT.rate_limit![1], affected: ['cus_1002', 'pi_0902'],
+      actions: ['Held 2 jobs for 40 seconds, the time HubSpot asked for.', 'Ran both jobs again. Both records are in sync.'],
+    },
+  ];
+
+  const gates: Gate[] = [
+    { id: 'credentials', status: 'passed', evidence: 'Stripe key accepted for account acct_demo_7Q2. HubSpot token accepted for hub 40021.', checkedAt: iso(3 * HOUR) },
+    { id: 'permissions', status: 'passed', evidence: 'HubSpot token can read and write contacts and deals. Stripe key can read customers, payments and events.', checkedAt: iso(3 * HOUR) },
+    { id: 'required_fields', status: 'passed', evidence: 'Contact field stripe_customer_id and deal field stripe_payment_intent_id exist and hold unique values.', checkedAt: iso(3 * HOUR) },
+    { id: 'mapping', status: 'passed', evidence: 'Mapping version 3: 6 contact fields and 4 deal fields. Every target field exists with a matching type.', checkedAt: iso(3 * HOUR) },
+    { id: 'dry_run', status: 'failed', evidence: 'Dry run on 20 records: 18 would sync, 2 would fail. Both are customers with no email, and the mapping matches contacts by email.', checkedAt: iso(2 * HOUR) },
+    { id: 'test_run', status: 'waiting', evidence: 'Not run yet.', checkedAt: null },
+    { id: 'sign_off', status: 'waiting', evidence: 'Nobody has signed off yet.', checkedAt: null },
+    { id: 'live', status: 'waiting', evidence: 'Not live.', checkedAt: null },
+  ];
+
+  const night = (n: number) => new Date(new Date(Date.now() - n * DAY).setHours(2, 0, 0, 0)).toISOString();
+  const run = (n: number, seed: number, lost: number, dup: number, correct: number, note: string | null = null, injected = 10): NightlyRun => ({
+    id: `run_${seed}`, startedAt: night(n), seed, status: note ? 'failed' : 'passed', faultsInjected: injected,
+    recordsLost: lost, recordsDuplicated: dup, causesCorrect: correct, causesTotal: injected, note,
+  });
+  const runs: NightlyRun[] = [
+    run(0, 48213, 0, 0, 10),
+    run(1, 48212, 0, 0, 10),
+    run(2, 48211, 0, 0, 9, 'One cause was wrong: a timeout after a successful write was reported as a HubSpot outage.'),
+    run(3, 48210, 0, 0, 10),
+    run(4, 48209, 1, 0, 10, 'One payment was missing from HubSpot after a dropped webhook. The sweep window was too short.'),
+    run(5, 48208, 0, 0, 4, 'The run stopped after 4 of 10 faults because the test database did not start. Counts cover those 4 only.', 4),
+    run(6, 48207, 0, 0, 10),
+  ];
+
+  const say = (kind: FeedEntry['kind'], text: string) => {
+    feed.unshift({ id: ++feedSeq, at: iso(), kind, text });
+    feed.length = Math.min(feed.length, 50);
+  };
+
+  const openIncident = (fault: FaultId, record: string) => {
+    const truth = FAULT_TRUTH[fault];
+    let inc = incidents.find((i) => i.cause === truth.cause && i.state !== 'resolved');
+    if (!inc) {
+      const [summary, fix] = INCIDENT_TEXT[fault] ?? ['', ''];
+      inc = { id: `inc_${String(incidents.length + 7).padStart(4, '0')}`, ...truth, state: 'open', detectedAt: iso(), resolvedAt: null, summary, fix, affected: [], actions: [] };
+      incidents.unshift(inc);
+    }
+    if (!inc.affected.includes(record)) inc.affected.push(record);
+  };
+
+  const resolveIncident = (fault: FaultId, action: string) => {
+    const inc = incidents.find((i) => i.cause === FAULT_TRUTH[fault].cause && i.state !== 'resolved');
+    if (!inc) return;
+    inc.state = 'resolved';
+    inc.resolvedAt = iso();
+    inc.actions.push(action);
+  };
+
+  /** At most one waiting job per record, as in the real queue: a second change rides on the first job. */
+  const enqueue = (job: Job) => {
+    if (!jobs.some((j) => j.id === job.id)) jobs.push(job);
+  };
+
+  /** A change happened in Stripe: an event is created and its webhook sets off. */
+  const emit = (kind: Job['kind'], id: string, type: string) => {
+    const evt = `evt_${++seq}`;
+    const job: Job = { kind, id, runAt: Date.now() + 900, held: null, retry: null };
+    say('action', `Stripe: ${type} for ${id}. Webhook ${evt} sent.`);
+    if (faults.has('bad_signature')) {
+      rejected.push(job);
+      openIncident('bad_signature', id);
+      conns.stripe.note = 'Webhooks are failing their signature check. Reconnect to store the current signing secret.';
+      return say('effect', `Webhook ${evt} rejected: its signature does not match the stored signing secret. ${id} stays pending until Stripe is reconnected.`);
+    }
+    if (faults.delete('dropped_webhook')) {
+      enqueue({ ...job, runAt: Date.now() + 5000, retry: 'sweep' });
+      return say('effect', `Webhook ${evt} never arrived, so nothing has been told about ${id}. The sweep of Stripe's event log runs in a few seconds.`);
+    }
+    if (faults.delete('duplicate_webhook')) say('effect', `Webhook ${evt} arrived twice. The inbox kept the first and dropped the second because that event id was already stored. No incident raised.`);
+    if (faults.delete('out_of_order')) say('effect', `Webhook ${evt} arrived after a newer event for ${id}. The job reads the current record from Stripe, so the stale event cannot overwrite newer data.`);
+    conns.stripe.lastEvent = `${type} received`;
+    conns.stripe.lastEventAt = iso();
+    enqueue(job);
+  };
+
+  /** Upsert into HubSpot keyed on the Stripe id. Running it twice leaves one record. */
+  const write = (job: Job): string => {
+    let text: string;
+    if (job.kind === 'customer') {
+      const c = customers.find((x) => x.id === job.id)!;
+      let h = contacts.find((x) => x.stripeCustomerId === c.id);
+      text = `contact ${h ? `${h.id} updated` : `${hubSeq + 1} created`}`;
+      if (!h) contacts.push((h = { id: String(++hubSeq), stripeCustomerId: c.id, name: '', email: '' }));
+      h.name = c.name;
+      h.email = c.email;
+    } else {
+      const p = payments.find((x) => x.id === job.id)!;
+      let d = deals.find((x) => x.stripePaymentId === p.id);
+      text = `deal ${d ? `${d.id} updated` : `${hubSeq + 1} created`}`;
+      if (!d) deals.push((d = { id: String(++hubSeq), stripePaymentId: p.id, amount: 0, contactId: null }));
+      d.amount = p.amount;
+      d.contactId = contacts.find((x) => x.stripeCustomerId === p.customerId)?.id ?? null;
+    }
+    conns.hubspot.lastEvent = `${text.replace(/ (created|updated)$/, '')} written`;
+    conns.hubspot.lastEventAt = iso();
+    return text;
+  };
+
+  const lift = (fault: FaultId) => {
+    if (!faults.delete(fault)) return;
+    if (fault === 'bad_signature') {
+      rejected.splice(0).forEach(enqueue);
+      conns.stripe.note = null;
+    }
+    if (fault === 'auth_expired' || fault === 'provider_down') {
+      conns.hubspot.status = 'active';
+      conns.hubspot.note = null;
+    }
+    const text = LIFT_TEXT[fault];
+    if (!text) return; // a one-off fault that was switched off before it hit anything
+    say('recovery', text);
+    resolveIncident(fault, text);
+  };
+
+  const tick = () => {
+    const now = Date.now();
+    for (const [fault, until] of [...faults]) if (until !== null && until <= now) lift(fault);
+    for (const job of [...jobs]) {
+      if (job.runAt > now) continue;
+      const { id } = job;
+      if (job.retry === 'sweep') {
+        job.retry = null;
+        openIncident('dropped_webhook', id);
+        const text = `The sweep found the event for ${id} in Stripe's event log and queued it.`;
+        say('recovery', text);
+        resolveIncident('dropped_webhook', text);
+      }
+      const block = BLOCKERS.find((f) => faults.has(f) && (f !== 'schema_drift' || job.kind === 'customer'));
+      if (block) {
+        if (job.held !== block) {
+          job.held = block;
+          openIncident(block, id);
+          say('effect', HOLD_TEXT[block](id));
+          if (block === 'auth_expired') Object.assign(conns.hubspot, { status: 'paused_auth', note: 'HubSpot refused the token. Reconnect to renew it.' });
+          if (block === 'provider_down') Object.assign(conns.hubspot, { status: 'paused_outage', note: 'HubSpot is answering with server errors. Calls resume by themselves when a probe succeeds.' });
+        }
+        continue;
+      }
+      job.held = null;
+      // A deal is linked to its contact, so it waits until the customer has arrived.
+      if (job.kind === 'payment' && !contacts.some((c) => c.stripeCustomerId === payments.find((p) => p.id === id)?.customerId)) continue;
+      if (job.retry === null && faults.delete('worker_crash')) {
+        job.retry = 'lease';
+        job.runAt = now + 3000;
+        openIncident('worker_crash', id);
+        say('effect', `The worker stopped halfway through the job for ${id}. Its lease on the job runs out in 3 seconds.`);
+        continue;
+      }
+      if (job.retry === null && faults.delete('timeout_after_success')) {
+        write(job);
+        job.retry = 'timeout';
+        job.runAt = now + 2500;
+        openIncident('timeout_after_success', id);
+        say('effect', `HubSpot saved ${id} but its answer timed out, so Slipway cannot tell whether the write happened. It will try again.`);
+        continue;
+      }
+      const result = write(job);
+      if (job.retry === 'lease') {
+        const text = `The lease ran out and another worker took the job for ${id}. Nothing was written twice.`;
+        say('recovery', text);
+        resolveIncident('worker_crash', text);
+      }
+      if (job.retry === 'timeout') {
+        const text = `The retry for ${id} upserted on the Stripe id and found the record already there: one record, not two.`;
+        say('recovery', text);
+        resolveIncident('timeout_after_success', text);
+      }
+      const record = job.kind === 'customer' ? customers.find((c) => c.id === id) : payments.find((p) => p.id === id);
+      if (record) record.sync = 'in_sync';
+      say('effect', `HubSpot: ${result} from ${id}. In sync.`);
+      jobs.splice(jobs.indexOf(job), 1);
+    }
+  };
+  setInterval(tick, 300);
+
+  const lab = (): Promise<LabState> => out({ stripe: { customers, payments }, hubspot: { contacts, deals }, activeFaults: [...faults.keys()], feed });
+
+  return {
+    connections: () => out(Object.values(conns)),
+    reconnect(provider) {
+      say('action', `${provider === 'stripe' ? 'Stripe' : 'HubSpot'} reconnected.`);
+      lift(provider === 'stripe' ? 'bad_signature' : 'auth_expired');
+      return out(conns[provider]);
+    },
+    gates: () => out(gates),
+    checkGate(id, signedOffBy) {
+      const i = gates.findIndex((g) => g.id === id);
+      const gate = gates[i];
+      if (!gate) return Promise.reject(new Error('No such gate.'));
+      if (gates.slice(0, i).some((g) => g.status !== 'passed')) return Promise.reject(new Error('An earlier gate has not passed yet.'));
+      const name = signedOffBy?.trim();
+      if (id === 'sign_off' && !name) return Promise.reject(new Error('A sign-off needs the name of the person signing.'));
+      const today = new Date().toLocaleDateString();
+      const evidence: Partial<Record<GateId, string>> = {
+        dry_run: 'Dry run on 20 records: all 20 would sync. Nothing was written to HubSpot.',
+        test_run: 'Test run wrote 5 customers and 3 payments to HubSpot and read them back. All 8 matched.',
+        sign_off: `Signed off by ${name} on ${today}.`,
+        live: `Live since ${today}.`,
+      };
+      Object.assign(gate, { status: 'passed', evidence: evidence[id] ?? gate.evidence, checkedAt: iso() });
+      return out(gates);
+    },
+    lab,
+    addCustomer({ name, email }) {
+      const id = `cus_${++seq}`;
+      customers.push({ id, name, email, sync: 'pending' });
+      emit('customer', id, 'customer.created');
+      return lab();
+    },
+    editCustomer(id, patch) {
+      const c = customers.find((x) => x.id === id);
+      if (!c) return Promise.reject(new Error('No such customer.'));
+      Object.assign(c, patch, { sync: 'pending' });
+      emit('customer', id, 'customer.updated');
+      return lab();
+    },
+    takePayment({ customerId, amount }) {
+      if (!customers.some((c) => c.id === customerId)) return Promise.reject(new Error('No such customer.'));
+      const id = `pi_${++seq}`;
+      payments.push({ id, customerId, amount, currency: 'eur', sync: 'pending' });
+      emit('payment', id, 'payment_intent.succeeded');
+      return lab();
+    },
+    injectFault(id) {
+      faults.set(id, id === 'rate_limit' || id === 'provider_down' ? Date.now() + 8000 : null);
+      say('fault', `Fault switched on: ${FAULTS[id].title}. ${FAULTS[id].simulates}`);
+      return lab();
+    },
+    clearFault(id) {
+      say('action', `Fault switched off: ${FAULTS[id].title}.`);
+      lift(id);
+      return lab();
+    },
+    incidents: () => out(incidents),
+    replayIncident(id) {
+      const inc = incidents.find((i) => i.id === id);
+      if (!inc) return Promise.reject(new Error('No such incident.'));
+      for (const rec of inc.affected) enqueue({ kind: rec.startsWith('cus_') ? 'customer' : 'payment', id: rec, runAt: Date.now() + 600, held: null, retry: null });
+      const text = `Replayed ${inc.affected.length} affected records. Writes are keyed on the Stripe id, so a replay cannot create a second record.`;
+      inc.actions.push(text);
+      say('action', `Incident ${inc.id}: ${text}`);
+      return out(inc);
+    },
+    runs: () => out(runs),
+  };
+}
+
+// ---------- the one flag ----------
+
+/** Build or run with VITE_API=real to call the server. Anything else uses the demo implementation. */
+export const DEMO = import.meta.env.VITE_API !== 'real';
+export const api: Api = DEMO ? createDemoApi() : realApi;

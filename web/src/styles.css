@@ -1,0 +1,129 @@
+:root {
+  --accent: #0f5c8a;
+  --accent-soft: #e6f0f6;
+  --ink: #1c2126;
+  --muted: #56606b;
+  --line: #d3d9df;
+  --paper: #ffffff;
+  --ground: #f5f6f7;
+  font-family: system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
+  font-size: 16px;
+  line-height: 1.5;
+  color: var(--ink);
+  background: var(--ground);
+}
+
+* { box-sizing: border-box; }
+body { margin: 0; }
+h1 { font-size: 1.6rem; margin: 0 0 0.25rem; }
+h2 { font-size: 1.05rem; margin: 0; }
+h3 { font-size: 0.95rem; margin: 1rem 0 0.25rem; }
+p { margin: 0.4rem 0; }
+code { font-family: ui-monospace, 'Cascadia Mono', Consolas, monospace; font-size: 0.85em; color: var(--muted); }
+a { color: var(--accent); }
+
+:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+
+header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 1.5rem;
+  padding: 0.75rem 1rem;
+  background: var(--paper);
+  border-bottom: 1px solid var(--line);
+}
+.brand { font-weight: 700; font-size: 1.1rem; color: var(--ink); text-decoration: none; }
+nav { display: flex; flex-wrap: wrap; gap: 0.25rem; }
+nav a { padding: 0.35rem 0.7rem; border-radius: 6px; color: var(--ink); text-decoration: none; }
+nav a:hover { background: var(--accent-soft); }
+nav a[aria-current] { background: var(--accent); color: #fff; font-weight: 600; text-decoration: underline; }
+
+.demo { margin: 0; padding: 0.4rem 1rem; font-size: 0.9rem; background: var(--accent-soft); border-bottom: 1px solid var(--line); }
+main { max-width: 1400px; margin: 0 auto; padding: 1.25rem 1rem 3rem; }
+.lead { max-width: 60rem; margin-bottom: 1rem; color: var(--muted); }
+.meta { font-size: 0.85rem; color: var(--muted); }
+.note { padding-left: 0.6rem; border-left: 3px solid var(--ink); }
+.problem { padding: 0.5rem 0.75rem; border: 2px solid var(--ink); border-radius: 6px; background: var(--paper); font-weight: 600; }
+
+.card { background: var(--paper); border: 1px solid var(--line); border-radius: 8px; padding: 1rem; }
+.cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr)); gap: 1rem; }
+.row { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 0.5rem; }
+dl { display: grid; grid-template-columns: max-content 1fr; gap: 0.25rem 1rem; margin: 0.75rem 0; }
+dt { color: var(--muted); }
+dd { margin: 0; overflow-wrap: anywhere; }
+
+button {
+  font: inherit;
+  font-weight: 600;
+  padding: 0.45rem 0.9rem;
+  border: 2px solid var(--accent);
+  border-radius: 6px;
+  background: var(--accent);
+  color: #fff;
+  cursor: pointer;
+}
+button:hover { filter: brightness(1.1); }
+button.quiet { background: var(--paper); color: var(--accent); }
+button.on { box-shadow: inset 0 0 0 2px #fff; text-decoration: underline; }
+label { display: block; margin: 0.5rem 0; font-size: 0.9rem; font-weight: 600; }
+input, select {
+  display: block;
+  width: 100%;
+  margin-top: 0.2rem;
+  padding: 0.4rem 0.5rem;
+  font: inherit;
+  color: inherit;
+  background: var(--paper);
+  border: 1px solid var(--muted);
+  border-radius: 6px;
+}
+
+/* Status pills: the word says it; the outline (solid, dashed, filled) repeats it without relying on colour. */
+.mark { display: inline-block; padding: 0.05rem 0.55rem; border-radius: 999px; font-size: 0.8rem; font-weight: 700; white-space: nowrap; border: 2px solid; }
+.mark-ok { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
+.mark-wait { border-style: dashed; border-color: var(--muted); color: var(--muted); background: var(--paper); }
+.mark-bad { border-color: var(--ink); color: #fff; background: var(--ink); }
+
+.gates { list-style: none; padding: 0; margin: 0; display: grid; gap: 0.75rem; max-width: 60rem; }
+.inline { display: flex; flex-wrap: wrap; align-items: end; gap: 0.75rem; }
+.inline label { flex: 1 1 14rem; margin: 0.5rem 0 0; }
+
+.actions { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr)); gap: 1rem; margin-bottom: 1.25rem; }
+.break { display: grid; gap: 1.25rem; align-items: start; }
+@media (min-width: 1100px) {
+  .break { grid-template-columns: minmax(0, 5fr) minmax(0, 3fr) minmax(0, 3fr); }
+}
+
+table { width: 100%; border-collapse: collapse; background: var(--paper); border: 1px solid var(--line); }
+caption { text-align: left; padding-bottom: 0.4rem; color: var(--muted); font-size: 0.9rem; }
+th, td { padding: 0.5rem 0.6rem; text-align: left; vertical-align: top; border-bottom: 1px solid var(--line); }
+thead th { border-bottom: 2px solid var(--ink); }
+.sync { table-layout: fixed; }
+.sync td + td, .sync thead th + th { border-left: 1px solid var(--line); }
+.sync td > * { display: block; overflow-wrap: anywhere; }
+.sync td > span { font-size: 0.85rem; color: var(--muted); }
+.sync td > .mark { display: inline-block; margin-top: 0.3rem; }
+.group { background: var(--ground); font-size: 0.85rem; }
+
+.faults, .feed, .list, .plain { list-style: none; padding: 0; margin: 0; }
+.faults li { padding: 0.5rem 0; border-bottom: 1px solid var(--line); }
+.faults p { margin: 0.25rem 0 0; font-size: 0.9rem; }
+.feed { max-height: 34rem; overflow-y: auto; background: var(--paper); border: 1px solid var(--line); border-radius: 8px; }
+.feed li { padding: 0.5rem 0.7rem; border-bottom: 1px solid var(--line); font-size: 0.9rem; border-left: 4px solid transparent; }
+.feed li > .meta { display: block; }
+.feed-fault { border-left-color: var(--ink) !important; }
+.feed-recovery { border-left-color: var(--accent) !important; }
+.plain li { padding: 0.15rem 0; }
+ol.plain { list-style: decimal; padding-left: 1.25rem; }
+
+.split { display: grid; gap: 1rem; align-items: start; }
+@media (min-width: 900px) {
+  .split { grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); }
+}
+.list a { display: grid; gap: 0.2rem; justify-items: start; padding: 0.7rem; margin-bottom: 0.5rem; background: var(--paper); border: 1px solid var(--line); border-radius: 8px; color: var(--ink); text-decoration: none; }
+.list a[aria-current] { border: 2px solid var(--accent); }
+.card > button { margin-top: 0.75rem; }
+
+.scroll { overflow-x: auto; }
+.runs { min-width: 46rem; }

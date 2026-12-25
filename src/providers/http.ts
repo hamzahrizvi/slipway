@@ -1,0 +1,127 @@
+import { ProviderError, TransportError } from '../core/types.ts';
+import type { AttemptSink, Clock, ErrorClass, HttpRequest, HttpResponse, Provider, Transport } from '../core/types.ts';
+
+export const DEFAULT_TIMEOUT_MS = 10_000;
+
+export interface Api {
+  provider: Provider;
+  baseUrl: string;
+  transport: Transport;
+  clock: Clock;
+  onAttempt: AttemptSink;
+  /** The key or token. Goes into the authorization header and nowhere else. */
+  secret: () => string;
+}
+
+function classify(status: number): ErrorClass {
+  if (status === 401 || status === 403) return 'auth';
+  if (status === 429) return 'rate_limit';
+  if (status >= 500 && status <= 599) return 'server';
+  if (status === 400 || status === 422) return 'validation';
+  if (status === 404) return 'not_found';
+  if (status === 409) return 'conflict';
+  return 'unknown';
+}
+
+const str = (v: unknown): string | null => (typeof v === 'string' ? v : null);
+
+/** The property named in HubSpot's `Property values were not valid: [{...}]` message. */
+function missingProperty(message: string): string | null {
+  try {
+    const list = JSON.parse(message.slice(message.indexOf('['), message.lastIndexOf(']') + 1)) as { error?: unknown; name?: unknown }[];
+    const hit = list.find((e) => e.error === 'PROPERTY_DOESNT_EXIST');
+    if (hit) return str(hit.name);
+  } catch {
+    // not the documented shape: fall through to the pattern
+  }
+  return /"name":\s*"([^"]+)"/.exec(message)?.[1] ?? null;
+}
+
+function toError(provider: Provider, res: HttpResponse, secret: string): ProviderError {
+  // A provider may echo the credential back in its error text. It must not reach detail.
+  const text = secret ? res.body.replaceAll(secret, '[redacted]') : res.body;
+  let detail: unknown;
+  try {
+    detail = JSON.parse(text);
+  } catch {
+    detail = undefined;
+  }
+  const body = (detail ?? {}) as { error?: { code?: unknown }; category?: unknown; message?: unknown };
+  let code: string | null;
+  if (provider === 'stripe') {
+    code = str(body.error?.code);
+  } else {
+    code = str(body.category);
+    const message = str(body.message) ?? '';
+    if (res.status === 400 && message.includes('PROPERTY_DOESNT_EXIST')) {
+      code = 'PROPERTY_DOESNT_EXIST';
+      detail = { property: missingProperty(message) };
+    }
+    const existingId = res.status === 409 ? /Existing ID: (\d+)/.exec(message)?.[1] : undefined;
+    if (existingId) detail = { existingId };
+  }
+
+  // Wait: retry-after (seconds), else HubSpot's interval header, else 10 s. The last two only on a 429.
+  const retryAfter = res.headers['retry-after'];
+  const interval = Number(res.headers['x-hubspot-ratelimit-interval-milliseconds']);
+  let retryAfterMs: number | null = null;
+  if (retryAfter && Number.isFinite(Number(retryAfter))) retryAfterMs = Number(retryAfter) * 1000;
+  else if (res.status === 429) retryAfterMs = interval > 0 ? interval : 10_000;
+
+  return new ProviderError({ provider, status: res.status, errorClass: classify(res.status), code, retryAfterMs, detail });
+}
+
+/**
+ * One call to a provider. `template` is the path with `:name` placeholders, filled from `params`, so the
+ * recorded route ("GET /v1/customers/:id") can never contain an id. Records an Attempt whatever happens.
+ */
+export async function call<T>(
+  api: Api,
+  method: HttpRequest['method'],
+  template: string,
+  o: { params?: Record<string, string>; query?: string; body?: string; contentType?: string } = {},
+): Promise<T> {
+  const route = `${method} ${template}`;
+  const path = template.replace(/:(\w+)/g, (_, k: string) => {
+    const v = o.params?.[k];
+    // An empty id would turn "get one" into "list all".
+    if (!v) throw new Error(`${route}: missing ${k}`);
+    return encodeURIComponent(v);
+  });
+  const secret = api.secret();
+  const req: HttpRequest = {
+    method,
+    url: `${api.baseUrl}${path}${o.query ? `?${o.query}` : ''}`,
+    headers: { authorization: `Bearer ${secret}` },
+  };
+  if (o.body !== undefined) {
+    req.headers['content-type'] = o.contentType ?? 'application/json';
+    req.body = o.body;
+  }
+
+  const at = api.clock.now();
+  let status: number | null = null;
+  let data: unknown;
+  let err: ProviderError | null = null;
+  try {
+    const res = await api.transport(req, { timeoutMs: DEFAULT_TIMEOUT_MS });
+    status = res.status;
+    if (status >= 200 && status < 300) data = res.body === '' ? undefined : JSON.parse(res.body);
+    else err = toError(api.provider, res, secret);
+  } catch (e) {
+    // No response (status null), or a 2xx whose body is not JSON (status set, class unknown).
+    err = new ProviderError({ provider: api.provider, status, errorClass: e instanceof TransportError ? e.kind : 'unknown' });
+    if (!(e instanceof TransportError)) err.cause = e;
+  }
+  await api.onAttempt({
+    provider: api.provider,
+    route,
+    status,
+    errorClass: err?.errorClass ?? null,
+    code: err?.code ?? null,
+    latencyMs: api.clock.now().getTime() - at.getTime(),
+    at,
+  });
+  if (err) throw err;
+  return data as T;
+}

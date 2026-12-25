@@ -1,0 +1,148 @@
+import { describe, expect, it } from 'vitest';
+import type { Attempt, ErrorClass, Evidence, Finding, Provider } from '../../src/core/types.ts';
+import { diagnose } from '../../src/diagnosis/diagnose.ts';
+
+const at = new Date('2026-01-01T00:00:00Z');
+
+const evidence = (part: Partial<Evidence>): Evidence => ({
+  attempts: [],
+  webhookRejections: [],
+  duplicateDeliveries: [],
+  outOfOrderEvents: [],
+  sweepRecovered: [],
+  expiredLeases: [],
+  ...part,
+});
+
+const attempt = (errorClass: ErrorClass | null, code: string | null = null, provider: Provider = 'hubspot'): Attempt => ({
+  provider,
+  route: 'POST /crm/v3/objects/contacts',
+  status: null,
+  errorClass,
+  code,
+  latencyMs: 10,
+  at,
+});
+
+const event = (provider: Provider = 'stripe') => ({ provider, eventId: 'evt_1', at });
+const badSignature = (provider: Provider = 'stripe') => ({ provider, reason: 'bad_signature' as const, at });
+
+const cases: [string, Partial<Evidence>, Partial<Finding>[]][] = [
+  ['healthy evidence', { attempts: [attempt(null), attempt(null, null, 'stripe')] }, []],
+  [
+    'a duplicate delivery',
+    { duplicateDeliveries: [event()] },
+    [{ cause: 'DUPLICATE_DELIVERY', side: 'provider', provider: 'stripe', severity: 'note', evidenceCount: 1 }],
+  ],
+  [
+    'an out-of-order event',
+    { outOfOrderEvents: [event(), event()] },
+    [{ cause: 'OUT_OF_ORDER', side: 'provider', provider: 'stripe', severity: 'note', evidenceCount: 2 }],
+  ],
+  [
+    'a bad signature',
+    { webhookRejections: [badSignature()] },
+    [{ cause: 'SIGNATURE_MISMATCH', side: 'customer_config', provider: 'stripe', severity: 'incident', evidenceCount: 1 }],
+  ],
+  ['a stale or malformed webhook is not a signature problem', { webhookRejections: [{ provider: 'stripe', reason: 'stale_timestamp', at }, { provider: 'stripe', reason: 'malformed', at }] }, []],
+  [
+    'a webhook that never arrived',
+    { sweepRecovered: [event()] },
+    [{ cause: 'MISSED_WEBHOOK', side: 'provider', provider: 'stripe', severity: 'incident', evidenceCount: 1 }],
+  ],
+  [
+    'precedence: a bad signature explains the events the sweep recovered',
+    { webhookRejections: [badSignature()], sweepRecovered: [event(), event()] },
+    [{ cause: 'SIGNATURE_MISMATCH', provider: 'stripe', evidenceCount: 3 }],
+  ],
+  [
+    "one provider's bad signature does not explain another provider's missed webhook",
+    { webhookRejections: [badSignature('stripe')], sweepRecovered: [event('hubspot')] },
+    [
+      { cause: 'SIGNATURE_MISMATCH', provider: 'stripe' },
+      { cause: 'MISSED_WEBHOOK', provider: 'hubspot' },
+    ],
+  ],
+  [
+    'an expired token',
+    { attempts: [attempt('auth'), attempt(null)] },
+    [{ cause: 'AUTH_EXPIRED', side: 'customer_config', provider: 'hubspot', severity: 'incident', evidenceCount: 1 }],
+  ],
+  [
+    'a rate limit',
+    { attempts: [attempt('rate_limit'), attempt('rate_limit')] },
+    [{ cause: 'RATE_LIMITED', side: 'provider', provider: 'hubspot', severity: 'incident', evidenceCount: 2 }],
+  ],
+  [
+    'a removed property',
+    { attempts: [attempt('validation', 'PROPERTY_DOESNT_EXIST')] },
+    [{ cause: 'SCHEMA_DRIFT', side: 'customer_config', provider: 'hubspot', severity: 'incident', evidenceCount: 1 }],
+  ],
+  ['another validation error is not schema drift', { attempts: [attempt('validation', 'INVALID_EMAIL')] }, []],
+  [
+    'three server or connection errors',
+    { attempts: [attempt('server'), attempt('connection'), attempt('server')] },
+    [{ cause: 'PROVIDER_OUTAGE', side: 'provider', provider: 'hubspot', severity: 'incident', evidenceCount: 3 }],
+  ],
+  ['two server errors alone are not yet an outage', { attempts: [attempt('server'), attempt('server')] }, []],
+  [
+    'three errors spread over two providers are not an outage',
+    { attempts: [attempt('server'), attempt('server'), attempt('server', null, 'stripe')] },
+    [],
+  ],
+  [
+    'precedence: timeouts during an outage count towards it',
+    { attempts: [attempt('server'), attempt('server'), attempt('server'), attempt('timeout'), attempt('timeout')] },
+    [{ cause: 'PROVIDER_OUTAGE', provider: 'hubspot', evidenceCount: 5 }],
+  ],
+  [
+    'a timeout with no outage',
+    { attempts: [attempt('timeout'), attempt('server')] },
+    [{ cause: 'AMBIGUOUS_TIMEOUT', side: 'provider', provider: 'hubspot', severity: 'incident', evidenceCount: 1 }],
+  ],
+  [
+    'a crashed worker',
+    { expiredLeases: [{ jobId: 'job_1', at }] },
+    [{ cause: 'WORKER_CRASH', side: 'platform', provider: null, severity: 'incident', evidenceCount: 1 }],
+  ],
+  [
+    'three causes at once',
+    {
+      duplicateDeliveries: [event()],
+      attempts: [attempt('auth'), attempt('auth'), attempt(null, null, 'stripe')],
+      expiredLeases: [{ jobId: 'job_1', at }],
+    },
+    [
+      { cause: 'DUPLICATE_DELIVERY', provider: 'stripe', severity: 'note', evidenceCount: 1 },
+      { cause: 'AUTH_EXPIRED', provider: 'hubspot', severity: 'incident', evidenceCount: 2 },
+      { cause: 'WORKER_CRASH', provider: null, severity: 'incident', evidenceCount: 1 },
+    ],
+  ],
+];
+
+describe('diagnose', () => {
+  it.each(cases)('%s', (_name, part, expected) => {
+    const findings = diagnose(evidence(part));
+    expect(findings).toHaveLength(expected.length);
+    expect(findings).toMatchObject(expected);
+    for (const f of findings) {
+      // One plain sentence each: ends with a full stop and has no second one.
+      for (const text of [f.summary, f.fix]) expect(text).toMatch(/^[A-Z0-9][^.]*\.$/);
+    }
+  });
+
+  it('says a timed-out write may have gone through and that the retry is safe', () => {
+    const [finding] = diagnose(evidence({ attempts: [attempt('timeout')] }));
+    expect(finding?.fix).toContain('may have gone through');
+    expect(finding?.fix).toContain('retry is safe because writes are keyed on the Stripe id');
+  });
+
+  it('gives one finding per cause and provider however much evidence there is', () => {
+    const many = Array.from({ length: 20 }, () => attempt('rate_limit'));
+    const findings = diagnose(evidence({ attempts: [...many, attempt('rate_limit', null, 'stripe')] }));
+    expect(findings.map((f) => [f.cause, f.provider, f.evidenceCount])).toEqual([
+      ['RATE_LIMITED', 'stripe', 1],
+      ['RATE_LIMITED', 'hubspot', 20],
+    ]);
+  });
+});

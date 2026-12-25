@@ -1,0 +1,53 @@
+import { ProviderError } from '../core/types.ts';
+import type { AttemptSink, Clock, HttpRequest, HubSpotClient, HubSpotObject, HubSpotProperty, Transport } from '../core/types.ts';
+import { call } from './http.ts';
+import type { Api } from './http.ts';
+
+export function createHubSpotClient(opts: {
+  transport: Transport;
+  token: string | (() => string);
+  clock: Clock;
+  onAttempt: AttemptSink;
+  baseUrl?: string;
+}): HubSpotClient {
+  // Read on every call, so a refreshed token is picked up without a new client.
+  const token = () => (typeof opts.token === 'function' ? opts.token() : opts.token);
+  const api: Api = {
+    provider: 'hubspot',
+    baseUrl: opts.baseUrl ?? 'https://api.hubapi.com',
+    transport: opts.transport,
+    clock: opts.clock,
+    onAttempt: opts.onAttempt,
+    secret: token,
+  };
+  // objectType ("contacts" or "deals") stays in the route: it is not an id and says which flow failed.
+  const json = <T>(method: HttpRequest['method'], template: string, body?: unknown, params?: Record<string, string>) =>
+    call<T>(api, method, template, { params, body: body === undefined ? undefined : JSON.stringify(body) });
+
+  return {
+    getTokenInfo: () => json('POST', '/oauth/v2/private-apps/get/access-token-info', { tokenKey: token() }),
+    listProperties: async (t) => (await json<{ results: HubSpotProperty[] }>('GET', `/crm/v3/properties/${t}`)).results,
+    createProperty: (t, p) => json('POST', `/crm/v3/properties/${t}`, { hasUniqueValue: false, ...p }),
+    upsert: async (t, idProperty, idValue, properties) => {
+      const r = await json<{ results?: (HubSpotObject & { new?: boolean })[] }>('POST', `/crm/v3/objects/${t}/batch/upsert`, {
+        inputs: [{ idProperty, id: idValue, properties }],
+      });
+      const o = r.results?.[0];
+      // A 2xx with no result (HubSpot's 207 partial failure) is not a success.
+      if (!o) throw new ProviderError({ provider: 'hubspot', status: 200, errorClass: 'unknown', detail: r });
+      return { id: o.id, created: o.new === true };
+    },
+    update: (t, id, properties) => json('PATCH', `/crm/v3/objects/${t}/:id`, { properties }, { id }),
+    // ponytail: first 10 matches only, no paging. Enough to find a contact by email; page on `total` if a caller needs all.
+    search: async (t, propertyName, value) =>
+      (
+        await json<{ results: HubSpotObject[] }>('POST', `/crm/v3/objects/${t}/search`, {
+          filterGroups: [{ filters: [{ propertyName, operator: 'EQ', value }] }],
+          limit: 10,
+        })
+      ).results,
+    associateDealToContact: async (dealId, contactId) => {
+      await json('PUT', '/crm/v4/objects/deals/:dealId/associations/default/contacts/:contactId', undefined, { dealId, contactId });
+    },
+  };
+}

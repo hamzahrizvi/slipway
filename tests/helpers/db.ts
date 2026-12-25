@@ -1,0 +1,63 @@
+// A fresh, migrated database per test file. The migrations run once into a template database;
+// each call then copies the template, which takes a fraction of the time.
+import { createHash, randomUUID } from 'node:crypto';
+import { readdirSync, readFileSync } from 'node:fs';
+import path from 'node:path';
+import postgres from 'postgres';
+import type { Sql } from 'postgres';
+import { startDb } from '../../src/db/embedded.ts';
+import { migrate, MIGRATIONS_DIR } from '../../src/db/migrate.ts';
+
+export interface TestDb {
+  /** Connected as slipway_app: row-level security applies. */
+  sql: Sql;
+  /** Connected as the superuser: bypasses row-level security. For set-up and for looking at the truth. */
+  admin: Sql;
+  drop(): Promise<void>;
+}
+
+const quiet = { onnotice: () => {} };
+
+function urlFor(base: string, database: string, user?: string): string {
+  const u = new URL(base);
+  u.pathname = `/${database}`;
+  if (user) { u.username = user; u.password = `${user}_dev`; }
+  return u.href;
+}
+
+export async function createTestDb(): Promise<TestDb> {
+  const base = await startDb();
+  // The template's name carries a hash of the migrations, so editing one builds a new template.
+  const hash = createHash('sha256');
+  for (const f of readdirSync(MIGRATIONS_DIR).sort()) hash.update(f).update(readFileSync(path.join(MIGRATIONS_DIR, f)));
+  const template = `slipway_tpl_${hash.digest('hex').slice(0, 12)}`;
+  const name = `slipway_test_${randomUUID().replaceAll('-', '')}`;
+
+  const root = postgres(base, { max: 1, ...quiet }); // one connection, so the session lock below is ours
+  try {
+    await root`select pg_advisory_lock(733101)`; // test files run in parallel: one builds, the rest wait
+    if (!(await root`select 1 from pg_database where datname = ${template}`).length) {
+      const building = `${template}_building`;
+      await root.unsafe(`drop database if exists ${building} with (force)`);
+      await root.unsafe(`create database ${building}`);
+      const t = postgres(urlFor(base, building), { max: 1, ...quiet });
+      try { await migrate(t); } finally { await t.end(); }
+      await root.unsafe(`alter database ${building} rename to ${template}`);
+    }
+    await root.unsafe(`create database ${name} template ${template}`);
+  } finally {
+    await root.end(); // closing the session releases the lock
+  }
+
+  const admin = postgres(urlFor(base, name), { max: 4, ...quiet });
+  const sql = postgres(urlFor(base, name, 'slipway_app'), { max: 8, ...quiet });
+  return {
+    sql,
+    admin,
+    async drop() {
+      await Promise.all([sql.end(), admin.end()]);
+      const r = postgres(base, { max: 1, ...quiet });
+      try { await r.unsafe(`drop database if exists ${name} with (force)`); } finally { await r.end(); }
+    },
+  };
+}

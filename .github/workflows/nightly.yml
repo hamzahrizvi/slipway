@@ -1,0 +1,56 @@
+name: nightly
+
+on:
+  schedule:
+    - cron: "17 2 * * *" # 02:17 UTC every night
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  score:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    services:
+      postgres:
+        image: postgres:19
+        env:
+          POSTGRES_PASSWORD: postgres # throwaway, lives only for this job
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+
+    env:
+      DATABASE_URL_ADMIN: postgres://postgres:postgres@localhost:5432/postgres
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      # The scoring script arrives in a later stage; until then this workflow does nothing.
+      - id: script
+        run: |
+          node -e "console.log('present=' + Boolean(require('./package.json').scripts?.['score:nightly']))" >> "$GITHUB_OUTPUT"
+
+      - if: steps.script.outputs.present == 'true'
+        run: npm ci
+
+      - if: steps.script.outputs.present == 'true'
+        run: npm run score:nightly 2>&1 | tee score-nightly.log
+
+      # ponytail: uploads what the script printed. If it starts writing result files, add their path here.
+      - if: always() && steps.script.outputs.present == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: score-nightly-${{ github.run_id }}
+          path: score-nightly.log
+          if-no-files-found: warn

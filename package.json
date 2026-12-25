@@ -10,7 +10,10 @@
     "test": "vitest run",
     "check": "tsc --noEmit && vitest run",
     "dev:web": "vite",
-    "build:web": "vite build"
+    "build:web": "vite build",
+    "db:start": "node src/db/embedded.ts start",
+    "db:stop": "node src/db/embedded.ts stop",
+    "db:migrate": "node src/db/migrate.ts"
   },
   "dependencies": {
     "@fastify/static": "^11.0.0",
