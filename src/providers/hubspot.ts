@@ -39,10 +39,11 @@ export function createHubSpotClient(opts: {
     },
     update: (t, id, properties) => json('PATCH', `/crm/v3/objects/${t}/:id`, { properties }, { id }),
     // ponytail: first 10 matches only, no paging. Enough to find a contact by email; page on `total` if a caller needs all.
-    search: async (t, propertyName, value) =>
+    search: async (t, propertyName, value, properties) =>
       (
         await json<{ results: HubSpotObject[] }>('POST', `/crm/v3/objects/${t}/search`, {
           filterGroups: [{ filters: [{ propertyName, operator: 'EQ', value }] }],
+          properties,
           limit: 10,
         })
       ).results,
@@ -50,6 +51,9 @@ export function createHubSpotClient(opts: {
       call<HubSpotObject>(api, 'GET', `/crm/v3/objects/${t}/:id`, { params: { id }, query: `properties=${properties.map(encodeURIComponent).join(',')}` }),
     associateDealToContact: async (dealId, contactId) => {
       await json('PUT', '/crm/v4/objects/deals/:dealId/associations/default/contacts/:contactId', undefined, { dealId, contactId });
+    },
+    detachDealFromContact: async (dealId, contactId) => {
+      await json('DELETE', '/crm/v4/objects/deals/:dealId/associations/contacts/:contactId', undefined, { dealId, contactId });
     },
   };
 }

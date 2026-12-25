@@ -12,14 +12,25 @@ export function checkWorld(world: World): WorldCheck {
   const docs = defaultMappings();
   const contactOf = new Map<string, string>();
 
+  const alive = new Set(s.customers.filter((c) => !c.deleted).map((c) => c.id));
+  const lower = (v: string | null | undefined) => v?.toLowerCase();
+
   for (const c of s.customers) {
     const found = h.contacts.filter((o) => o.properties.stripe_customer_id === c.id);
     if (found.length > 1) out.duplicated.push(c.id);
     if (c.deleted) continue;
-    if (found.length === 0) { out.lost.push(c.id); continue; }
+    if (found.length === 0) {
+      // HubSpot allows one contact per email, so a second live customer with that email shares the first one's.
+      const shared = c.email && h.contacts.find((o) =>
+        lower(o.properties.email) === lower(c.email) && alive.has(o.properties.stripe_customer_id ?? ''));
+      if (shared) contactOf.set(c.id, shared.id);
+      else out.lost.push(c.id);
+      continue;
+    }
     contactOf.set(c.id, found[0]!.id);
     for (const [k, v] of Object.entries(applyMapping(docs.customer_to_contact, c))) {
-      if (found[0]!.properties[k] !== v) out.mismatched.push(`${c.id}.${k}`);
+      const got = found[0]!.properties[k];
+      if (k === 'email' ? lower(got) !== lower(v) : got !== v) out.mismatched.push(`${c.id}.${k}`);
     }
   }
   for (const o of h.contacts) {
@@ -36,7 +47,8 @@ export function checkWorld(world: World): WorldCheck {
     const amount = applyMapping(docs.payment_to_deal, { ...pi, amount: pi.amount - refunded }).amount;
     if (found[0]!.properties.amount !== amount) out.mismatched.push(`${pi.id}.amount`);
     const contactId = pi.customer ? contactOf.get(pi.customer) : undefined;
-    if (contactId && !h.associations.some((a) => a.dealId === found[0]!.id && a.contactId === contactId)) {
+    const on = h.associations.filter((a) => a.dealId === found[0]!.id).map((a) => a.contactId);
+    if (contactId && (on.length !== 1 || on[0] !== contactId)) {
       out.mismatched.push(`${pi.id}.contact`);
     }
   }

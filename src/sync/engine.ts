@@ -2,9 +2,8 @@
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 import { ProviderError } from '../core/types.ts';
 import type {
-  Attempt, Clock, Evidence, Flow, HubSpotClient, HttpResponse, MappingDoc, Provider, StripeClient, StripeEvent,
-  StripePaymentIntent,
-  SyncEngine, TenantId, Transport,
+  Attempt, Clock, Evidence, Flow, HubSpotClient, HubSpotObject, HttpResponse, MappingDoc, Provider, StripeClient, StripeEvent,
+  StripePaymentIntent, SyncEngine, TenantId, Transport,
 } from '../core/types.ts';
 import { withSystem, withTenant } from '../db/pool.ts';
 import type { Sql, Tx } from '../db/pool.ts';
@@ -167,6 +166,18 @@ async function storeEvent(
   return row!.fresh;
 }
 
+interface Link {
+  /** The HubSpot id. */
+  id: string;
+  /** The contact is another customer's copy. */
+  shared: boolean;
+  contactId: string | null;
+}
+/** Where a customer ended up. `emailHeldBy` is the other contact that has its email. */
+interface Place { id: string; shared: boolean; emailHeldBy?: string }
+/** What we need to know about a contact to tell whose it is. */
+export const HOLDER = ['email', 'stripe_customer_id', 'stripe_customer_deleted'];
+
 /** What a job does for one record. The go-live test run uses these too, so it proves the real path. */
 export function createHandlers(deps: EngineDeps) {
   const { sql, clock } = deps;
@@ -176,37 +187,102 @@ export function createHandlers(deps: EngineDeps) {
     if (!row) throw new Error(`no active mapping for ${flow}`);
     return row.doc;
   };
-  const linkOf = async (tenantId: TenantId, stripeType: string, stripeId: string): Promise<string | undefined> => {
-    const [row] = await withTenant(sql, tenantId, (tx) =>
-      tx<{ hubspot_id: string }[]>`select hubspot_id from links where stripe_type = ${stripeType} and stripe_id = ${stripeId}`);
-    return row?.hubspot_id;
+  const linkOf = async (tenantId: TenantId, stripeType: string, stripeId: string): Promise<Link | undefined> => {
+    const [row] = await withTenant(sql, tenantId, (tx) => tx<Link[]>`
+      select hubspot_id as id, shared, contact_id as "contactId" from links
+      where stripe_type = ${stripeType} and stripe_id = ${stripeId}`);
+    return row;
   };
-  const saveLink = (tenantId: TenantId, stripeType: string, stripeId: string, hubspotType: string, hubspotId: string) =>
-    withTenant(sql, tenantId, (tx) => tx`
-      insert into links (tenant_id, stripe_type, stripe_id, hubspot_type, hubspot_id, synced_at)
-      values (${tenantId}, ${stripeType}, ${stripeId}, ${hubspotType}, ${hubspotId}, ${clock.now()})
-      on conflict (tenant_id, stripe_type, stripe_id)
-      do update set hubspot_id = excluded.hubspot_id, synced_at = excluded.synced_at`);
+  const saveLink = (
+    tx: Tx, tenantId: TenantId, stripeType: string, stripeId: string, hubspotType: string,
+    l: { id: string; shared?: boolean; emailHeldBy?: string | null; contactId?: string | null },
+  ) => tx`
+    insert into links (tenant_id, stripe_type, stripe_id, hubspot_type, hubspot_id, shared, email_held_by, contact_id, synced_at)
+    values (${tenantId}, ${stripeType}, ${stripeId}, ${hubspotType}, ${l.id}, ${l.shared ?? false}, ${l.emailHeldBy ?? null},
+      ${l.contactId ?? null}, ${clock.now()})
+    on conflict (tenant_id, stripe_type, stripe_id) do update set hubspot_id = excluded.hubspot_id, shared = excluded.shared,
+      email_held_by = excluded.email_held_by, contact_id = excluded.contact_id, synced_at = excluded.synced_at`;
+
+  /**
+   * Everyone else whose place depends on this contact looks again: customers sharing it, and customers whose
+   * email it holds. Run after its owner changed or was deleted, because the email may be free now.
+   */
+  const wakeOthers = (tx: Tx, tenantId: TenantId, contactId: string, id: string) =>
+    enqueueAll(tx, tenantId, 'customer', tx<{ stripe_id: string }[]>`
+      select stripe_id from links where stripe_type = 'customer' and stripe_id <> ${id}
+        and ((hubspot_id = ${contactId} and shared) or email_held_by = ${contactId})`);
+  const enqueueAll = async (tx: Tx, tenantId: TenantId, kind: string, rows: PromiseLike<{ stripe_id: string }[]>) => {
+    for (const r of await rows) await enqueue(tx, { tenantId, kind, objectKey: r.stripe_id }, clock.now());
+  };
+
+  /**
+   * Puts a customer on the contact that already has its email. When that contact is the copy of another live
+   * customer nothing is written: they are one person to HubSpot, and the first customer's details stand.
+   */
+  async function useHolder(c: Clients, id: string, holder: HubSpotObject, props: Record<string, string>): Promise<Place> {
+    const { stripe_customer_id: owner, stripe_customer_deleted: gone } = holder.properties;
+    if (owner && owner !== id && gone !== 'true') return { id: holder.id, shared: true };
+    await c.hubspot.update('contacts', holder.id, gone === 'true' ? { ...props, stripe_customer_deleted: 'false' } : props);
+    return { id: holder.id, shared: false };
+  }
+
+  /** Writes the customer to its contact, and finds that contact first when it has none of its own. */
+  async function place(
+    c: Clients, id: string, link: Link | undefined, email: string | null, props: Record<string, string>,
+  ): Promise<Place> {
+    let holderId: string | undefined;
+    try {
+      if (email && (!link || link.shared)) {
+        const [hit] = await c.hubspot.search('contacts', 'email', email);
+        // HubSpot's search lags behind its records, so the contact itself has the last word.
+        const holder = hit && (await c.hubspot.get('contacts', hit.id, HOLDER));
+        if (holder?.properties.email?.toLowerCase() === email) {
+          holderId = holder.id;
+          return await useHolder(c, id, holder, props);
+        }
+      }
+      return { id: (await c.hubspot.upsert('contacts', 'stripe_customer_id', id, props)).id, shared: false };
+    } catch (e) {
+      if (!email || !(e instanceof ProviderError) || e.errorClass !== 'conflict') throw e;
+      holderId ??= (e.detail as { existingId?: string } | undefined)?.existingId;
+      if (!holderId) throw e;
+      const [own] = await c.hubspot.search('contacts', 'stripe_customer_id', id);
+      if (!own) return useHolder(c, id, await c.hubspot.get('contacts', holderId, HOLDER), props);
+      // Two contacts exist and only a person can say whether they are one. Everything but the email is written.
+      const { email: _, ...rest } = props;
+      await c.hubspot.update('contacts', own.id, rest);
+      return { id: own.id, shared: false, emailHeldBy: holderId };
+    }
+  }
 
   /** Resolves the contact id, or null for a deleted customer we never synced. */
   async function syncCustomer(c: Clients, tenantId: TenantId, id: string): Promise<string | null> {
     const customer = await c.stripe.getCustomer(id);
     const link = await linkOf(tenantId, 'customer', id);
     if (customer.deleted) {
-      if (link) await c.hubspot.update('contacts', link, { stripe_customer_deleted: 'true' });
-      return link ?? null;
+      if (!link || link.shared) return link?.id ?? null; // the contact is another customer's: leave it alone
+      await c.hubspot.update('contacts', link.id, { stripe_customer_deleted: 'true' });
+      await withTenant(sql, tenantId, (tx) => wakeOthers(tx, tenantId, link.id, id));
+      return link.id;
     }
     const doc = await activeDoc(tenantId, 'customer_to_contact');
-    const props = applyMapping(doc, customer);
-    let adopted: string | undefined;
-    if (!link && doc.matchBy === 'email' && customer.email) {
-      const found = await c.hubspot.search('contacts', 'email', customer.email.toLowerCase());
-      adopted = found.find((o) => !o.properties.stripe_customer_id || o.properties.stripe_customer_id === id)?.id;
-    }
-    if (adopted) await c.hubspot.update('contacts', adopted, props);
-    const contactId = adopted ?? (await c.hubspot.upsert('contacts', 'stripe_customer_id', id, props)).id;
-    await saveLink(tenantId, 'customer', id, 'contacts', contactId);
-    return contactId;
+    const email = doc.matchBy === 'email' ? (customer.email?.toLowerCase() ?? null) : null;
+    const at = await place(c, id, link, email, applyMapping(doc, customer));
+    await withTenant(sql, tenantId, async (tx) => {
+      await saveLink(tx, tenantId, 'customer', id, 'contacts', at);
+      if (!at.shared) {
+        // It owns the contact now, so a customer that owned it before (deleted since) no longer does.
+        await tx`
+          update links set shared = true where stripe_type = 'customer' and hubspot_id = ${at.id} and stripe_id <> ${id} and not shared`;
+        await wakeOthers(tx, tenantId, at.id, id);
+      }
+      // Moved to another contact: its deals have to follow. The old contact's other deals are looked at too, which changes nothing.
+      if (link && link.id !== at.id) {
+        await enqueueAll(tx, tenantId, 'payment', tx<{ stripe_id: string }[]>`
+          select stripe_id from links where stripe_type = 'payment_intent' and contact_id = ${link.id}`);
+      }
+    });
+    return at.id;
   }
 
   async function dealProps(c: Clients, tenantId: TenantId, pi: StripePaymentIntent): Promise<Record<string, string>> {
@@ -220,10 +296,16 @@ export function createHandlers(deps: EngineDeps) {
     if (pi.status !== 'succeeded') return;
     const props = await dealProps(c, tenantId, pi);
     const dealId = (await c.hubspot.upsert('deals', 'stripe_payment_intent_id', id, props)).id;
-    await saveLink(tenantId, 'payment_intent', id, 'deals', dealId);
+    const before = (await linkOf(tenantId, 'payment_intent', id))?.contactId ?? null;
+    const save = (contactId: string | null) =>
+      withTenant(sql, tenantId, (tx) => saveLink(tx, tenantId, 'payment_intent', id, 'deals', { id: dealId, contactId }));
+    await save(before);
     if (!pi.customer) return;
-    const contactId = (await linkOf(tenantId, 'customer', pi.customer)) ?? (await syncCustomer(c, tenantId, pi.customer));
-    if (contactId) await c.hubspot.associateDealToContact(dealId, contactId);
+    const contactId = (await linkOf(tenantId, 'customer', pi.customer))?.id ?? (await syncCustomer(c, tenantId, pi.customer));
+    if (!contactId) return;
+    await c.hubspot.associateDealToContact(dealId, contactId);
+    if (before && before !== contactId) await c.hubspot.detachDealFromContact(dealId, before);
+    await save(contactId);
   }
 
   return { activeDoc, linkOf, dealProps, syncCustomer, syncPayment };
@@ -419,6 +501,8 @@ export function createSyncEngine(deps: EngineDeps): SyncEngine {
             where tenant_id = ${id} and (not diagnosed or duplicate_count > diagnosed_duplicates)`;
           const fresh = inbox.filter((r) => !r.diagnosed);
           const seen = (r: (typeof inbox)[number]) => ({ provider: r.provider, eventId: r.event_id ?? '', at: r.received_at });
+          const conflicts = await tx<{ stripeId: string }[]>`
+            select stripe_id as "stripeId" from links where tenant_id = ${id} and email_held_by is not null order by stripe_id`;
           const evidence: Evidence = {
             attempts,
             webhookRejections: fresh.filter((r) => r.disposition === 'rejected').map((r) => ({
@@ -429,6 +513,7 @@ export function createSyncEngine(deps: EngineDeps): SyncEngine {
             sweepRecovered: fresh.filter((r) => r.disposition === 'recovered' && !r.reason).map(seen),
             expiredLeases: crashed.filter((j) => j.tenant_id === id).map((j) => ({ jobId: j.id, at: now })),
             openCircuits: paused.filter((c) => c.tenant_id === id).map((c) => c.provider),
+            emailConflicts: [...conflicts],
           };
           const findings = diagnose(evidence);
           for (const f of findings) {

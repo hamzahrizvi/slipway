@@ -301,7 +301,7 @@ function BreakIt() {
               </th>
             </tr>
             {customers.map((c) => {
-              const h = contacts.find((x) => x.stripeCustomerId === c.id);
+              const h = contacts.find((x) => (c.sharedContactId ? x.id === c.sharedContactId : x.stripeCustomerId === c.id));
               return (
                 <tr key={c.id}>
                   <td>
@@ -315,6 +315,7 @@ function BreakIt() {
                         <strong>{h.name}</strong>
                         <span>{h.email}</span>
                         <code>contact {h.id}</code>
+                        {c.sharedContactId && <span>shared with {nameOf(h.stripeCustomerId)}: same email</span>}
                       </>
                     ) : (
                       <span>No contact yet</span>
@@ -415,6 +416,7 @@ const CAUSES: Record<Cause, string> = {
   AMBIGUOUS_TIMEOUT: 'Timeout with an unknown result',
   SCHEMA_DRIFT: 'A mapped field was removed or changed',
   WORKER_CRASH: 'Worker crashed',
+  EMAIL_CONFLICT: 'Email already in use',
 };
 const SIDES: Record<Side, string> = {
   customer_config: "The customer's setup",

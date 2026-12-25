@@ -209,11 +209,14 @@ export interface HubSpotClient {
     properties: Record<string, string>,
   ): Promise<{ id: string; created: boolean }>;
   update(objectType: HubSpotObjectType, id: string, properties: Record<string, string>): Promise<HubSpotObject>;
-  search(objectType: HubSpotObjectType, propertyName: string, value: string): Promise<HubSpotObject[]>;
+  /** Only a few default properties come back unless the others are named. */
+  search(objectType: HubSpotObjectType, propertyName: string, value: string, properties?: string[]): Promise<HubSpotObject[]>;
   /** One record by its HubSpot id, with the named properties. */
   get(objectType: HubSpotObjectType, id: string, properties: string[]): Promise<HubSpotObject>;
   /** Idempotent. */
   associateDealToContact(dealId: string, contactId: string): Promise<void>;
+  /** Idempotent. */
+  detachDealFromContact(dealId: string, contactId: string): Promise<void>;
 }
 
 // ---------- mapping ----------
@@ -276,7 +279,8 @@ export type Cause =
   | 'PROVIDER_OUTAGE'
   | 'AMBIGUOUS_TIMEOUT'
   | 'SCHEMA_DRIFT'
-  | 'WORKER_CRASH';
+  | 'WORKER_CRASH'
+  | 'EMAIL_CONFLICT'; // not one of the lab's faults: two customers' own data collide
 
 /** Whose side the problem is on: the customer's setup, the provider, or our own platform. */
 export type Side = 'customer_config' | 'provider' | 'platform';
@@ -318,6 +322,8 @@ export interface Evidence {
   expiredLeases: { jobId: string; at: Date }[];
   /** Providers the engine has stopped calling because several calls in a row failed. */
   openCircuits: Provider[];
+  /** Customers whose email could not be written, because another HubSpot contact has it. Reported for as long as it is so. */
+  emailConflicts: { stripeId: string }[];
 }
 
 export interface Finding {
@@ -367,6 +373,8 @@ export interface HubSpotSimAdmin {
   setRateLimit(maxPer10s: number | null): void;
   /** Data that was in the CRM before we connected. */
   createContact(properties: Record<string, string>): HubSpotObject;
+  /** An admin merged two contacts. The first keeps its values and takes over the other's deals; the other is gone. */
+  mergeContacts(keep: string, drop: string): void;
   snapshot(): {
     contacts: HubSpotObject[];
     deals: HubSpotObject[];

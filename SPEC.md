@@ -86,6 +86,17 @@ context (`current_setting('app.system', true) = 'on'`) see all rows so the worke
 - The sweep leaves an event alone for 30 seconds, because its webhook may still be on the way, and never looks
   further back than the moment the customer connected.
 
+## Customers with one email
+
+HubSpot allows one contact per email; Stripe allows any number of customers with it.
+
+- A second customer with the email of a live one shares that customer's contact. The first one's details stand, the
+  second writes nothing, and the payments of both are attached to the contact.
+- When the first is deleted, the second takes the contact over. When the first changes email, the second gets a
+  contact of its own and its deals move to it.
+- When a customer that has its own contact changes to an email another contact has, only a person can say whether the
+  two are one. Everything but the email is synced and an `EMAIL_CONFLICT` incident stays open until it is settled.
+
 ## Go-live rules
 
 - Eight gates in order: credentials, permissions, required fields, mapping, dry run, test run, sign-off, live. A gate
@@ -104,7 +115,8 @@ rhythm (a sweep and a tick every five seconds). After each fault everything must
 the product must have named the right cause, side and provider with no incident of another cause. `--world <seed>`
 plays one world again. `npm run score:nightly` injects 500 and records the run in `score/history`.
 
-What it does not cover: two faults at once, two Stripe customers with one email, and values cleared in Stripe.
+What it does not cover: two faults at once, values cleared in Stripe, and an email changed to one that another
+contact already has.
 
 ## Fault to cause
 

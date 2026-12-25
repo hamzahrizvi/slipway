@@ -80,6 +80,7 @@ export function buildServer(opts: ServerOptions) {
   // ponytail: sync is judged from the two simulators' own records against the default mapping's fields
   // (email, first and last name, amount). A custom mapping needs the links table's synced_hash instead.
   // The feed holds what this server did (actions, faults); the engine does not report effects or recoveries yet.
+  // A customer with the email of another one shares that customer's contact, so it is in sync when the contact is there.
   const labState = (s: Sandbox) => {
     const stripe = s.world.stripe.admin.snapshot();
     const hub = s.world.hubspot.admin.snapshot();
@@ -95,13 +96,17 @@ export function buildServer(opts: ServerOptions) {
       amount: Math.round(Number(d.properties.amount ?? 0) * 100),
       contactId: hub.associations.find((a) => a.dealId === d.id)?.contactId ?? null,
     }));
+    const alive = new Set(stripe.customers.filter((c) => !c.deleted).map((c) => c.id));
     return {
       stripe: {
         customers: stripe.customers.filter((c) => !c.deleted).map((c) => {
           const name = c.name ?? '';
           const email = c.email ?? '';
-          const match = contacts.some((h) => h.stripeCustomerId === c.id && words(h.name) === words(name) && h.email === email);
-          return { id: c.id, name, email, sync: match ? 'in_sync' : 'pending' };
+          const sameEmail = (h: { email: string }) => h.email.toLowerCase() === email.toLowerCase();
+          const own = contacts.find((h) => h.stripeCustomerId === c.id);
+          const shared = own || !email ? undefined : contacts.find((h) => sameEmail(h) && alive.has(h.stripeCustomerId));
+          const match = shared || (own && words(own.name) === words(name) && sameEmail(own));
+          return { id: c.id, name, email, sync: match ? 'in_sync' : 'pending', sharedContactId: shared?.id ?? null };
         }),
         // A refund shows on the charge. The deal carries what is left, so that is what the two sides are compared on.
         payments: stripe.paymentIntents.map((p) => {

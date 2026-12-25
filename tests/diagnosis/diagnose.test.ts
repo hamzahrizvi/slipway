@@ -12,6 +12,7 @@ const evidence = (part: Partial<Evidence>): Evidence => ({
   sweepRecovered: [],
   expiredLeases: [],
   openCircuits: [],
+  emailConflicts: [],
   ...part,
 });
 
@@ -63,6 +64,11 @@ const cases: [string, Partial<Evidence>, Partial<Finding>[]][] = [
       { cause: 'SIGNATURE_MISMATCH', provider: 'stripe' },
       { cause: 'MISSED_WEBHOOK', provider: 'hubspot' },
     ],
+  ],
+  [
+    'an email that another contact has',
+    { emailConflicts: [{ stripeId: 'cus_1' }] },
+    [{ cause: 'EMAIL_CONFLICT', side: 'customer_config', provider: 'hubspot', severity: 'incident', evidenceCount: 1 }],
   ],
   [
     'an expired token',

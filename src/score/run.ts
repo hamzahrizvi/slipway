@@ -158,8 +158,8 @@ function liveFor(w: World, clock: ManualClock) {
 const FIRST = ['Ilse', 'Joren', 'Marit', 'Teun', 'Noor', 'Stig', 'Aske', 'Dara', 'Mary Ann', 'Øyvind'];
 const LAST = ['Brandvold', 'Akintola', 'van der Solheim', 'Okonjo', "O'Velloran", 'Ibekwe', 'Ravensholt-Lund'];
 
-// Left out on purpose, because the product does not handle them yet and no fault is involved: two Stripe
-// customers with one email (HubSpot refuses the second) and clearing a value (it stays in HubSpot).
+// Left out on purpose: clearing a value (it stays in HubSpot, which the product does not handle yet), and changing
+// an email to one that another contact has (a person has to settle that, so it raises an incident of its own).
 function workload(w: World, int: (min: number, max: number) => number, pick: <T>(xs: readonly T[]) => T) {
   const s = w.stripe.admin;
   let n = 0;
@@ -184,10 +184,17 @@ function workload(w: World, int: (min: number, max: number) => number, pick: <T>
     const c = pick(open);
     s.refund(c.payment_intent!, int(0, 1) ? undefined : int(1, c.amount - c.amount_refunded));
   };
+  /** A second Stripe customer with an email that is already in use, as a repeat checkout makes. */
+  const again = () => {
+    const id = pick(customers());
+    const { email } = s.snapshot().customers.find((c) => c.id === id)!;
+    s.createCustomer({ email, name: name() });
+  };
   const random = () => {
     const known = customers();
     const roll = int(1, 20);
-    if (!known.length || roll <= 6) customer();
+    if (!known.length || roll <= 4) customer();
+    else if (roll <= 6) again();
     else if (roll <= 11) edit(pick(known));
     else if (roll <= 15) pay(pick(known));
     else if (roll === 16) pay(null); // a guest checkout: a deal with no contact

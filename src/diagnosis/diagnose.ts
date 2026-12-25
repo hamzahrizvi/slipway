@@ -80,6 +80,11 @@ export function diagnose(evidence: Evidence): Finding[] {
       'Nothing to do: the write may have gone through, and the retry is safe because writes are keyed on the Stripe id.');
   }
 
+  const taken = evidence.emailConflicts.length;
+  add('EMAIL_CONFLICT', 'customer_config', 'hubspot', 'incident', taken,
+    `The email of ${n(taken, 'Stripe customer')} already belongs to a different HubSpot contact, so it was not copied.`,
+    'Merge the two contacts in HubSpot or correct the email in Stripe, then replay this incident; everything but the email is still synced.');
+
   const crashed = evidence.expiredLeases.length;
   add('WORKER_CRASH', 'platform', null, 'incident', crashed,
     `A worker stopped while running ${n(crashed, 'job')}.`,

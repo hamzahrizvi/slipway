@@ -8,7 +8,7 @@ import type {
 import { withTenant } from '../db/pool.ts';
 import type { Tx } from '../db/pool.ts';
 import { applyMapping, validateMapping } from '../mapping/mapping.ts';
-import { clientsFor, createHandlers, OUR_PROPERTIES } from '../sync/engine.ts';
+import { clientsFor, createHandlers, HOLDER, OUR_PROPERTIES } from '../sync/engine.ts';
 import type { EngineDeps } from '../sync/engine.ts';
 
 const ORDER: GateId[] = ['credentials', 'permissions', 'required_fields', 'mapping', 'dry_run', 'test_run', 'sign_off', 'live'];
@@ -62,7 +62,7 @@ export function createGoLive(deps: EngineDeps): GoLive {
   const checkDeps: EngineDeps = { ...deps, transportFor: (t, p) => patient(deps.transportFor(t, p)) };
   const handlers = createHandlers(checkDeps);
 
-  /** The newest records: up to ten payments, the rest customers. */
+  /** The newest records: up to ten payments, the rest customers. Oldest first, as real events would bring them. */
   async function sample(c: Clients): Promise<{ customers: StripeCustomer[]; payments: StripePaymentIntent[]; more: boolean }> {
     // Stripe's event log goes back 30 days, so a quieter account gives fewer payments and more customers.
     const events = await c.stripe.listEvents({ types: ['payment_intent.succeeded'], limit: SAMPLE_PAYMENTS });
@@ -70,7 +70,7 @@ export function createGoLive(deps: EngineDeps): GoLive {
     const payments: StripePaymentIntent[] = [];
     for (const id of ids) payments.push(await c.stripe.getPaymentIntent(id));
     const page = await c.stripe.listCustomers({ limit: SAMPLE - payments.length });
-    return { customers: page.data, payments, more: page.has_more };
+    return { customers: page.data.reverse(), payments: payments.reverse(), more: page.has_more };
   }
 
   const nothing: Outcome = { passed: false, text: 'Stripe has no customers or payments yet, so there is nothing to try. Add one, then run this check again.' };
@@ -145,16 +145,18 @@ export function createGoLive(deps: EngineDeps): GoLive {
       for (const customer of s.customers) {
         const email = customer.email?.toLowerCase();
         const [mine] = await c.hubspot.search('contacts', 'stripe_customer_id', customer.id);
-        const owner = email ? (await c.hubspot.search('contacts', 'email', email))[0] : undefined;
+        const holder = email ? (await c.hubspot.search('contacts', 'email', email, HOLDER))[0] : undefined;
         const twin = email ? emails.get(email) : undefined;
-        if (email) emails.set(email, customer.id);
-        const ownerIs = owner?.properties.stripe_customer_id;
-        const taken = owner && owner.id !== mine?.id && (mine || ownerIs || doc.matchBy !== 'email');
-        if (twin) problems.push(`${customer.id}: has the same email as ${twin}, and HubSpot allows one contact per email`);
-        else if (taken) problems.push(`${customer.id}: its email already belongs to contact ${owner.id}${ownerIs ? `, the copy of ${ownerIs}` : ''}`);
-        else {
+        if (email && !twin) emails.set(email, customer.id);
+        const other = holder && holder.id !== mine?.id ? holder : undefined;
+        const owner = other?.properties.stripe_customer_deleted === 'true' ? undefined : other?.properties.stripe_customer_id;
+        if (other && (mine || doc.matchBy !== 'email')) {
+          problems.push(`${customer.id}: its email already belongs to contact ${other.id}${mine ? `, and it has a contact of its own (${mine.id})` : ''}`);
+        } else if (twin || owner) {
+          fine.push(`${customer.id}: share the contact of ${owner ?? twin}, which has the same email (nothing is written)`);
+        } else {
           const props = applyMapping(doc, customer);
-          const target = mine ? `update contact ${mine.id}` : owner ? `take over existing contact ${owner.id}` : 'create a contact';
+          const target = mine ? `update contact ${mine.id}` : other ? `take over existing contact ${other.id}` : 'create a contact';
           fine.push(`${customer.id}: ${target} (${Object.entries(props).filter(([k]) => k !== 'stripe_customer_id').map(([k, v]) => `${k}: ${v}`).join(', ')})`);
         }
       }
@@ -183,7 +185,9 @@ export function createGoLive(deps: EngineDeps): GoLive {
           await write();
           const link = await handlers.linkOf(tenantId, stripeType, id);
           const want = await wanted();
-          const got = link ? await c.hubspot.get(type, link, Object.keys(want)) : undefined;
+          // A customer sharing a contact wrote nothing to it. The email is what they have in common.
+          if (link?.shared) for (const name of Object.keys(want)) if (name !== 'email') delete want[name];
+          const got = link ? await c.hubspot.get(type, link.id, Object.keys(want)) : undefined;
           for (const [name, value] of Object.entries(want)) {
             if (!sameValue(value, got?.properties[name], types[type].get(name), name)) {
               problems.push(`${id}: ${name} should be "${value}" and is "${got?.properties[name] ?? ''}"`);

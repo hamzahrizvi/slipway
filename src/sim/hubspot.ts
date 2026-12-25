@@ -11,6 +11,11 @@ import type {
 
 const WINDOW_MS = 10_000;
 const DEFAULT_LIMIT = 100;
+/** What a search returns when the caller names no properties. */
+const SEARCH_DEFAULTS: Record<HubSpotObjectType, string[]> = {
+  contacts: ['email', 'firstname', 'lastname'],
+  deals: ['dealname', 'amount', 'closedate', 'dealstage', 'pipeline'],
+};
 const DEFAULT_SCOPES = [
   'crm.objects.contacts.read',
   'crm.objects.contacts.write',
@@ -106,6 +111,9 @@ export function createHubSpotSim(opts: { clock: Clock; seed: number }): HubSpotS
     return null;
   }
 
+  const only = (o: HubSpotObject, names: string[]) =>
+    Object.fromEntries(names.filter((name) => name in o.properties).map((name) => [name, o.properties[name]]));
+
   function save(type: HubSpotObjectType, self: HubSpotObject | null, vals: Record<string, string | null>) {
     const now = clock.now().toISOString();
     const o = self ?? { id: String(nextId++), properties: {}, createdAt: now, updatedAt: now, archived: false };
@@ -171,19 +179,21 @@ export function createHubSpotSim(opts: { clock: Clock; seed: number }): HubSpotS
       const groups = arr(body?.filterGroups).map((g) => arr(g?.filters));
       // ponytail: EQ is the only operator, and there is no paging. Add operators when a caller needs one.
       if (groups.flat().some((f) => f?.operator !== 'EQ')) return invalid('Only the EQ operator is supported');
-      const found = [...objects[m[1] as HubSpotObjectType].values()].filter(
+      const type = m[1] as HubSpotObjectType;
+      const found = [...objects[type].values()].filter(
         (o) =>
           !groups.length || groups.some((fs) => fs.every((f) => o.properties[f.propertyName] === String(f.value))),
       );
-      return json(200, { total: found.length, results: found.slice(0, Number(body?.limit ?? 10)) });
+      const names = [...SEARCH_DEFAULTS[type], ...arr(body?.properties).map(String)];
+      const results = found.slice(0, Number(body?.limit ?? 10)).map((o) => ({ ...o, properties: only(o, names) }));
+      return json(200, { total: found.length, results });
     }
 
     if ((m = /^GET \/crm\/v3\/objects\/(contacts|deals)\/([^/]+)$/.exec(key))) {
       const o = objects[m[1] as HubSpotObjectType].get(m[2]!);
       if (!o) return error(404, 'OBJECT_NOT_FOUND', `Object not found. objectId: ${m[2]}`);
       // Only the properties asked for come back, as in the real service.
-      const names = (query.get('properties') ?? '').split(',').filter((name) => name in o.properties);
-      return json(200, { ...o, properties: Object.fromEntries(names.map((name) => [name, o.properties[name]])) });
+      return json(200, { ...o, properties: only(o, (query.get('properties') ?? '').split(',')) });
     }
 
     if ((m = /^PATCH \/crm\/v3\/objects\/(contacts|deals)\/([^/]+)$/.exec(key))) {
@@ -204,6 +214,12 @@ export function createHubSpotSim(opts: { clock: Clock; seed: number }): HubSpotS
         associations.push({ dealId, contactId });
       }
       return json(200, {});
+    }
+
+    if ((m = /^DELETE \/crm\/v4\/objects\/deals\/([^/]+)\/associations\/contacts\/([^/]+)$/.exec(key))) {
+      const i = associations.findIndex((a) => a.dealId === m![1] && a.contactId === m![2]);
+      if (i >= 0) associations.splice(i, 1);
+      return { status: 204, headers: {}, body: '' };
     }
 
     return error(404, 'NOT_FOUND', `No route for ${key}`);
@@ -284,6 +300,10 @@ export function createHubSpotSim(opts: { clock: Clock; seed: number }): HubSpotS
         const refused = refusal('contacts', null, lowerEmail('contacts', properties));
         if (refused) throw new Error(JSON.parse(refused.body).message);
         return structuredClone(save('contacts', null, lowerEmail('contacts', properties)));
+      },
+      mergeContacts(keep, drop) {
+        objects.contacts.delete(drop);
+        for (const a of associations) if (a.contactId === drop) a.contactId = keep;
       },
       snapshot() {
         return structuredClone({

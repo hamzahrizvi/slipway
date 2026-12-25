@@ -20,7 +20,8 @@ export interface Connection {
 }
 
 export type SyncMark = 'in_sync' | 'pending';
-export interface LabCustomer { id: string; name: string; email: string; sync: SyncMark }
+/** sharedContactId: the contact of another customer with the same email, when this one has none of its own. */
+export interface LabCustomer { id: string; name: string; email: string; sync: SyncMark; sharedContactId: string | null }
 /** amount is in the smallest currency unit. */
 export interface LabPayment { id: string; customerId: string; amount: number; currency: string; sync: SyncMark }
 export interface LabContact { id: string; stripeCustomerId: string; name: string; email: string }
@@ -190,9 +191,9 @@ export function createDemoApi(): Api {
   let feedSeq = 0;
 
   const customers: LabCustomer[] = [
-    { id: 'cus_1001', name: 'Ilse Brandvold', email: 'ilse.brandvold@example.test', sync: 'in_sync' },
-    { id: 'cus_1002', name: 'Joren Akintola', email: 'joren.akintola@example.test', sync: 'in_sync' },
-    { id: 'cus_1003', name: 'Pim Castellane', email: 'pim.castellane@example.test', sync: 'in_sync' },
+    { id: 'cus_1001', name: 'Ilse Brandvold', email: 'ilse.brandvold@example.test', sync: 'in_sync', sharedContactId: null },
+    { id: 'cus_1002', name: 'Joren Akintola', email: 'joren.akintola@example.test', sync: 'in_sync', sharedContactId: null },
+    { id: 'cus_1003', name: 'Pim Castellane', email: 'pim.castellane@example.test', sync: 'in_sync', sharedContactId: null },
   ];
   const payments: LabPayment[] = [
     { id: 'pi_0901', customerId: 'cus_1001', amount: 4900, currency: 'eur', sync: 'in_sync' },
@@ -228,7 +229,7 @@ export function createDemoApi(): Api {
     { id: 'permissions', status: 'passed', evidence: 'HubSpot token can read and write contacts and deals. Stripe key can read customers, payments and events.', details: [], checkedAt: iso(3 * HOUR) },
     { id: 'required_fields', status: 'passed', evidence: 'Contact field stripe_customer_id and deal field stripe_payment_intent_id exist and hold unique values.', details: [], checkedAt: iso(3 * HOUR) },
     { id: 'mapping', status: 'passed', evidence: 'Mapping version 3: 6 contact fields and 4 deal fields. Every target field exists with a matching type.', details: [], checkedAt: iso(3 * HOUR) },
-    { id: 'dry_run', status: 'failed', evidence: 'Dry run on 20 records: 19 would sync, 1 would fail. Two customers share one email, and HubSpot allows one contact per email.', details: [], checkedAt: iso(2 * HOUR) },
+    { id: 'dry_run', status: 'failed', evidence: 'Dry run on 20 records: 19 would sync, 1 would fail. A customer changed to an email that already belongs to a different contact.', details: [], checkedAt: iso(2 * HOUR) },
     { id: 'test_run', status: 'waiting', evidence: 'Not run yet.', details: [], checkedAt: null },
     { id: 'sign_off', status: 'waiting', evidence: 'Nobody has signed off yet.', details: [], checkedAt: null },
     { id: 'live', status: 'waiting', evidence: 'Not live.', details: [], checkedAt: null },
@@ -415,7 +416,7 @@ export function createDemoApi(): Api {
     lab,
     addCustomer({ name, email }) {
       const id = `cus_${++seq}`;
-      customers.push({ id, name, email, sync: 'pending' });
+      customers.push({ id, name, email, sync: 'pending', sharedContactId: null });
       emit('customer', id, 'customer.created');
       return lab();
     },

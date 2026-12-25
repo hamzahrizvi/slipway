@@ -56,7 +56,8 @@ interface Gate {
 
 interface LabState {
   stripe: {
-    customers: { id: string; name: string; email: string; sync: 'in_sync' | 'pending' }[];
+    // sharedContactId: the contact of another customer with the same email, when this one has none of its own
+    customers: { id: string; name: string; email: string; sync: 'in_sync' | 'pending'; sharedContactId: string | null }[];
     payments: { id: string; customerId: string; amount: number; currency: string; sync: 'in_sync' | 'pending' }[];
   };
   hubspot: {

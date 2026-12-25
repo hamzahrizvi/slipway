@@ -40,7 +40,7 @@ async function setup(seed = 11) {
 }
 
 const evidence = (part: Partial<Evidence>): Evidence => ({
-  attempts: [], webhookRejections: [], duplicateDeliveries: [], outOfOrderEvents: [], sweepRecovered: [], expiredLeases: [], openCircuits: [], ...part,
+  attempts: [], webhookRejections: [], duplicateDeliveries: [], outOfOrderEvents: [], sweepRecovered: [], expiredLeases: [], openCircuits: [], emailConflicts: [], ...part,
 });
 
 /** The findings must name exactly the cause, side and provider the answer key holds for this fault. */

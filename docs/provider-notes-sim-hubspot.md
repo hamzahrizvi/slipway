@@ -40,13 +40,18 @@ Order of checks on every call: token (401), rate limit (429), then the route.
 - **A refused write changes nothing**, but a batch is not atomic: with several inputs, the ones before the
   refused input stay written.
 
+- **Search returns only the default properties** (email and names for contacts) plus those named in `properties`, as
+  HubSpot's documentation says. The docs disagree on whether dates and `hs_object_id` are among the defaults.
+- **Batch upsert keyed on our own property answers 409 with the other contact's id when the email is taken.** Users
+  report the same of the real service on HubSpot's forum, though its documentation does not mention it.
+
 ## Left out on purpose
 
 - Scopes are returned by token info but not enforced: no 403.
 - Property values are not checked against the property type; everything is stored as a string.
 - Emails are compared exactly; the real API lower-cases them.
 - Objects carry only the properties written to them (no `hs_object_id`, `createdate`, `lastmodifieddate`).
-- Search supports `EQ` only (anything else is a 400), has no paging and returns all properties.
+- Search supports `EQ` only (anything else is a 400), has no paging.
 - Archiving a property also drops its values from existing objects. Renaming moves them to the new name.
 - `opts.timeoutMs` is ignored: the simulator always answers. Timeouts belong to the fault layer.
 - The seed only shapes tokens (`pat-sim-<seed>-<n>`), correlation ids and `hubId`. Nothing is random.

@@ -222,18 +222,20 @@ describe('objects', () => {
     expect(renamed.status).toBe(200);
   });
 
-  it('search finds objects by an EQ filter', async () => {
+  it('search finds objects by an EQ filter, and returns only the default properties and those asked for', async () => {
     await upsert('contacts', 'stripe_customer_id', 'cus_1', { email: 'a@b.test' });
     await upsert('contacts', 'stripe_customer_id', 'cus_2', { email: 'c@d.test' });
-    const search = (value: string) =>
+    const search = (value: string, properties?: string[]) =>
       call('POST', '/crm/v3/objects/contacts/search', {
         filterGroups: [{ filters: [{ propertyName: 'email', operator: 'EQ', value }] }],
+        properties,
         limit: 10,
       });
     const hit = await search('a@b.test');
     expect(hit.status).toBe(200);
     expect(hit.json.total).toBe(1);
-    expect(hit.json.results[0].properties.stripe_customer_id).toBe('cus_1');
+    expect(hit.json.results[0].properties).toEqual({ email: 'a@b.test' });
+    expect((await search('a@b.test', ['stripe_customer_id'])).json.results[0].properties.stripe_customer_id).toBe('cus_1');
     const miss = await search('nobody@b.test');
     expect(miss.json).toEqual({ total: 0, results: [] });
   });

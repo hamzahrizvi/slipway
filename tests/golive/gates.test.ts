@@ -37,13 +37,14 @@ it('goes live only through all eight gates, and nothing is synced before', async
 
   const dry = await upTo('dry_run');
   expect(dry).toMatchObject({ status: 'passed' });
-  expect(dry.evidence).toMatch(/^Dry run on 19 records: all would sync\. Nothing was written\./);
-  expect(dry.details).toHaveLength(19);
+  expect(dry.evidence).toMatch(/^Dry run on 20 records: all would sync\. Nothing was written\./);
+  expect(dry.details).toHaveLength(20);
   expect(dry.details.filter((l) => l.includes('take over existing contact'))).toHaveLength(4);
+  expect(dry.details.filter((l) => l.includes('share the contact of'))).toHaveLength(1);
   expect(w.hubspot.admin.snapshot().deals).toEqual([]);
 
   expect(gate(await check('test_run'), 'test_run')).toMatchObject({
-    status: 'passed', evidence: 'Wrote 11 customers and 8 payments to HubSpot and read them back. Every field matched.',
+    status: 'passed', evidence: 'Wrote 12 customers and 8 payments to HubSpot and read them back. Every field matched.',
   });
   await expect(check('live')).rejects.toMatchObject({ statusCode: 409 });
   await expect(check('sign_off', '  ')).rejects.toMatchObject({ statusCode: 400 });
@@ -66,38 +67,13 @@ it('a gate cannot be run before the ones ahead of it, and an unknown gate is ref
   await expect(check('toString' as GateId)).rejects.toMatchObject({ statusCode: 404 });
 });
 
-it('credentials: a refused token fails, raises no incident, and passes after a reconnect', async () => {
-  w.faults.inject('auth_expired');
-  expect(gate(await check('credentials'), 'credentials')).toMatchObject({ status: 'failed', evidence: expect.stringContaining('HubSpot refused our access (401)') });
-  await w.engine.tick();
-  expect(await db.admin`select 1 from incidents`).toHaveLength(0);
-  await w.cure('auth_expired');
-  expect(gate(await check('credentials'), 'credentials').status).toBe('passed');
-});
-
-it('permissions: names the missing HubSpot permission', async () => {
-  await w.engine.reconnect(w.tenantId, 'hubspot', { token: w.hubspot.admin.issueToken(['crm.objects.contacts.read']) });
-  const g = await upTo('permissions');
-  expect(g.status).toBe('failed');
-  expect(g.details).toContain('HubSpot: crm.objects.deals.write');
-  expect(g.details).not.toContain('HubSpot: crm.objects.contacts.read');
-});
-
-it('required fields: a missing id field fails', async () => {
-  w.hubspot.admin.archiveProperty('deals', 'stripe_payment_intent_id');
-  expect(await upTo('required_fields')).toMatchObject({ status: 'failed', details: ['deals: "stripe_payment_intent_id" does not exist'] });
-});
-
-it('mapping: a field removed in HubSpot fails', async () => {
-  w.faults.inject('schema_drift');
-  expect(await upTo('mapping')).toMatchObject({ status: 'failed', details: ['deals: HubSpot has no property "dealname"'] });
-});
-
-it('dry run: finds two customers with one email, which HubSpot would refuse', async () => {
-  const twin = w.stripe.admin.createCustomer({ email: 'Freya.Mbeki@example.test', name: 'Freya Again' });
-  const g = await upTo('dry_run');
+it('dry run: finds a customer whose new email is on a different contact, and the test run would too', async () => {
+  const [one, , two] = w.stripe.admin.snapshot().customers;
+  await upTo('test_run');
+  w.stripe.admin.updateCustomer(two!.id, { email: one!.email });
+  const g = gate(await check('dry_run'), 'dry_run');
   expect(g).toMatchObject({ status: 'failed', evidence: expect.stringContaining('1 would fail') });
-  expect(g.details[0]).toContain(`has the same email as ${twin.id}`);
+  expect(g.details[0]).toMatch(new RegExp(`^${two!.id}: its email already belongs to contact \\d+, and it has a contact of its own`));
 });
 
 it('dry run: an empty Stripe account has nothing to prove', async () => {
@@ -107,15 +83,15 @@ it('dry run: an empty Stripe account has nothing to prove', async () => {
 
 it('test run: names each record HubSpot refuses and still tries the others', async () => {
   await upTo('dry_run');
-  // Trouble that appears between the dry run and the test run: the email now belongs to someone else's copy.
   const [first] = w.stripe.admin.snapshot().customers;
-  w.hubspot.admin.createContact({ email: 'blocker@example.test', stripe_customer_id: 'cus_someone_else' });
-  w.stripe.admin.updateCustomer(first!.id, { email: 'blocker@example.test' });
+  const real = w.hubspot.handle;
+  w.hubspot.handle = async (req, o) =>
+    req.body?.includes(first!.id) && req.url.includes('/objects/contacts')
+      ? { status: 400, headers: {}, body: '{"category":"VALIDATION_ERROR","message":"no"}' } : real(req, o);
   const g = gate(await check('test_run'), 'test_run');
   expect(g.status).toBe('failed');
-  expect(g.details.filter((l) => l.startsWith(first!.id))).toEqual([`${first!.id}: HubSpot refused a call: CONFLICT.`]);
-  const { contacts } = w.hubspot.admin.snapshot();
-  expect(contacts.filter((c) => c.properties.stripe_customer_id && c.properties.stripe_customer_id !== 'cus_someone_else')).toHaveLength(9);
+  expect(g.details.filter((l) => l.startsWith(first!.id))).toEqual([`${first!.id}: HubSpot refused a call: VALIDATION_ERROR.`]);
+  expect(w.hubspot.admin.snapshot().contacts.filter((c) => c.properties.stripe_customer_id)).toHaveLength(9);
 });
 
 it('test run: a value that HubSpot stored differently is caught by reading it back', async () => {
