@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, expect, it } from 'vitest';
 import type { Gate, GateId, World } from '../../src/core/types.ts';
 import { createManualClock } from '../../src/lab/clock.ts';
 import type { ManualClock } from '../../src/lab/clock.ts';
@@ -12,12 +12,13 @@ const CHECKS: GateId[] = ['credentials', 'permissions', 'required_fields', 'mapp
 let db: TestDb;
 let clock: ManualClock;
 let w: World;
+beforeAll(async () => { db = await createTestDb(); }, 60_000);
 beforeEach(async () => {
-  db = await createTestDb();
   clock = createManualClock();
   w = await createWorld({ sql: db.sql, clock, seed: 11, live: false, company: true });
 }, 60_000);
-afterEach(async () => { await db?.drop(); });
+afterEach(() => db.clear());
+afterAll(() => db?.drop());
 
 const check = (id: GateId, name?: string) => w.golive.check(w.tenantId, id, name);
 const gate = (gates: Gate[], id: GateId) => gates.find((g) => g.id === id)!;

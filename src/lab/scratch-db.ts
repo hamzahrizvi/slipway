@@ -13,6 +13,8 @@ export interface TestDb {
   sql: Sql;
   /** Connected as the superuser: bypasses row-level security. For set-up and for looking at the truth. */
   admin: Sql;
+  /** Removes every tenant and all that hangs off it, so the next test starts empty. Much faster than a new database. Only audit_log, which nothing may delete from, keeps its rows. */
+  clear(): Promise<void>;
   drop(): Promise<void>;
 }
 
@@ -56,6 +58,7 @@ export async function createTestDb(): Promise<TestDb> {
   return {
     sql,
     admin,
+    async clear() { await admin`delete from tenants`; },
     async drop() {
       await Promise.all([sql.end(), admin.end()]);
       const r = postgres(base, { max: 1, ...quiet });

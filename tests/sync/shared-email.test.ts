@@ -1,5 +1,5 @@
 // HubSpot allows one contact per email. Stripe allows any number of customers with it.
-import { afterEach, beforeEach, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, expect, it } from 'vitest';
 import type { World } from '../../src/core/types.ts';
 import { createManualClock } from '../../src/lab/clock.ts';
 import { checkWorld } from '../../src/lab/oracle.ts';
@@ -12,11 +12,12 @@ const EMAIL = 'pat@example.test';
 
 let db: TestDb;
 let w: World;
+beforeAll(async () => { db = await createTestDb(); }, 60_000);
 beforeEach(async () => {
-  db = await createTestDb();
   w = await createWorld({ sql: db.sql, clock: createManualClock(), seed: 31 });
 }, 60_000);
-afterEach(async () => { await db?.drop(); });
+afterEach(() => db.clear());
+afterAll(() => db?.drop());
 
 const add = (name: string, email = EMAIL) => w.stripe.admin.createCustomer({ name, email });
 const pay = (customer: string) => w.stripe.admin.createSucceededPayment({ customer, amount: 4_900, currency: 'eur' });
@@ -111,7 +112,7 @@ it('an email changed to one that another contact has is an incident, stays open,
   expect(checkWorld(w)).toEqual(CLEAN);
 }, 60_000);
 
-it('merging the two contacts in HubSpot, as the incident advises, settles it', async () => {
+it('merging the two contacts in HubSpot and replaying, as the incident advises, settles it', async () => {
   const first = add('Pat First');
   const other = add('Robin Other', 'robin@example.test');
   const p = pay(other.id);
@@ -120,7 +121,9 @@ it('merging the two contacts in HubSpot, as the incident advises, settles it', a
   await w.settle();
   const id = (cus: string) => contacts().find((c) => c.properties.stripe_customer_id === cus)!.id;
   w.hubspot.admin.mergeContacts(id(first.id), id(other.id));
-  w.stripe.admin.updateCustomer(other.id, { phone: '555-0100' }); // anything that syncs the customer again
+  const [incident] = await db.admin<{ id: string; affected: string[] }[]>`select id, affected from incidents`;
+  expect(incident!.affected).toEqual([other.id]);
+  expect(await w.engine.replay(w.tenantId, incident!.id)).toBe(1);
   await w.settle();
   expect(contacts()).toHaveLength(1);
   expect(contactOf(p.id)).toEqual([contacts()[0]!.id]);

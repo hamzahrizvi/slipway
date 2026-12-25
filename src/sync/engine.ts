@@ -17,7 +17,7 @@ import type { Job } from '../queue/jobs.ts';
 
 export const LEASE_MS = 60_000;
 const CIRCUIT_AT = 3; // failures in a row before the circuit opens
-const PROBE_EVERY_MS = 15_000;
+export const PROBE_EVERY_MS = 15_000;
 const FLOW_RETRY_MS = 60_000;
 /** An event younger than this may still be on its way as a webhook, so the sweep does not call it missed yet. */
 export const SWEEP_GRACE_MS = 30_000;
@@ -128,6 +128,10 @@ function undecided(attempts: Attempt[], provider: Provider, now: Date): boolean 
   return mine.length > 0 && mine.every((a) => a.errorClass === 'timeout')
     && mine.every((a) => now.getTime() - a.at.getTime() < TIMEOUT_VERDICT_MS);
 }
+
+/** SQL for an incident's records plus these, each once. */
+const merged = (tx: Tx, more: string[] | ReturnType<Tx>) =>
+  tx`array(select distinct r collate "C" from unnest(affected || ${more as string[]}::text[]) r order by 1)`;
 
 /** Which job an event asks for. Events are hints: the handler fetches the object itself. */
 function targetOf(event: StripeEvent): { kind: string; key: string } | null {
@@ -477,22 +481,23 @@ export function createSyncEngine(deps: EngineDeps): SyncEngine {
       const reaped = await reapExpired(sql, now, LEASE_MS);
       await withSystem(sql, async (tx) => {
         const crashed = reaped.length
-          ? await tx<{ id: string; tenant_id: string }[]>`select id, tenant_id from jobs where id = any(${reaped}::uuid[])`
+          ? await tx<{ id: string; tenant_id: string; object_key: string }[]>`select id, tenant_id, object_key from jobs where id = any(${reaped}::uuid[])`
           : [];
         const tenants = await tx<{ id: string }[]>`select id from tenants`;
         const paused = await tx<{ tenant_id: string; provider: Provider }[]>`
           select tenant_id, provider from connections where status = 'paused_outage'`;
         for (const { id } of tenants) {
-          const unread = await tx<(Attempt & { id: string })[]>`
-            select id, provider, route, status, error_class as "errorClass", code, latency_ms as "latencyMs", at
-            from attempts where tenant_id = ${id} and not diagnosed`;
+          const unread = await tx<(Attempt & { id: string; record: string | null })[]>`
+            select a.id, a.provider, a.route, a.status, a.error_class as "errorClass", a.code, a.latency_ms as "latencyMs", a.at,
+              case when j.kind in ('customer', 'payment') then j.object_key end as record
+            from attempts a left join jobs j on j.id = a.job_id where a.tenant_id = ${id} and not a.diagnosed`;
           const attempts = unread.filter((a) => !undecided(unread, a.provider, now));
           await tx`update attempts set diagnosed = true where id = any(${attempts.map((a) => a.id)}::bigint[])`;
           const inbox = await tx<{
             provider: Provider; event_id: string | null; disposition: string; reason: string | null;
-            out_of_order: boolean; received_at: Date; dupes: number; diagnosed: boolean;
+            out_of_order: boolean; received_at: Date; dupes: number; diagnosed: boolean; object_key: string | null;
           }[]>`
-            select provider, event_id, disposition, reason, out_of_order, received_at, diagnosed,
+            select provider, event_id, disposition, reason, out_of_order, received_at, diagnosed, object_key,
               duplicate_count - diagnosed_duplicates as dupes
             from inbox_events
             where tenant_id = ${id} and (not diagnosed or duplicate_count > diagnosed_duplicates) for update`;
@@ -500,9 +505,9 @@ export function createSyncEngine(deps: EngineDeps): SyncEngine {
             update inbox_events set diagnosed = true, diagnosed_duplicates = duplicate_count
             where tenant_id = ${id} and (not diagnosed or duplicate_count > diagnosed_duplicates)`;
           const fresh = inbox.filter((r) => !r.diagnosed);
-          const seen = (r: (typeof inbox)[number]) => ({ provider: r.provider, eventId: r.event_id ?? '', at: r.received_at });
-          const conflicts = await tx<{ stripeId: string }[]>`
-            select stripe_id as "stripeId" from links where tenant_id = ${id} and email_held_by is not null order by stripe_id`;
+          const seen = (r: (typeof inbox)[number]) => ({ provider: r.provider, eventId: r.event_id ?? '', at: r.received_at, record: r.object_key });
+          const conflicts = await tx<{ record: string }[]>`
+            select stripe_id as record from links where tenant_id = ${id} and email_held_by is not null order by stripe_id`;
           const evidence: Evidence = {
             attempts,
             webhookRejections: fresh.filter((r) => r.disposition === 'rejected').map((r) => ({
@@ -511,7 +516,7 @@ export function createSyncEngine(deps: EngineDeps): SyncEngine {
             duplicateDeliveries: inbox.flatMap((r) => Array.from({ length: r.dupes }, () => seen(r))),
             outOfOrderEvents: fresh.filter((r) => r.out_of_order).map(seen),
             sweepRecovered: fresh.filter((r) => r.disposition === 'recovered' && !r.reason).map(seen),
-            expiredLeases: crashed.filter((j) => j.tenant_id === id).map((j) => ({ jobId: j.id, at: now })),
+            expiredLeases: crashed.filter((j) => j.tenant_id === id).map((j) => ({ jobId: j.id, at: now, record: j.object_key })),
             openCircuits: paused.filter((c) => c.tenant_id === id).map((c) => c.provider),
             emailConflicts: [...conflicts],
           };
@@ -524,19 +529,35 @@ export function createSyncEngine(deps: EngineDeps): SyncEngine {
                 values (${id}, 'system', 'diagnosis.note', ${tx.json(detail as never)}, ${now})`;
               continue;
             }
+            // Still happening: the open incident takes the new records in, and is open again if a replay was under way.
             const open = await tx`
-              select 1 from incidents
+              update incidents set affected = ${merged(tx, f.records)}, state = 'open'
               where tenant_id = ${id} and cause = ${f.cause} and coalesce(provider, '') = ${f.provider ?? ''}
-                and state <> 'resolved'`;
+                and state <> 'resolved' returning id`;
             if (open.length) continue;
             await tx`
-              insert into incidents (tenant_id, cause, side, provider, detected_at, summary, fix)
-              values (${id}, ${f.cause}, ${f.side}, ${f.provider}, ${now}, ${f.summary}, ${f.fix})`;
+              insert into incidents (tenant_id, cause, side, provider, detected_at, summary, fix, affected)
+              values (${id}, ${f.cause}, ${f.side}, ${f.provider}, ${now}, ${f.summary}, ${f.fix}, ${f.records})`;
+          }
+          // While we may not call a provider, every record that waits for it is affected, not only the ones whose call failed.
+          await tx`
+            update incidents i set affected = ${merged(tx, tx`array(
+              select object_key from jobs where tenant_id = ${id} and state = 'ready' and kind in ('customer', 'payment'))`)}
+            where tenant_id = ${id} and state <> 'resolved' and cause in ('AUTH_EXPIRED', 'PROVIDER_OUTAGE', 'RATE_LIMITED')
+              and exists (select 1 from connections c
+                where c.tenant_id = i.tenant_id and c.provider = i.provider and (c.status <> 'active' or c.not_before > ${now}))`;
+          // A rejected webhook proves nothing about its content. The sweep's own copy of the event says which record it was,
+          // and by then the incident may have been resolved.
+          const late = fresh.filter((r) => r.reason === 'was_rejected' && r.object_key).map((r) => r.object_key!);
+          if (late.length) {
+            await tx`
+              update incidents set affected = ${merged(tx, late)}
+              where id = (select id from incidents where tenant_id = ${id} and cause = 'SIGNATURE_MISMATCH' order by detected_at desc limit 1)`;
           }
           const busy = await tx`select 1 from jobs where tenant_id = ${id} and state in ('ready', 'running') limit 1`;
           if (busy.length) continue;
           await tx`
-            update incidents set state = 'resolved', resolved_at = ${now}
+            update incidents set state = 'resolved', resolved_at = ${now}, actions = actions || 'Resolved: the cause was no longer seen and no job was waiting.'::text
             where tenant_id = ${id} and state <> 'resolved' and not (cause = any(${findings.map((f) => f.cause)}::text[]))`;
         }
       });
@@ -554,6 +575,32 @@ export function createSyncEngine(deps: EngineDeps): SyncEngine {
           update connections set secrets_encrypted = ${seal(deps.secretsKey, merged)},
             status = case when status = 'paused_auth' then 'active' else status end
           where provider = ${provider}`;
+        await tx`
+          update incidents set actions = actions || ${`${provider === 'stripe' ? 'Stripe' : 'HubSpot'} was reconnected with new credentials.`}::text
+          where provider = ${provider} and state <> 'resolved' and cause in ('AUTH_EXPIRED', 'SIGNATURE_MISMATCH')`;
+      });
+    },
+
+    // Nothing is replayed from memory: each job reads the record from Stripe as it is now, and writes are keyed on
+    // the Stripe id. So a replay cannot bring old data back or make a second record, whenever it is run.
+    async replay(tenantId, incidentId) {
+      const now = clock.now();
+      return withTenant(sql, tenantId, async (tx) => {
+        const [incident] = await tx<{ affected: string[] }[]>`select affected from incidents where id = ${incidentId} for update`;
+        if (!incident) return null;
+        const records = incident.affected;
+        if (!records.length) return 0;
+        for (const id of records) {
+          await enqueue(tx, { tenantId, kind: id.startsWith('cus_') ? 'customer' : 'payment', objectKey: id }, now);
+        }
+        await tx`
+          update incidents set actions = actions || ${`Replayed: ${records.length} record${records.length === 1 ? '' : 's'} queued again.`}::text,
+            state = case when state = 'open' then 'recovering' else state end
+          where id = ${incidentId}`;
+        await tx`
+          insert into audit_log (tenant_id, actor, action, detail, at)
+          values (${tenantId}, 'user', 'incident.replay', ${tx.json({ incidentId, records: records.length })}, ${now})`;
+        return records.length;
       });
     },
   };

@@ -67,8 +67,8 @@ const cases: [string, Partial<Evidence>, Partial<Finding>[]][] = [
   ],
   [
     'an email that another contact has',
-    { emailConflicts: [{ stripeId: 'cus_1' }] },
-    [{ cause: 'EMAIL_CONFLICT', side: 'customer_config', provider: 'hubspot', severity: 'incident', evidenceCount: 1 }],
+    { emailConflicts: [{ record: 'cus_1' }] },
+    [{ cause: 'EMAIL_CONFLICT', side: 'customer_config', provider: 'hubspot', severity: 'incident', evidenceCount: 1, records: ['cus_1'] }],
   ],
   [
     'an expired token',

@@ -23,7 +23,7 @@ events whose webhook never arrived.
 | `src/mapping` | product | Apply and validate a `MappingDoc` |
 | `src/diagnosis` | product | `diagnose(evidence)`: coded rules from evidence to findings |
 | `src/sync` | product | Receiver, job handlers, sweep, connection health (built after the above) |
-| `src/golive` | product | The eight go-live gates, checked by code. The exports (mapping document, test report, runbook) are not built |
+| `src/golive` | product | The eight go-live gates, checked by code, and the three hand-over documents |
 | `src/api` | product | Fastify routes (built after the above) |
 | `src/sim` | lab | Simulated Stripe and HubSpot |
 | `src/faults` | lab | Fault layer and the answer key |
@@ -107,6 +107,16 @@ HubSpot allows one contact per email; Stripe allows any number of customers with
   handlers that real events use, reads them back and compares every field.
 - Going live runs the four read-only checks once more. If one fails, the checklist goes back to that gate.
 - The checks' own failed calls are reported by the gate and raise no incident.
+
+- The mapping document, test report and runbook are HTML pages written from the database at the moment they are
+  opened. They are drafts until go-live. The runbook's advice is the answer of the diagnosis rules themselves.
+
+## Replay
+
+- An incident keeps the Stripe ids of the records it touched. While a connection is paused, that includes every record
+  waiting for it.
+- Replaying queues those records again. Each job reads the record from Stripe as it is now and writes to the same HubSpot
+  record, so a replay is safe at any time, before the cause is fixed included.
 
 ## The score
 

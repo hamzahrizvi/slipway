@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, expect, it } from 'vitest';
 import { withTenant } from '../../src/db/pool.ts';
 import { createManualClock } from '../../src/lab/clock.ts';
 import { checkWorld } from '../../src/lab/oracle.ts';
@@ -9,8 +9,9 @@ import { createTestDb } from '../helpers/db.ts';
 import type { TestDb } from '../helpers/db.ts';
 
 let db: TestDb;
-beforeEach(async () => { db = await createTestDb(); });
-afterEach(async () => { await db.drop(); });
+beforeAll(async () => { db = await createTestDb(); }, 60_000);
+afterEach(() => db.clear());
+afterAll(() => db?.drop());
 
 it('running a handler twice leaves one record', async () => {
   const clock = createManualClock();
@@ -89,4 +90,36 @@ it('timeouts alone are not judged until the next answer, or for a minute', async
   for (let i = 0; i < 3; i++) await attempt('timeout');
   clock.advance(60_000);
   expect(await causes()).toEqual(['AMBIGUOUS_TIMEOUT', 'PROVIDER_OUTAGE']);
+}, 60_000);
+
+it('an expired login affects every record that waits for it, and says what was done', async () => {
+  const clock = createManualClock();
+  const w = await createWorld({ sql: db.sql, clock, seed: 9 });
+  w.faults.inject('auth_expired');
+  const ids = ['a', 'b', 'c'].map((n) => w.stripe.admin.createCustomer({ email: `${n}@example.test`, name: `Held ${n}` }).id);
+  while (await w.step());
+  await w.engine.tick();
+  const read = async () => (await db.admin`select id, state, affected, actions from incidents`)[0]!;
+  expect(await read()).toMatchObject({ state: 'open', affected: [...ids].sort(), actions: [] });
+  // Too early: the login is still refused. The jobs wait, and nothing is lost by trying.
+  expect(await w.engine.replay(w.tenantId, (await read()).id)).toBe(3);
+  expect((await read()).state).toBe('recovering');
+  await w.cure('auth_expired');
+  await w.settle();
+  expect(await read()).toMatchObject({
+    state: 'resolved',
+    actions: ['Replayed: 3 records queued again.', 'HubSpot was reconnected with new credentials.', 'Resolved: the cause was no longer seen and no job was waiting.'],
+  });
+  expect(checkWorld(w)).toEqual({ lost: [], duplicated: [], mismatched: [] });
+  expect(await db.admin`select 1 from audit_log where tenant_id = ${w.tenantId} and action = 'incident.replay'`).toHaveLength(1);
+}, 60_000);
+
+it('a tenant cannot replay the incident of another', async () => {
+  const mine = await createWorld({ sql: db.sql, clock: createManualClock(), seed: 10 });
+  const other = await createWorld({ sql: db.sql, clock: createManualClock(), seed: 11 });
+  const [i] = await db.admin<{ id: string }[]>`
+    insert into incidents (tenant_id, cause, side, detected_at, summary, fix, affected)
+    values (${other.tenantId}, 'WORKER_CRASH', 'platform', now(), 's', 'f', '{cus_1}') returning id`;
+  expect(await mine.engine.replay(mine.tenantId, i!.id)).toBeNull();
+  expect(await db.admin`select 1 from jobs`).toHaveLength(0);
 }, 60_000);

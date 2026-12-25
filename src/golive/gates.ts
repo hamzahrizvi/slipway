@@ -2,12 +2,13 @@
 // behind. Until the last one passes, the queue holds the customer's jobs (tenants.live_at, see claim()).
 import { ProviderError } from '../core/types.ts';
 import type {
-  Gate, GateId, GoLive, HubSpotClient, HubSpotObjectType, HubSpotProperty, MappingDoc, StripeClient,
+  DocumentId, Gate, GateId, GoLive, HubSpotClient, HubSpotObjectType, HubSpotProperty, MappingDoc, StripeClient,
   StripeCustomer, StripePaymentIntent, TenantId, Transport,
 } from '../core/types.ts';
 import { withTenant } from '../db/pool.ts';
 import type { Tx } from '../db/pool.ts';
 import { applyMapping, validateMapping } from '../mapping/mapping.ts';
+import { renderDocument } from './documents.ts';
 import { clientsFor, createHandlers, HOLDER, OUR_PROPERTIES } from '../sync/engine.ts';
 import type { EngineDeps } from '../sync/engine.ts';
 
@@ -206,10 +207,10 @@ export function createGoLive(deps: EngineDeps): GoLive {
       for (const x of s.payments) {
         await tryOne(x.id, 'payment_intent', 'deals', () => handlers.syncPayment(c, tenantId, x.id), () => handlers.dealProps(c, tenantId, x));
       }
-      const wrote = `${n(s.customers.length, 'customer')} and ${n(s.payments.length, 'payment')}`;
+      const synced = `${n(s.customers.length, 'customer')} and ${n(s.payments.length, 'payment')}`;
       return problems.length
-        ? { passed: false, text: `Wrote ${wrote} to HubSpot and read them back: ${n(problems.length, 'problem')}.`, details: problems }
-        : { passed: true, text: `Wrote ${wrote} to HubSpot and read them back. Every field matched.` };
+        ? { passed: false, text: `Synced ${synced} to HubSpot and read them back: ${n(problems.length, 'problem')}.`, details: problems }
+        : { passed: true, text: `Synced ${synced} to HubSpot and read them back. Every field matched.` };
     },
   };
 
@@ -284,5 +285,7 @@ export function createGoLive(deps: EngineDeps): GoLive {
     return gates(tenantId);
   }
 
-  return { gates, check };
+  const document = async (tenantId: TenantId, id: DocumentId) => renderDocument(sql, clock, tenantId, id, await gates(tenantId));
+
+  return { gates, check, document };
 }

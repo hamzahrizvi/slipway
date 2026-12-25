@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { FormEvent, ReactNode } from 'react';
+import { CAUSE_TITLES, GATE_TITLES, SIDE_TITLES } from '../../src/core/types.ts';
 import { api, DEMO, FAULTS } from './api.ts';
-import type { Cause, FaultId, FeedEntry, GateId, Provider, Side } from './api.ts';
+import type { FaultId, FeedEntry, Provider } from './api.ts';
 
 // ---------- small shared pieces ----------
 
@@ -93,17 +94,6 @@ function Connections() {
 
 // ---------- 2. Go-live ----------
 
-const GATES: Record<GateId, string> = {
-  credentials: 'Credentials valid',
-  permissions: 'Permissions checked',
-  required_fields: 'Required fields exist',
-  mapping: 'Mapping valid',
-  dry_run: 'Dry run on 20 records',
-  test_run: 'Test run',
-  sign_off: 'Named sign-off',
-  live: 'Live',
-};
-
 function GoLive() {
   const { data, error, act } = useData(api.gates);
   const next = data?.findIndex((g) => g.status !== 'passed') ?? -1;
@@ -135,6 +125,14 @@ function GoLive() {
         Eight gates, in order. Each must pass before the next can be checked. Until the last one passes, changes in Stripe are stored and
         wait: nothing is synced except the records of the test run.
       </p>
+      {/* The demo build has no server to write them. */}
+      {!DEMO && (
+        <p>
+          Documents to hand over: <a href="/api/golive/documents/mapping" target="_blank">mapping document</a>,{' '}
+          <a href="/api/golive/documents/test-report" target="_blank">test report</a>,{' '}
+          <a href="/api/golive/documents/runbook" target="_blank">runbook</a>. Each opens in a new tab, ready to print or save.
+        </p>
+      )}
       <Problem error={error} />
       {checksLeft && (
         <p>
@@ -150,7 +148,7 @@ function GoLive() {
             <li className="card" key={g.id}>
               <div className="row">
                 <h2>
-                  {i + 1}. {GATES[g.id]}
+                  {i + 1}. {GATE_TITLES[g.id]}
                 </h2>
                 {g.status === 'passed' ? (
                   <Mark tone="ok">Passed</Mark>
@@ -171,7 +169,7 @@ function GoLive() {
                   </ul>
                 </details>
               )}
-              {blocked && failed && <p className="note">Blocked until "{GATES[failed.id]}" passes.</p>}
+              {blocked && failed && <p className="note">Blocked until "{GATE_TITLES[failed.id]}" passes.</p>}
               {g.checkedAt && <p className="meta">Checked {when(g.checkedAt)}</p>}
               {i === next &&
                 (g.id === 'sign_off' ? (
@@ -405,24 +403,6 @@ function BreakIt() {
 
 // ---------- 4. Incidents ----------
 
-const CAUSES: Record<Cause, string> = {
-  DUPLICATE_DELIVERY: 'Webhook delivered twice',
-  OUT_OF_ORDER: 'Events arrived out of order',
-  MISSED_WEBHOOK: 'Webhook never arrived',
-  SIGNATURE_MISMATCH: 'Webhook signature does not match',
-  AUTH_EXPIRED: 'Login expired',
-  RATE_LIMITED: 'Rate limit reached',
-  PROVIDER_OUTAGE: 'Provider outage',
-  AMBIGUOUS_TIMEOUT: 'Timeout with an unknown result',
-  SCHEMA_DRIFT: 'A mapped field was removed or changed',
-  WORKER_CRASH: 'Worker crashed',
-  EMAIL_CONFLICT: 'Email already in use',
-};
-const SIDES: Record<Side, string> = {
-  customer_config: "The customer's setup",
-  provider: 'The provider',
-  platform: 'Slipway itself',
-};
 const STATES = { open: ['bad', 'Open'], recovering: ['wait', 'Recovering'], resolved: ['ok', 'Resolved'] } as const;
 
 function Incidents({ id }: { id: string | undefined }) {
@@ -439,7 +419,7 @@ function Incidents({ id }: { id: string | undefined }) {
           {data?.map((i) => (
             <li key={i.id}>
               <a href={`#/incidents/${i.id}`} aria-current={i === shown ? 'true' : undefined}>
-                <strong>{CAUSES[i.cause]}</strong>
+                <strong>{CAUSE_TITLES[i.cause]}</strong>
                 <span className="meta">
                   {i.id}, {when(i.detectedAt)}
                 </span>
@@ -457,11 +437,11 @@ function Incidents({ id }: { id: string | undefined }) {
             <dl>
               <dt>Cause</dt>
               <dd>
-                {CAUSES[shown.cause]} <code>{shown.cause}</code>
+                {CAUSE_TITLES[shown.cause]} <code>{shown.cause}</code>
               </dd>
               <dt>Whose side</dt>
               <dd>
-                {SIDES[shown.side]}
+                {SIDE_TITLES[shown.side]}
                 {shown.provider ? ` (${PROVIDER[shown.provider]})` : ''}
               </dd>
               <dt>Detected</dt>
@@ -472,6 +452,7 @@ function Incidents({ id }: { id: string | undefined }) {
               <dd>{shown.fix}</dd>
             </dl>
             <h3>Affected records ({shown.affected.length})</h3>
+            {shown.affected.length === 0 && <p>None: the problem was seen on a call that was not about one record.</p>}
             <ul className="plain">
               {shown.affected.map((r) => (
                 <li key={r}>
@@ -489,9 +470,12 @@ function Incidents({ id }: { id: string | undefined }) {
                 ))}
               </ol>
             )}
-            <button type="button" onClick={() => act(api.replayIncident(shown.id))}>
-              Replay affected records
-            </button>
+            {shown.affected.length > 0 && (
+              <button type="button" onClick={() => act(api.replayIncident(shown.id))}>
+                Replay affected records
+              </button>
+            )}
+            <p className="meta">A replay reads each record from Stripe as it is now, so it is safe to run at any time and cannot create a second copy.</p>
           </article>
         )}
       </div>

@@ -163,7 +163,7 @@ export function buildServer(opts: ServerOptions) {
     const s: Sandbox = { world: undefined as never, expiresAt, feed: [], feedSeq: 0, live: false };
     sandboxes.set(id, s);
     try {
-      s.world = await opts.createWorld({ sql, clock, seed: Math.floor(Math.random() * 2 ** 31), name: `sandbox-${id.slice(0, 8)}` });
+      s.world = await opts.createWorld({ sql, clock, seed: Math.floor(Math.random() * 2 ** 31), name: `Demo sandbox ${id.slice(0, 8)} (invented data, simulated accounts)` });
     } catch (err) {
       sandboxes.delete(id);
       throw err;
@@ -229,6 +229,15 @@ export function buildServer(opts: ServerOptions) {
     return gates;
   });
 
+  app.get('/api/golive/documents/:name', async (req, reply) => {
+    const { world } = visitor(req);
+    const { name } = req.params as { name: string };
+    if (name !== 'mapping' && name !== 'test-report' && name !== 'runbook') refuse(404, 'No such document.');
+    // The page shows names typed by others. They are escaped, and this stops a script even if one got through.
+    reply.header('content-security-policy', "default-src 'none'; style-src 'unsafe-inline'").type('text/html; charset=utf-8');
+    return world.golive.document(world.tenantId, name);
+  });
+
   // ---------- the lab: simulated Stripe and the faults ----------
 
   app.get('/api/lab', async (req) => labState(visitor(req)));
@@ -291,20 +300,25 @@ export function buildServer(opts: ServerOptions) {
 
   // ---------- incidents ----------
 
-  app.get('/api/incidents', async (req) => {
-    const s = visitor(req);
+  const incidents = async (s: Sandbox) => {
     const rows = await withTenant(sql, s.world.tenantId, (tx) => tx`select * from incidents order by detected_at desc`);
-    // The incidents table records neither the affected records nor the actions taken, so both lists are empty.
     return rows.map((r) => ({
       id: r.id, cause: r.cause, side: r.side, provider: r.provider, state: r.state,
       detectedAt: (r.detected_at as Date).toISOString(), resolvedAt: (r.resolved_at as Date | null)?.toISOString() ?? null,
-      summary: r.summary, fix: r.fix, affected: [], actions: [],
+      summary: r.summary, fix: r.fix, affected: r.affected as string[], actions: r.actions as string[],
     }));
-  });
+  };
+
+  app.get('/api/incidents', async (req) => incidents(visitor(req)));
 
   app.post('/api/incidents/:id/replay', async (req) => {
-    visitor(req);
-    refuse(501, 'Replay is not built yet: an incident does not record which records it touched.');
+    const s = visitor(req);
+    const { id } = req.params as { id: string };
+    const incident = (await incidents(s)).find((i) => i.id === id) ?? refuse(404, 'No such incident.');
+    const count = await s.world.engine.replay(s.world.tenantId, incident.id as string);
+    if (!count) refuse(409, 'This incident touched no records, so there is nothing to replay.');
+    say(s, 'action', `Incident replayed: ${count} record${count === 1 ? '' : 's'} queued again.`);
+    return (await incidents(s)).find((i) => i.id === id);
   });
 
   // ---------- score history ----------

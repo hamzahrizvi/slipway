@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, expect, it } from 'vitest';
 import type { Gate, GateId, World } from '../../src/core/types.ts';
 import { createManualClock } from '../../src/lab/clock.ts';
 import type { ManualClock } from '../../src/lab/clock.ts';
@@ -12,12 +12,13 @@ const CHECKS: GateId[] = ['credentials', 'permissions', 'required_fields', 'mapp
 let db: TestDb;
 let clock: ManualClock;
 let w: World;
+beforeAll(async () => { db = await createTestDb(); }, 60_000);
 beforeEach(async () => {
-  db = await createTestDb();
   clock = createManualClock();
   w = await createWorld({ sql: db.sql, clock, seed: 11, live: false, company: true });
 }, 60_000);
-afterEach(async () => { await db?.drop(); });
+afterEach(() => db.clear());
+afterAll(() => db?.drop());
 
 const check = (id: GateId, name?: string) => w.golive.check(w.tenantId, id, name);
 const gate = (gates: Gate[], id: GateId) => gates.find((g) => g.id === id)!;
@@ -44,7 +45,7 @@ it('goes live only through all eight gates, and nothing is synced before', async
   expect(w.hubspot.admin.snapshot().deals).toEqual([]);
 
   expect(gate(await check('test_run'), 'test_run')).toMatchObject({
-    status: 'passed', evidence: 'Wrote 12 customers and 8 payments to HubSpot and read them back. Every field matched.',
+    status: 'passed', evidence: 'Synced 12 customers and 8 payments to HubSpot and read them back. Every field matched.',
   });
   await expect(check('live')).rejects.toMatchObject({ statusCode: 409 });
   await expect(check('sign_off', '  ')).rejects.toMatchObject({ statusCode: 400 });
@@ -57,7 +58,7 @@ it('goes live only through all eight gates, and nothing is synced before', async
   await w.settle();
   expect(checkWorld(w)).toEqual({ lost: [], duplicated: [], mismatched: [] });
   expect(await db.admin`select cause from incidents`).toHaveLength(0); // old records are not "missed webhooks"
-  const audit = await db.admin`select actor, action from audit_log where action like 'golive.%' order by id`;
+  const audit = await db.admin`select actor, action from audit_log where tenant_id = ${w.tenantId} and action like 'golive.%' order by id`;
   expect(audit.map((a) => [a.actor, a.action])).toEqual([['Ada Example', 'golive.sign_off'], ['system', 'golive.live']]);
   await expect(check('live')).rejects.toMatchObject({ statusCode: 409 });
 }, 60_000);

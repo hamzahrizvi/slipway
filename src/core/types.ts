@@ -285,6 +285,26 @@ export type Cause =
 /** Whose side the problem is on: the customer's setup, the provider, or our own platform. */
 export type Side = 'customer_config' | 'provider' | 'platform';
 
+export const CAUSE_TITLES: Record<Cause, string> = {
+  DUPLICATE_DELIVERY: 'Webhook delivered twice',
+  OUT_OF_ORDER: 'Events arrived out of order',
+  MISSED_WEBHOOK: 'Webhook never arrived',
+  SIGNATURE_MISMATCH: 'Webhook signature does not match',
+  AUTH_EXPIRED: 'Login expired',
+  RATE_LIMITED: 'Rate limit reached',
+  PROVIDER_OUTAGE: 'Provider outage',
+  AMBIGUOUS_TIMEOUT: 'Timeout with an unknown result',
+  SCHEMA_DRIFT: 'A mapped field was removed or changed',
+  WORKER_CRASH: 'Worker crashed',
+  EMAIL_CONFLICT: 'Email already in use',
+};
+
+export const SIDE_TITLES: Record<Side, string> = {
+  customer_config: "The customer's setup",
+  provider: 'The provider',
+  platform: 'Slipway itself',
+};
+
 /** The answer key for each fault. Lab code and the scorer may read this; diagnosis must never import it. */
 export const FAULT_TRUTH: Record<FaultId, { cause: Cause; side: Side; provider: Provider | null }> = {
   duplicate_webhook: { cause: 'DUPLICATE_DELIVERY', side: 'provider', provider: 'stripe' },
@@ -308,22 +328,25 @@ export interface GroundTruth {
   endedAt: Date | null;
 }
 
+/** `record` is the Stripe id of the record a piece of evidence is about, when that is known. */
+interface About { record?: string | null }
+
 /** What the product itself observed. The only input diagnosis gets. */
 export interface Evidence {
-  attempts: Attempt[];
+  attempts: (Attempt & About)[];
   webhookRejections: { provider: Provider; reason: 'bad_signature' | 'stale_timestamp' | 'malformed'; at: Date }[];
   /** Deliveries dropped at the inbox because the event id was already stored. */
-  duplicateDeliveries: { provider: Provider; eventId: string; at: Date }[];
+  duplicateDeliveries: ({ provider: Provider; eventId: string; at: Date } & About)[];
   /** An event that arrived after a newer event for the same object had been processed. */
-  outOfOrderEvents: { provider: Provider; eventId: string; at: Date }[];
+  outOfOrderEvents: ({ provider: Provider; eventId: string; at: Date } & About)[];
   /** Events the sweep found at the provider that never arrived as a webhook. */
-  sweepRecovered: { provider: Provider; eventId: string; at: Date }[];
+  sweepRecovered: ({ provider: Provider; eventId: string; at: Date } & About)[];
   /** Jobs whose worker stopped renewing its lease. */
-  expiredLeases: { jobId: string; at: Date }[];
+  expiredLeases: ({ jobId: string; at: Date } & About)[];
   /** Providers the engine has stopped calling because several calls in a row failed. */
   openCircuits: Provider[];
   /** Customers whose email could not be written, because another HubSpot contact has it. Reported for as long as it is so. */
-  emailConflicts: { stripeId: string }[];
+  emailConflicts: { record: string }[];
 }
 
 export interface Finding {
@@ -338,6 +361,8 @@ export interface Finding {
   fix: string;
   /** How many pieces of evidence support it. */
   evidenceCount: number;
+  /** Stripe ids of the records the evidence is about, each once. */
+  records: string[];
 }
 
 // ---------- the lab: simulators and the fault layer ----------
@@ -422,6 +447,17 @@ export type GateId =
   | 'sign_off'
   | 'live';
 
+export const GATE_TITLES: Record<GateId, string> = {
+  credentials: 'Credentials valid',
+  permissions: 'Permissions checked',
+  required_fields: 'Required fields exist',
+  mapping: 'Mapping valid',
+  dry_run: 'Dry run on 20 records',
+  test_run: 'Test run',
+  sign_off: 'Named sign-off',
+  live: 'Live',
+};
+
 export interface Gate {
   id: GateId;
   status: 'passed' | 'failed' | 'waiting';
@@ -432,6 +468,8 @@ export interface Gate {
   checkedAt: string | null; // ISO
 }
 
+export type DocumentId = 'mapping' | 'test-report' | 'runbook';
+
 export interface GoLive {
   /** All eight, in checklist order. */
   gates(tenantId: TenantId): Promise<Gate[]>;
@@ -440,6 +478,8 @@ export interface GoLive {
    * Passing 'live' is what lets the queue start on this customer's jobs.
    */
   check(tenantId: TenantId, gate: GateId, signedOffBy?: string): Promise<Gate[]>;
+  /** One of the hand-over documents as a complete HTML page. */
+  document(tenantId: TenantId, id: DocumentId): Promise<string>;
 }
 
 // ---------- the sync engine (product) and the world it runs in (lab) ----------
@@ -455,6 +495,8 @@ export interface SyncEngine {
   tick(): Promise<void>;
   /** The customer supplied new credentials. Stores them and lifts an auth pause. */
   reconnect(tenantId: TenantId, provider: Provider, secrets: { token?: string; webhookSecret?: string }): Promise<void>;
+  /** Queue every record an incident touched again. Safe to repeat. Resolves how many, or null when there is no such incident. */
+  replay(tenantId: TenantId, incidentId: string): Promise<number | null>;
 }
 
 /** One simulated customer: both simulators, the fault layer between them and the engine, and the engine itself. */

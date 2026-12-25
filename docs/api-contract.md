@@ -16,6 +16,7 @@ which the UI shows as written.
 | `POST /api/connections/:provider/reconnect` | none | `Connection` (the reconnected one) |
 | `GET /api/golive` | none | `Gate[]`, all eight, in checklist order |
 | `POST /api/golive/:gate/check` | `{ signedOffBy?: string }` (required for `sign_off`) | `Gate[]` after the check; `409` if an earlier gate has not passed |
+| `GET /api/golive/documents/:name` | none | An HTML page: `mapping`, `test-report` or `runbook` |
 | `GET /api/lab` | none | `LabState` |
 | `POST /api/lab/customers` | `{ name: string, email: string }` | `LabState` |
 | `PATCH /api/lab/customers/:id` | `{ name?: string, email?: string }` | `LabState` |
@@ -23,7 +24,7 @@ which the UI shows as written.
 | `POST /api/lab/faults/:faultId` | none | `LabState` (fault switched on) |
 | `DELETE /api/lab/faults/:faultId` | none | `LabState` (fault switched off) |
 | `GET /api/incidents` | none | `Incident[]`, newest first |
-| `POST /api/incidents/:id/replay` | none | `Incident` after its affected records were queued again |
+| `POST /api/incidents/:id/replay` | none | `Incident` after its affected records were queued again; `409` when it touched none |
 | `GET /api/score/runs` | none | `NightlyRun[]`, newest first, failed runs included |
 
 `:provider` is `stripe` or `hubspot`. `:gate` is a `GateId`. `:faultId` is a `FaultId` from `src/core/types.ts`.
