@@ -23,11 +23,12 @@ events whose webhook never arrived.
 | `src/mapping` | product | Apply and validate a `MappingDoc` |
 | `src/diagnosis` | product | `diagnose(evidence)`: coded rules from evidence to findings |
 | `src/sync` | product | Receiver, job handlers, sweep, connection health (built after the above) |
-| `src/golive` | product | Checklist gates and exports (built after the above) |
+| `src/golive` | product | The eight go-live gates, checked by code. The exports (mapping document, test report, runbook) are not built |
 | `src/api` | product | Fastify routes (built after the above) |
 | `src/sim` | lab | Simulated Stripe and HubSpot |
 | `src/faults` | lab | Fault layer and the answer key |
-| `src/score` | lab | Scenario runner and the invariants (built after the above) |
+| `src/lab` | lab | One simulated customer (`createWorld`), its clock, its history, the oracle, throwaway databases |
+| `src/score` | lab | The score: seeded worlds of random work and faults, judged on records and causes |
 | `web` | UI | React app |
 | `infra`, `.github` | ops | Terraform, Dockerfile, CI |
 
@@ -44,7 +45,7 @@ context (`current_setting('app.system', true) = 'on'`) see all rows so the worke
 
 | Table | Purpose | Key points |
 |---|---|---|
-| `tenants` | One per customer | `id`, `name`, `created_at`, `expires_at` (sandbox tenants) |
+| `tenants` | One per customer | `id`, `name`, `created_at`, `expires_at` (sandbox tenants), `live_at` (null until go-live passes) |
 | `connections` | One per tenant and provider | `status` (`active`, `paused_auth`, `paused_outage`, `disconnected`), `not_before` (rate-limit pause), encrypted secrets, `api_base_url` |
 | `mappings` | Versioned `MappingDoc` per tenant and flow | unique `(tenant_id, flow, version)`, `active` flag, `flow_paused` |
 | `inbox_events` | Every webhook received | unique `(tenant_id, provider, event_id)`; `disposition` (`accepted`, `duplicate`, `rejected`, `recovered`); raw body |
@@ -64,6 +65,8 @@ context (`current_setting('app.system', true) = 'on'`) see all rows so the worke
   `running`.
 - **Claim:** `FOR UPDATE SKIP LOCKED`, oldest `run_at` first, skipping jobs whose connection is paused or
   whose `not_before` is in the future. Held jobs do not use up attempts.
+- **Go-live:** no job of a tenant is claimed, not even a probe, until `tenants.live_at` is set. Webhooks are
+  stored and jobs queued meanwhile.
 - **Failure:** backoff with jitter, capped; after the last attempt the job is `dead` with its last error.
 - **Lease:** a `running` job whose `locked_at` is older than the lease goes back to `ready`. Handlers are
   therefore idempotent.
@@ -79,6 +82,29 @@ context (`current_setting('app.system', true) = 'on'`) see all rows so the worke
 - `auth` errors pause the connection and hold its jobs. `rate_limit` sets `not_before`. Repeated `server` or
   `timeout` errors open the circuit (`paused_outage`) and a single probe job closes it. A `validation` error
   naming a property pauses that flow only.
+
+- The sweep leaves an event alone for 30 seconds, because its webhook may still be on the way, and never looks
+  further back than the moment the customer connected.
+
+## Go-live rules
+
+- Eight gates in order: credentials, permissions, required fields, mapping, dry run, test run, sign-off, live. A gate
+  runs only when every gate before it has passed. Every run is kept in `gate_results`.
+- A result counts only while everything before it is older. Running a check again undoes what came after it, the
+  sign-off included.
+- The dry run reads up to 20 of the newest records and writes nothing. The test run writes those records with the same
+  handlers that real events use, reads them back and compares every field.
+- Going live runs the four read-only checks once more. If one fails, the checklist goes back to that gate.
+- The checks' own failed calls are reported by the gate and raise no incident.
+
+## The score
+
+`npm run score -- --faults 50 --seed 7` plays seeded worlds, five faults each, one at a time, at the demo server's
+rhythm (a sweep and a tick every five seconds). After each fault everything must settle, every record must match, and
+the product must have named the right cause, side and provider with no incident of another cause. `--world <seed>`
+plays one world again. `npm run score:nightly` injects 500 and records the run in `score/history`.
+
+What it does not cover: two faults at once, two Stripe customers with one email, and values cleared in Stripe.
 
 ## Fault to cause
 

@@ -46,6 +46,8 @@ export function createHubSpotClient(opts: {
           limit: 10,
         })
       ).results,
+    get: (t, id, properties) =>
+      call<HubSpotObject>(api, 'GET', `/crm/v3/objects/${t}/:id`, { params: { id }, query: `properties=${properties.map(encodeURIComponent).join(',')}` }),
     associateDealToContact: async (dealId, contactId) => {
       await json('PUT', '/crm/v4/objects/deals/:dealId/associations/default/contacts/:contactId', undefined, { dealId, contactId });
     },

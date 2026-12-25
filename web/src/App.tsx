@@ -108,15 +108,41 @@ function GoLive() {
   const { data, error, act } = useData(api.gates);
   const next = data?.findIndex((g) => g.status !== 'passed') ?? -1;
   const failed = data?.find((g) => g.status === 'failed');
+  const [checking, setChecking] = useState(false);
+  const run = (p: Promise<unknown>) => {
+    setChecking(true);
+    act(p.finally(() => setChecking(false)));
+  };
+  /** One check after another, stopping at the first that fails and before the two steps that are a person's to take. */
+  const runAll = async () => {
+    let gates = data ?? [];
+    for (;;) {
+      const todo = gates.find((g) => g.status !== 'passed');
+      if (!todo || todo.id === 'sign_off' || todo.id === 'live') return;
+      gates = await api.checkGate(todo.id);
+      if (gates.find((g) => g.id === todo.id)?.status !== 'passed') return;
+    }
+  };
+  const checksLeft = data?.some((g, i) => i >= next && next !== -1 && g.status !== 'passed' && g.id !== 'sign_off' && g.id !== 'live') ?? false;
   const signOff = (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
-    act(api.checkGate('sign_off', String(new FormData(e.currentTarget).get('name') ?? '')));
+    run(api.checkGate('sign_off', String(new FormData(e.currentTarget).get('name') ?? '')));
   };
   return (
     <section>
       <h1>Go-live checklist</h1>
-      <p className="lead">Eight gates, in order. Each must pass before the next can be checked.</p>
+      <p className="lead">
+        Eight gates, in order. Each must pass before the next can be checked. Until the last one passes, changes in Stripe are stored and
+        wait: nothing is synced except the records of the test run.
+      </p>
       <Problem error={error} />
+      {checksLeft && (
+        <p>
+          <button type="button" disabled={checking} onClick={() => run(runAll())}>
+            {checking ? 'Checking…' : 'Run the remaining checks'}
+          </button>
+        </p>
+      )}
       <ol className="gates">
         {data?.map((g, i) => {
           const blocked = next !== -1 && i > next;
@@ -135,6 +161,16 @@ function GoLive() {
                 )}
               </div>
               <p>{g.evidence}</p>
+              {g.details.length > 0 && (
+                <details open={g.status === 'failed'}>
+                  <summary>{g.details.length === 1 ? '1 line' : `${g.details.length} lines`} of detail</summary>
+                  <ul>
+                    {g.details.map((line) => (
+                      <li key={line}>{line}</li>
+                    ))}
+                  </ul>
+                </details>
+              )}
               {blocked && failed && <p className="note">Blocked until "{GATES[failed.id]}" passes.</p>}
               {g.checkedAt && <p className="meta">Checked {when(g.checkedAt)}</p>}
               {i === next &&
@@ -144,10 +180,10 @@ function GoLive() {
                       Name of the person signing off
                       <input name="name" required autoComplete="off" />
                     </label>
-                    <button type="submit">Record sign-off</button>
+                    <button type="submit" disabled={checking}>Record sign-off</button>
                   </form>
                 ) : (
-                  <button type="button" onClick={() => act(api.checkGate(g.id))}>
+                  <button type="button" disabled={checking} onClick={() => run(api.checkGate(g.id))}>
                     {g.id === 'live' ? 'Go live' : g.status === 'failed' ? 'Run this check again' : 'Run this check'}
                   </button>
                 ))}
@@ -203,6 +239,11 @@ function BreakIt() {
         notices and recovers.
       </p>
       <Problem error={error} />
+      {!data.live && (
+        <p className="note">
+          This customer is not live yet, so changes are stored but not synced. Finish the <a href="#/go-live">go-live checklist</a> first.
+        </p>
+      )}
 
       <div className="actions">
         <form
@@ -217,7 +258,7 @@ function BreakIt() {
           </label>
           <label>
             Email
-            <input name="email" type="email" required defaultValue={`${person.toLowerCase().replace(' ', '.')}@example.test`} />
+            <input name="email" type="email" required defaultValue={`${person.toLowerCase().replace(' ', '.')}.${customers.length}@example.test`} />
           </label>
           <button type="submit">Add customer</button>
         </form>
@@ -464,7 +505,8 @@ function Score() {
     <section>
       <h1>Score</h1>
       <p className="lead">
-        Every nightly run, including the ones that failed. Nightly runs use simulated Stripe and HubSpot, not the real services.
+        Every nightly run, including the ones that failed. Nightly runs use simulated Stripe and HubSpot, not the real services, and
+        inject one fault at a time.
       </p>
       <Problem error={error} />
       {data?.length === 0 && <p>No nightly run has been recorded yet.</p>}

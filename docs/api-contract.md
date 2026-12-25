@@ -50,6 +50,7 @@ interface Gate {
   id: GateId;
   status: 'passed' | 'failed' | 'waiting';
   evidence: string;             // one or two plain sentences
+  details: string[];            // one line per record or field behind it; may be empty
   checkedAt: string | null;
 }
 
@@ -63,6 +64,7 @@ interface LabState {
     deals: { id: string; stripePaymentId: string; amount: number; contactId: string | null }[];
   };
   activeFaults: FaultId[];
+  live: boolean;                // false until go-live passes: changes are stored and wait
   feed: { id: number; at: string; kind: 'action' | 'fault' | 'effect' | 'recovery'; text: string }[]; // newest first, at most 50
 }
 

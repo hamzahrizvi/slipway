@@ -210,6 +210,8 @@ export interface HubSpotClient {
   ): Promise<{ id: string; created: boolean }>;
   update(objectType: HubSpotObjectType, id: string, properties: Record<string, string>): Promise<HubSpotObject>;
   search(objectType: HubSpotObjectType, propertyName: string, value: string): Promise<HubSpotObject[]>;
+  /** One record by its HubSpot id, with the named properties. */
+  get(objectType: HubSpotObjectType, id: string, properties: string[]): Promise<HubSpotObject>;
   /** Idempotent. */
   associateDealToContact(dealId: string, contactId: string): Promise<void>;
 }
@@ -399,6 +401,39 @@ export interface FaultLayer {
   truth(): GroundTruth[];
 }
 
+// ---------- go-live ----------
+
+/** In checklist order. */
+export type GateId =
+  | 'credentials'
+  | 'permissions'
+  | 'required_fields'
+  | 'mapping'
+  | 'dry_run'
+  | 'test_run'
+  | 'sign_off'
+  | 'live';
+
+export interface Gate {
+  id: GateId;
+  status: 'passed' | 'failed' | 'waiting';
+  /** One or two plain sentences. */
+  evidence: string;
+  /** One line per record or field behind the evidence: the dry run's preview, or what is wrong. */
+  details: string[];
+  checkedAt: string | null; // ISO
+}
+
+export interface GoLive {
+  /** All eight, in checklist order. */
+  gates(tenantId: TenantId): Promise<Gate[]>;
+  /**
+   * Runs one gate and resolves the whole list. Throws an error with a statusCode when it may not run yet.
+   * Passing 'live' is what lets the queue start on this customer's jobs.
+   */
+  check(tenantId: TenantId, gate: GateId, signedOffBy?: string): Promise<Gate[]>;
+}
+
 // ---------- the sync engine (product) and the world it runs in (lab) ----------
 
 export interface SyncEngine {
@@ -421,6 +456,7 @@ export interface World {
   hubspot: HubSpotSim;
   faults: FaultLayer;
   engine: SyncEngine;
+  golive: GoLive;
   /** One scheduler step: deliver due webhooks through the fault layer to the receiver, then run one job (or, under worker_crash, lose one). Resolves false when there was nothing to do at the current time. */
   step(): Promise<boolean>;
   /** Keep stepping, sweeping and ticking, advancing the clock where needed, until the queue is empty and a sweep finds nothing. */

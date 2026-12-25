@@ -119,13 +119,24 @@ describe('routes', () => {
     expect(made[0]!.inject).toHaveBeenCalledTimes(1);
   });
 
-  it('says the go-live gates are not built instead of inventing results', async () => {
-    const { app, enter } = setup();
+  it('passes a gate check on, shows a refusal as written, and refuses a sign-off without a name', async () => {
+    const { app, made, enter } = setup();
     const cookie = await enter();
-    const gates = (await app.inject({ url: '/api/golive', headers: { cookie } })).json();
-    expect(gates).toHaveLength(8);
-    expect(gates.every((g: { status: string; checkedAt: null }) => g.status === 'waiting' && g.checkedAt === null)).toBe(true);
-    expect((await app.inject({ method: 'POST', url: '/api/golive/credentials/check', headers: { cookie } })).statusCode).toBe(501);
+    const check = vi.fn(async (_tenant: string, gate: string) => {
+      if (gate === 'dry_run') throw Object.assign(new Error('An earlier check has not passed yet.'), { statusCode: 409 });
+      return [{ id: 'live', status: gate === 'live' ? 'passed' : 'waiting' }];
+    });
+    Object.assign(made[0]!.world, { golive: { check } });
+    const post = (gate: string, payload = {}) => app.inject({ method: 'POST', url: `/api/golive/${gate}/check`, headers: { cookie }, payload });
+    expect(await post('dry_run')).toMatchObject({ statusCode: 409 });
+    expect((await post('dry_run')).json()).toEqual({ error: 'An earlier check has not passed yet.' });
+    expect((await post('sign_off', { signedOffBy: ' ' })).statusCode).toBe(400);
+    expect((await post('sign_off', { signedOffBy: ' Ada ' })).statusCode).toBe(200);
+    expect(check).toHaveBeenLastCalledWith('t1', 'sign_off', 'Ada');
+    const lab = async () => (await app.inject({ url: '/api/lab', headers: { cookie } })).json();
+    expect((await lab()).live).toBe(false);
+    await post('live');
+    expect((await lab()).live).toBe(true);
   });
 
   it('trips the rate limit on writes and lets them through again after the window', async () => {

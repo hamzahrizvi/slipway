@@ -115,7 +115,7 @@ export function createHubSpotSim(opts: { clock: Clock; seed: number }): HubSpotS
     return o;
   }
 
-  function route(key: string, body: Json, token: { scopes: string[] }): HttpResponse {
+  function route(key: string, body: Json, token: { scopes: string[] }, query: URLSearchParams): HttpResponse {
     let m: RegExpExecArray | null;
 
     if (key === 'POST /oauth/v2/private-apps/get/access-token-info') {
@@ -178,6 +178,14 @@ export function createHubSpotSim(opts: { clock: Clock; seed: number }): HubSpotS
       return json(200, { total: found.length, results: found.slice(0, Number(body?.limit ?? 10)) });
     }
 
+    if ((m = /^GET \/crm\/v3\/objects\/(contacts|deals)\/([^/]+)$/.exec(key))) {
+      const o = objects[m[1] as HubSpotObjectType].get(m[2]!);
+      if (!o) return error(404, 'OBJECT_NOT_FOUND', `Object not found. objectId: ${m[2]}`);
+      // Only the properties asked for come back, as in the real service.
+      const names = (query.get('properties') ?? '').split(',').filter((name) => name in o.properties);
+      return json(200, { ...o, properties: Object.fromEntries(names.map((name) => [name, o.properties[name]])) });
+    }
+
     if ((m = /^PATCH \/crm\/v3\/objects\/(contacts|deals)\/([^/]+)$/.exec(key))) {
       const type = m[1] as HubSpotObjectType;
       const o = objects[type].get(m[2]!);
@@ -202,7 +210,8 @@ export function createHubSpotSim(opts: { clock: Clock; seed: number }): HubSpotS
   }
 
   const handle: Transport = async (req) => {
-    const key = `${req.method} ${new URL(req.url).pathname}`;
+    const url = new URL(req.url);
+    const key = `${req.method} ${url.pathname}`;
     let body: Json = {};
     let badJson = false;
     try {
@@ -237,7 +246,7 @@ export function createHubSpotSim(opts: { clock: Clock; seed: number }): HubSpotS
     }
     token.calls.push(now);
 
-    const res = badJson ? invalid('Invalid input JSON') : route(key, body, token);
+    const res = badJson ? invalid('Invalid input JSON') : route(key, body, token, url.searchParams);
     return { ...res, headers: { ...res.headers, ...rateHeaders(limit - token.calls.length) } };
   };
 

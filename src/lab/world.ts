@@ -3,6 +3,7 @@ import type { Clock, FaultId, Provider, World } from '../core/types.ts';
 import { withTenant } from '../db/pool.ts';
 import type { Sql } from '../db/pool.ts';
 import { createFaultLayer } from '../faults/layer.ts';
+import { createGoLive } from '../golive/gates.ts';
 import { createHubSpotClient } from '../providers/hubspot.ts';
 import { createStripeClient } from '../providers/stripe.ts';
 import { claim } from '../queue/jobs.ts';
@@ -10,6 +11,7 @@ import { createHubSpotSim } from '../sim/hubspot.ts';
 import { createStripeSim } from '../sim/stripe.ts';
 import { createSyncEngine, provisionTenant, SWEEP_GRACE_MS } from '../sync/engine.ts';
 import type { ManualClock } from './clock.ts';
+import { addHistory } from './company.ts';
 
 export const WEBHOOK_EVENTS = [
   'customer.created', 'customer.updated', 'customer.deleted', 'payment_intent.succeeded', 'charge.refunded',
@@ -17,14 +19,23 @@ export const WEBHOOK_EVENTS = [
 /** The property the schema_drift fault archives. */
 export const DRIFT_PROPERTY = { objectType: 'deals', name: 'dealname' } as const;
 
-export async function createWorld(opts: { sql: Sql; clock: Clock; seed: number; name?: string }): Promise<World> {
+export async function createWorld(opts: {
+  sql: Sql; clock: Clock; seed: number; name?: string;
+  /** False: the customer still has its go-live checklist ahead of it, and no job runs. Default true. */
+  live?: boolean;
+  /** Give the two accounts some history from before they were connected. */
+  company?: boolean;
+}): Promise<World> {
   const { sql, clock, seed } = opts;
-  const stripe = createStripeSim({ clock, seed });
+  let agoMs = 0; // history is written by turning Stripe's clock back
+  const stripe = createStripeSim({ clock: { ...clock, now: () => new Date(clock.now().getTime() - agoMs) }, seed });
   const hubspot = createHubSpotSim({ clock, seed });
   let token = hubspot.admin.issueToken();
   const faults = createFaultLayer({
     clock, seed, stripe: stripe.admin, hubspot: hubspot.admin, hubspotToken: () => token, driftProperty: DRIFT_PROPERTY,
   });
+  if (opts.company) addHistory(stripe.admin, hubspot.admin, (days) => { agoMs = days * 86_400_000; });
+
   const registerEndpoint = () =>
     createStripeClient({ transport: stripe.handle, apiKey: stripe.admin.apiKey(), clock, onAttempt: () => {} })
       .createWebhookEndpoint('https://slipway.test/webhooks/stripe', WEBHOOK_EVENTS);
@@ -44,7 +55,10 @@ export async function createWorld(opts: { sql: Sql; clock: Clock; seed: number; 
     stripe: { apiKey: stripe.admin.apiKey(), webhookSecret: endpoint.secret },
     hubspot: { token },
   });
+  // The lab may skip the checklist. The product has no way to.
+  if (opts.live !== false) await withTenant(sql, tenantId, (tx) => tx`update tenants set live_at = ${clock.now()}`);
   const engine = createSyncEngine(deps);
+  const golive = createGoLive(deps);
   const advance = (clock as Partial<ManualClock>).advance?.bind(clock);
 
   async function step(): Promise<boolean> {
@@ -106,10 +120,11 @@ export async function createWorld(opts: { sql: Sql; clock: Clock; seed: number; 
     if (faultId === 'schema_drift') {
       const { objectType, name } = DRIFT_PROPERTY;
       if (hubspot.admin.snapshot().properties[objectType].some((p) => p.name === name)) return;
-      await createHubSpotClient({ transport: hubspot.handle, token, clock, onAttempt: () => {} })
+      // The customer's admin does this with their own access: ours may have expired.
+      await createHubSpotClient({ transport: hubspot.handle, token: hubspot.admin.issueToken(), clock, onAttempt: () => {} })
         .createProperty(objectType, { name, label: 'Deal Name', type: 'string', fieldType: 'text', groupName: 'dealinformation' });
     }
   }
 
-  return { tenantId, stripe, hubspot, faults, engine, step, settle, cure };
+  return { tenantId, stripe, hubspot, faults, engine, golive, step, settle, cure };
 }

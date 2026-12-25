@@ -50,6 +50,15 @@ describe('hubspot client against the simulated HubSpot: every method', () => {
     expect(e).toMatchObject({ status: 409, errorClass: 'conflict' });
   });
 
+  it('get returns one object with only the properties asked for, and an unknown id is not_found', async () => {
+    const { client } = setup();
+    const { id } = await client.upsert('contacts', 'email', 'one@quillfern.test', { firstname: 'One', city: 'Leeds' });
+    const got = await client.get('contacts', id, ['firstname', 'email']);
+    expect(got).toMatchObject({ id, properties: { firstname: 'One', email: 'one@quillfern.test' } });
+    expect(got.properties).not.toHaveProperty('city');
+    expect((await providerError(client.get('contacts', '999999', ['email']))).errorClass).toBe('not_found');
+  });
+
   it('upsert twice leaves one object', async () => {
     const { sim, client, attempts } = setup();
     const first = await client.upsert('contacts', 'email', 'ada@quillfern.test', { email: 'ada@quillfern.test', firstname: 'Ada' });

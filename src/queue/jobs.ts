@@ -46,8 +46,8 @@ export async function enqueue(tx: Tx, job: EnqueueInput, now: Date): Promise<str
 
 /**
  * Takes the oldest due job, across tenants, and marks it running. Skipped: an object that already has a
- * running job, and every job of a tenant with a connection that is not active or whose not_before is
- * still ahead (unless the job bypasses the hold). A skipped job is not touched, so it uses no attempt.
+ * running job, every job of a tenant that is not live yet, and every job of a tenant with a connection that
+ * is not active or whose not_before is still ahead (unless the job bypasses the hold). A skipped job is not touched, so it uses no attempt.
  */
 export function claim(sql: Sql, workerId: string, now: Date): Promise<Job | null> {
   return withSystem(sql, async (tx) => {
@@ -60,6 +60,7 @@ export function claim(sql: Sql, workerId: string, now: Date): Promise<Job | null
       where id = (
         select j.id from jobs j
         where j.state = 'ready' and j.run_at <= ${now}
+          and exists (select 1 from tenants t where t.id = j.tenant_id and t.live_at is not null)
           and not exists (
             select 1 from jobs r
             where r.tenant_id = j.tenant_id and r.object_key = j.object_key and r.state = 'running')

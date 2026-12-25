@@ -43,7 +43,8 @@ const sql = postgres(env.DATABASE_URL ?? appUrl.href, quiet);
 const app = buildServer({
   sql,
   clock,
-  createWorld,
+  // A visitor gets a customer half-way through a rollout: connected, with some history, not live yet.
+  createWorld: (o) => createWorld({ ...o, live: false, company: true }),
   sessionSecret: env.SESSION_SECRET ?? randomBytes(32).toString('hex'),
   maxSandboxes: number('MAX_SANDBOXES'),
   sandboxTtlMs: number('SANDBOX_TTL_MS'),

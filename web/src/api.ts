@@ -1,10 +1,10 @@
 // The server contract the web UI codes against. The same contract is written out in docs/api-contract.md.
 // Two implementations: `realApi` calls the server and is what a build uses. `createDemoApi` is an in-memory
 // stand-in, used only when the build flag VITE_API=demo asks for it.
-import type { Cause, FaultId, Provider, Side } from '../../src/core/types.ts';
+import type { Cause, FaultId, Gate, GateId, Provider, Side } from '../../src/core/types.ts';
 import { FAULT_TRUTH } from '../../src/core/types.ts';
 
-export type { Cause, FaultId, Provider, Side };
+export type { Cause, FaultId, Gate, GateId, Provider, Side };
 
 // ---------- types ----------
 
@@ -19,24 +19,6 @@ export interface Connection {
   note: string | null;
 }
 
-export type GateId =
-  | 'credentials'
-  | 'permissions'
-  | 'required_fields'
-  | 'mapping'
-  | 'dry_run'
-  | 'test_run'
-  | 'sign_off'
-  | 'live';
-
-/** Always returned in checklist order. A gate can only be checked when every gate before it has passed. */
-export interface Gate {
-  id: GateId;
-  status: 'passed' | 'failed' | 'waiting';
-  evidence: string;
-  checkedAt: string | null; // ISO
-}
-
 export type SyncMark = 'in_sync' | 'pending';
 export interface LabCustomer { id: string; name: string; email: string; sync: SyncMark }
 /** amount is in the smallest currency unit. */
@@ -49,6 +31,8 @@ export interface LabState {
   stripe: { customers: LabCustomer[]; payments: LabPayment[] };
   hubspot: { contacts: LabContact[]; deals: LabDeal[] };
   activeFaults: FaultId[];
+  /** False until the go-live checklist has passed: events are stored and wait. */
+  live: boolean;
   /** Newest first, at most 50. */
   feed: FeedEntry[];
 }
@@ -110,7 +94,7 @@ export const FAULTS: Record<FaultId, { title: string; simulates: string }> = {
   rate_limit: { title: 'Rate limit', simulates: 'HubSpot refuses calls for a short while because too many were made.' },
   provider_down: { title: 'HubSpot down', simulates: 'HubSpot answers every call with a server error for a short while.' },
   timeout_after_success: { title: 'Timeout after success', simulates: 'HubSpot saves the next write but its answer never comes back.' },
-  schema_drift: { title: 'Field removed', simulates: 'A HubSpot admin deleted a contact field that the mapping writes to.' },
+  schema_drift: { title: 'Field removed', simulates: 'A HubSpot admin deleted a field that the mapping writes to.' },
   worker_crash: { title: 'Worker crash', simulates: 'The Slipway worker stops halfway through the next job.' },
 };
 
@@ -240,14 +224,14 @@ export function createDemoApi(): Api {
   ];
 
   const gates: Gate[] = [
-    { id: 'credentials', status: 'passed', evidence: 'Stripe key accepted for account acct_demo_7Q2. HubSpot token accepted for hub 40021.', checkedAt: iso(3 * HOUR) },
-    { id: 'permissions', status: 'passed', evidence: 'HubSpot token can read and write contacts and deals. Stripe key can read customers, payments and events.', checkedAt: iso(3 * HOUR) },
-    { id: 'required_fields', status: 'passed', evidence: 'Contact field stripe_customer_id and deal field stripe_payment_intent_id exist and hold unique values.', checkedAt: iso(3 * HOUR) },
-    { id: 'mapping', status: 'passed', evidence: 'Mapping version 3: 6 contact fields and 4 deal fields. Every target field exists with a matching type.', checkedAt: iso(3 * HOUR) },
-    { id: 'dry_run', status: 'failed', evidence: 'Dry run on 20 records: 18 would sync, 2 would fail. Both are customers with no email, and the mapping matches contacts by email.', checkedAt: iso(2 * HOUR) },
-    { id: 'test_run', status: 'waiting', evidence: 'Not run yet.', checkedAt: null },
-    { id: 'sign_off', status: 'waiting', evidence: 'Nobody has signed off yet.', checkedAt: null },
-    { id: 'live', status: 'waiting', evidence: 'Not live.', checkedAt: null },
+    { id: 'credentials', status: 'passed', evidence: 'Stripe key accepted for account acct_demo_7Q2. HubSpot token accepted for hub 40021.', details: [], checkedAt: iso(3 * HOUR) },
+    { id: 'permissions', status: 'passed', evidence: 'HubSpot token can read and write contacts and deals. Stripe key can read customers, payments and events.', details: [], checkedAt: iso(3 * HOUR) },
+    { id: 'required_fields', status: 'passed', evidence: 'Contact field stripe_customer_id and deal field stripe_payment_intent_id exist and hold unique values.', details: [], checkedAt: iso(3 * HOUR) },
+    { id: 'mapping', status: 'passed', evidence: 'Mapping version 3: 6 contact fields and 4 deal fields. Every target field exists with a matching type.', details: [], checkedAt: iso(3 * HOUR) },
+    { id: 'dry_run', status: 'failed', evidence: 'Dry run on 20 records: 19 would sync, 1 would fail. Two customers share one email, and HubSpot allows one contact per email.', details: [], checkedAt: iso(2 * HOUR) },
+    { id: 'test_run', status: 'waiting', evidence: 'Not run yet.', details: [], checkedAt: null },
+    { id: 'sign_off', status: 'waiting', evidence: 'Nobody has signed off yet.', details: [], checkedAt: null },
+    { id: 'live', status: 'waiting', evidence: 'Not live.', details: [], checkedAt: null },
   ];
 
   const say = (kind: FeedEntry['kind'], text: string) => {
@@ -401,7 +385,7 @@ export function createDemoApi(): Api {
   };
   setInterval(tick, 300);
 
-  const lab = (): Promise<LabState> => out({ stripe: { customers, payments }, hubspot: { contacts, deals }, activeFaults: [...faults.keys()], feed });
+  const lab = (): Promise<LabState> => out({ stripe: { customers, payments }, hubspot: { contacts, deals }, activeFaults: [...faults.keys()], live: true, feed });
 
   return {
     connections: () => out(Object.values(conns)),

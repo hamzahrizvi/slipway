@@ -19,7 +19,7 @@ beforeAll(async () => {
 afterAll(() => db?.drop());
 beforeEach(async () => {
   await db.admin`delete from tenants`;
-  tenant = (await db.admin<{ id: string }[]>`insert into tenants (name) values ('Tenant A') returning id`)[0]!.id;
+  tenant = (await db.admin<{ id: string }[]>`insert into tenants (name, live_at) values ('Tenant A', ${t0}) returning id`)[0]!.id;
 });
 
 test('enqueue coalesces: one ready job per object, with the earlier run_at', async () => {
@@ -147,7 +147,7 @@ test('jobs of a connection with not_before in the future are held and use no att
 });
 
 test('a held tenant does not hold another tenant', async () => {
-  const [other] = await db.admin<{ id: string }[]>`insert into tenants (name) values ('Tenant B') returning id`;
+  const [other] = await db.admin<{ id: string }[]>`insert into tenants (name, live_at) values ('Tenant B', ${t0}) returning id`;
   await db.admin`insert into connections (tenant_id, provider, status, api_base_url) values (${other!.id}, 'hubspot', 'paused_outage', 'https://api.hubapi.com')`;
   await withTenant(db.sql, other!.id, (tx) => enqueue(tx, { tenantId: other!.id, kind: 'sync', objectKey: 'customer:cus_1' }, t0));
   const mine = await add({ kind: 'sync', objectKey: 'customer:cus_1' }, at(1));
@@ -219,4 +219,13 @@ test('jobs due at the same instant are claimed in the order they were enqueued',
   const claimed: string[] = [];
   for (let i = 0; i < 8; i++) claimed.push((await claim(db.sql, 'w1', t0))!.id);
   expect(claimed).toEqual(ids);
+});
+
+test('no job of a customer that is not live yet is claimed, not even a probe', async () => {
+  await db.admin`update tenants set live_at = null`;
+  const id = await add({ kind: 'probe', objectKey: 'hubspot', bypassHold: true });
+  expect(await claim(db.sql, 'w1', at(1))).toBeNull();
+  expect(await row(id)).toMatchObject({ state: 'ready', attempts: 0 });
+  await db.admin`update tenants set live_at = ${at(2)}`;
+  expect((await claim(db.sql, 'w1', at(2)))?.id).toBe(id);
 });

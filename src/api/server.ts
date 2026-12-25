@@ -8,7 +8,7 @@ import type { FastifyRequest } from 'fastify';
 import fastifyStatic from '@fastify/static';
 import type { Sql } from 'postgres';
 import { FAULT_TRUTH } from '../core/types.ts';
-import type { Clock, FaultId, World } from '../core/types.ts';
+import type { Clock, FaultId, GateId, World } from '../core/types.ts';
 import { withTenant } from '../db/pool.ts';
 
 export interface ServerOptions {
@@ -26,13 +26,12 @@ export interface ServerOptions {
 }
 
 interface FeedEntry { id: number; at: string; kind: 'action' | 'fault' | 'effect' | 'recovery'; text: string }
-interface Sandbox { world: World; expiresAt: number; feed: FeedEntry[]; feedSeq: number }
+interface Sandbox { world: World; expiresAt: number; feed: FeedEntry[]; feedSeq: number; live: boolean }
 
 const COOKIE = 'slipway_session';
 const WRITES_PER_WINDOW = 30;
 const WINDOW_MS = 10_000;
 const ROOT = path.resolve(import.meta.dirname, '../..');
-const GATES = ['credentials', 'permissions', 'required_fields', 'mapping', 'dry_run', 'test_run', 'sign_off', 'live'];
 const NOTES: Record<string, string> = {
   paused_auth: 'The provider refused the stored login. Reconnect to renew it.',
   paused_outage: 'The provider is answering with errors. Calls resume by themselves when a probe succeeds.',
@@ -104,15 +103,15 @@ export function buildServer(opts: ServerOptions) {
           const match = contacts.some((h) => h.stripeCustomerId === c.id && words(h.name) === words(name) && h.email === email);
           return { id: c.id, name, email, sync: match ? 'in_sync' : 'pending' };
         }),
-        payments: stripe.paymentIntents.map((p) => ({
-          id: p.id,
-          customerId: p.customer ?? '',
-          amount: p.amount,
-          currency: p.currency,
-          sync: deals.some((d) => d.stripePaymentId === p.id && d.amount === p.amount) ? 'in_sync' : 'pending',
-        })),
+        // A refund shows on the charge. The deal carries what is left, so that is what the two sides are compared on.
+        payments: stripe.paymentIntents.map((p) => {
+          const amount = p.amount - (stripe.charges.find((c) => c.id === p.latest_charge)?.amount_refunded ?? 0);
+          const sync = deals.some((d) => d.stripePaymentId === p.id && d.amount === amount) ? 'in_sync' : 'pending';
+          return { id: p.id, customerId: p.customer ?? '', amount, currency: p.currency, sync };
+        }),
       },
       hubspot: { contacts, deals },
+      live: s.live,
       activeFaults: [...new Set(s.world.faults.truth().filter((t) => t.endedAt === null).map((t) => t.faultId))],
       feed: s.feed,
     };
@@ -156,7 +155,7 @@ export function buildServer(opts: ServerOptions) {
     const id = randomUUID();
     const expiresAt = clock.now().getTime() + ttlMs;
     // Reserve the place before the slow part, so a burst of visitors cannot pass the cap together.
-    const s: Sandbox = { world: undefined as never, expiresAt, feed: [], feedSeq: 0 };
+    const s: Sandbox = { world: undefined as never, expiresAt, feed: [], feedSeq: 0, live: false };
     sandboxes.set(id, s);
     try {
       s.world = await opts.createWorld({ sql, clock, seed: Math.floor(Math.random() * 2 ** 31), name: `sandbox-${id.slice(0, 8)}` });
@@ -198,24 +197,31 @@ export function buildServer(opts: ServerOptions) {
   app.post('/api/connections/:provider/reconnect', async (req) => {
     const s = visitor(req);
     const { provider } = req.params as { provider: string };
-    if (provider === 'stripe') refuse(501, 'Reconnecting Stripe is not built yet: the simulated Stripe gives no way to read its new signing secret.');
-    if (provider !== 'hubspot') refuse(404, 'No such provider.');
-    await s.world.engine.reconnect(s.world.tenantId, 'hubspot', { token: s.world.hubspot.admin.issueToken() });
-    s.world.faults.clear('auth_expired');
-    say(s, 'action', 'HubSpot reconnected with a new token.');
-    return (await connections(s)).find((c) => c.provider === 'hubspot') ?? refuse(404, 'This sandbox has no HubSpot connection.');
+    if (provider !== 'stripe' && provider !== 'hubspot') refuse(404, 'No such provider.');
+    await s.world.cure(provider === 'stripe' ? 'bad_signature' : 'auth_expired');
+    say(s, 'action', provider === 'stripe' ? 'Stripe reconnected with a new signing secret.' : 'HubSpot reconnected with a new token.');
+    return (await connections(s)).find((c) => c.provider === provider) ?? refuse(404, 'This sandbox has no such connection.');
   });
 
-  // ---------- go-live: the gates are not built yet, so nothing is claimed ----------
+  // ---------- go-live ----------
 
   app.get('/api/golive', async (req) => {
-    visitor(req);
-    return GATES.map((id) => ({ id, status: 'waiting', evidence: 'This check is not built yet.', checkedAt: null }));
+    const { world } = visitor(req);
+    return world.golive.gates(world.tenantId);
   });
 
   app.post('/api/golive/:gate/check', async (req) => {
-    visitor(req);
-    refuse(501, 'The go-live checks are not built yet.');
+    const s = visitor(req);
+    const { gate } = req.params as { gate: string };
+    const { signedOffBy } = (req.body ?? {}) as { signedOffBy?: unknown };
+    // The gate's name is checked by the checklist itself, which answers 404 to one it does not know.
+    const gates = await s.world.golive.check(
+      s.world.tenantId, gate as GateId, gate === 'sign_off' ? text(signedOffBy, 'The name of the person signing') : undefined);
+    if (!s.live && gates.at(-1)?.status === 'passed') {
+      s.live = true;
+      say(s, 'recovery', 'Go-live passed. Changes that arrived before it are being synced now.');
+    }
+    return gates;
   });
 
   // ---------- the lab: simulated Stripe and the faults ----------
@@ -273,7 +279,7 @@ export function buildServer(opts: ServerOptions) {
   app.delete('/api/lab/faults/:faultId', async (req) => {
     const s = visitor(req);
     const id = faultId(req);
-    s.world.faults.clear(id);
+    await s.world.cure(id);
     say(s, 'action', `Fault switched off: ${id}.`);
     return labState(s);
   });

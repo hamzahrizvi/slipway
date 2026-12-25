@@ -3,6 +3,7 @@ import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 import { ProviderError } from '../core/types.ts';
 import type {
   Attempt, Clock, Evidence, Flow, HubSpotClient, HttpResponse, MappingDoc, Provider, StripeClient, StripeEvent,
+  StripePaymentIntent,
   SyncEngine, TenantId, Transport,
 } from '../core/types.ts';
 import { withSystem, withTenant } from '../db/pool.ts';
@@ -32,7 +33,7 @@ export interface EngineDeps {
 }
 
 interface Secrets { apiKey?: string; token?: string; webhookSecret?: string }
-interface Clients { stripe: StripeClient; hubspot: HubSpotClient }
+export interface Clients { stripe: StripeClient; hubspot: HubSpotClient }
 
 // AES-256-GCM: 12 bytes of iv, 16 of tag, then the ciphertext.
 function seal(key: Buffer, secrets: Secrets): Buffer {
@@ -56,13 +57,14 @@ async function secretsFor(deps: EngineDeps, tenantId: TenantId): Promise<Record<
   return out;
 }
 
-async function clientsFor(deps: EngineDeps, tenantId: TenantId, jobId: string | null): Promise<Clients> {
+/** `diagnosed` marks the calls as already accounted for: the go-live checks report their own failures. */
+export async function clientsFor(deps: EngineDeps, tenantId: TenantId, jobId: string | null, diagnosed = false): Promise<Clients> {
   const secrets = await secretsFor(deps, tenantId);
   const onAttempt = async (a: Attempt) => {
     await withTenant(deps.sql, tenantId, (tx) => tx`
-      insert into attempts (tenant_id, job_id, provider, route, status, error_class, code, latency_ms, at)
+      insert into attempts (tenant_id, job_id, provider, route, status, error_class, code, latency_ms, at, diagnosed)
       values (${tenantId}, ${jobId}, ${a.provider}, ${a.route}, ${a.status}, ${a.errorClass}, ${a.code},
-        ${Math.round(a.latencyMs)}, ${a.at})`);
+        ${Math.round(a.latencyMs)}, ${a.at}, ${diagnosed})`);
   };
   return {
     stripe: createStripeClient({
@@ -74,12 +76,24 @@ async function clientsFor(deps: EngineDeps, tenantId: TenantId, jobId: string | 
   };
 }
 
-/** Creates a tenant with both connections and the default mappings, and makes sure our HubSpot properties exist. */
+/** The HubSpot properties that are ours. The unique ones are what makes a write safe to repeat. */
+export const OUR_PROPERTIES = [
+  { type: 'contacts', name: 'stripe_customer_id', groupName: 'contactinformation', unique: true },
+  { type: 'contacts', name: 'stripe_customer_deleted', groupName: 'contactinformation', unique: false },
+  { type: 'deals', name: 'stripe_payment_intent_id', groupName: 'dealinformation', unique: true },
+] as const;
+
+/**
+ * Creates a tenant with both connections and the default mappings, and makes sure our HubSpot properties exist.
+ * It is not live yet: the go-live checklist (src/golive) is what opens it.
+ */
 export async function provisionTenant(
   deps: EngineDeps,
   input: { name: string; stripe: { apiKey: string; webhookSecret: string }; hubspot: { token: string } },
 ): Promise<TenantId> {
   const now = deps.clock.now();
+  // Nothing from before we connected can count as a webhook that never came.
+  const since = Math.floor(now.getTime() / 1000);
   const tenantId = await withSystem(deps.sql, async (tx) => {
     const [t] = await tx<{ id: string }[]>`insert into tenants (name, created_at) values (${input.name}, ${now}) returning id`;
     const conns = [
@@ -88,8 +102,8 @@ export async function provisionTenant(
     ] as const;
     for (const [provider, secrets, url] of conns) {
       await tx`
-        insert into connections (tenant_id, provider, secrets_encrypted, api_base_url, created_at)
-        values (${t!.id}, ${provider}, ${seal(deps.secretsKey, secrets)}, ${url}, ${now})`;
+        insert into connections (tenant_id, provider, secrets_encrypted, api_base_url, created_at, sweep_checkpoint)
+        values (${t!.id}, ${provider}, ${seal(deps.secretsKey, secrets)}, ${url}, ${now}, ${since})`;
     }
     for (const doc of Object.values(defaultMappings())) {
       await tx`
@@ -99,12 +113,7 @@ export async function provisionTenant(
     return t!.id;
   });
   const { hubspot } = await clientsFor(deps, tenantId, null);
-  const wanted = [
-    ['contacts', 'stripe_customer_id', 'contactinformation', true],
-    ['contacts', 'stripe_customer_deleted', 'contactinformation', false],
-    ['deals', 'stripe_payment_intent_id', 'dealinformation', true],
-  ] as const;
-  for (const [type, name, groupName, hasUniqueValue] of wanted) {
+  for (const { type, name, groupName, unique: hasUniqueValue } of OUR_PROPERTIES) {
     if ((await hubspot.listProperties(type)).some((p) => p.name === name)) continue;
     await hubspot.createProperty(type, { name, label: name, type: 'string', fieldType: 'text', groupName, hasUniqueValue });
   }
@@ -158,13 +167,9 @@ async function storeEvent(
   return row!.fresh;
 }
 
-export function createSyncEngine(deps: EngineDeps): SyncEngine {
+/** What a job does for one record. The go-live test run uses these too, so it proves the real path. */
+export function createHandlers(deps: EngineDeps) {
   const { sql, clock } = deps;
-  const rand = deps.rand ?? Math.random;
-  // ponytail: failures in a row are counted in memory, per process. Move to the connections row when
-  // more than one worker process shares a tenant.
-  const failures = new Map<string, number>();
-
   const activeDoc = async (tenantId: TenantId, flow: Flow): Promise<MappingDoc> => {
     const [row] = await withTenant(sql, tenantId, (tx) =>
       tx<{ doc: MappingDoc }[]>`select doc from mappings where flow = ${flow} and active order by version desc limit 1`);
@@ -195,7 +200,7 @@ export function createSyncEngine(deps: EngineDeps): SyncEngine {
     const props = applyMapping(doc, customer);
     let adopted: string | undefined;
     if (!link && doc.matchBy === 'email' && customer.email) {
-      const found = await c.hubspot.search('contacts', 'email', customer.email);
+      const found = await c.hubspot.search('contacts', 'email', customer.email.toLowerCase());
       adopted = found.find((o) => !o.properties.stripe_customer_id || o.properties.stripe_customer_id === id)?.id;
     }
     if (adopted) await c.hubspot.update('contacts', adopted, props);
@@ -204,19 +209,33 @@ export function createSyncEngine(deps: EngineDeps): SyncEngine {
     return contactId;
   }
 
+  async function dealProps(c: Clients, tenantId: TenantId, pi: StripePaymentIntent): Promise<Record<string, string>> {
+    // A refund shows on the charge, not on the payment intent: the deal carries what is left.
+    const refunded = pi.latest_charge ? (await c.stripe.getCharge(pi.latest_charge)).amount_refunded : 0;
+    return applyMapping(await activeDoc(tenantId, 'payment_to_deal'), { ...pi, amount: pi.amount - refunded });
+  }
+
   async function syncPayment(c: Clients, tenantId: TenantId, id: string): Promise<void> {
     const pi = await c.stripe.getPaymentIntent(id);
     if (pi.status !== 'succeeded') return;
-    // A refund shows on the charge, not on the payment intent: the deal carries what is left.
-    const refunded = pi.latest_charge ? (await c.stripe.getCharge(pi.latest_charge)).amount_refunded : 0;
-    const doc = await activeDoc(tenantId, 'payment_to_deal');
-    const props = applyMapping(doc, { ...pi, amount: pi.amount - refunded });
+    const props = await dealProps(c, tenantId, pi);
     const dealId = (await c.hubspot.upsert('deals', 'stripe_payment_intent_id', id, props)).id;
     await saveLink(tenantId, 'payment_intent', id, 'deals', dealId);
     if (!pi.customer) return;
     const contactId = (await linkOf(tenantId, 'customer', pi.customer)) ?? (await syncCustomer(c, tenantId, pi.customer));
     if (contactId) await c.hubspot.associateDealToContact(dealId, contactId);
   }
+
+  return { activeDoc, linkOf, dealProps, syncCustomer, syncPayment };
+}
+
+export function createSyncEngine(deps: EngineDeps): SyncEngine {
+  const { sql, clock } = deps;
+  const rand = deps.rand ?? Math.random;
+  const { syncCustomer, syncPayment } = createHandlers(deps);
+  // ponytail: failures in a row are counted in memory, per process. Move to the connections row when
+  // more than one worker process shares a tenant.
+  const failures = new Map<string, number>();
 
   const flowOf = (kind: string): Flow | null =>
     kind === 'customer' ? 'customer_to_contact' : kind === 'payment' ? 'payment_to_deal' : null;
