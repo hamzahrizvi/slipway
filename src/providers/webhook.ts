@@ -10,6 +10,8 @@ export function verifyStripeSignature(
   now: Date,
   toleranceSec = 300,
 ): SignatureResult {
+  // Anyone can compute an HMAC with an empty key, so no secret means no valid signature.
+  if (!secret) return { ok: false, reason: 'bad_signature' };
   let t: string | undefined;
   const v1: string[] = [];
   for (const part of (header ?? '').split(',')) {

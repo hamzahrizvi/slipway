@@ -1,4 +1,3 @@
-import { ProviderError } from '../core/types.ts';
 import type { AttemptSink, Clock, HttpRequest, HubSpotClient, HubSpotObject, HubSpotProperty, Transport } from '../core/types.ts';
 import { call } from './http.ts';
 import type { Api } from './http.ts';
@@ -29,12 +28,13 @@ export function createHubSpotClient(opts: {
     listProperties: async (t) => (await json<{ results: HubSpotProperty[] }>('GET', `/crm/v3/properties/${t}`)).results,
     createProperty: (t, p) => json('POST', `/crm/v3/properties/${t}`, { hasUniqueValue: false, ...p }),
     upsert: async (t, idProperty, idValue, properties) => {
-      const r = await json<{ results?: (HubSpotObject & { new?: boolean })[] }>('POST', `/crm/v3/objects/${t}/batch/upsert`, {
-        inputs: [{ idProperty, id: idValue, properties }],
+      type Result = { results?: (HubSpotObject & { new?: boolean })[] };
+      const r = await call<Result>(api, 'POST', `/crm/v3/objects/${t}/batch/upsert`, {
+        body: JSON.stringify({ inputs: [{ idProperty, id: idValue, properties }] }),
+        // A 2xx with no result (HubSpot's 207 partial failure) is not a success.
+        rejects: (d) => !(d as Result | undefined)?.results?.[0],
       });
-      const o = r.results?.[0];
-      // A 2xx with no result (HubSpot's 207 partial failure) is not a success.
-      if (!o) throw new ProviderError({ provider: 'hubspot', status: 200, errorClass: 'unknown', detail: r });
+      const o = r.results![0]!;
       return { id: o.id, created: o.new === true };
     },
     update: (t, id, properties) => json('PATCH', `/crm/v3/objects/${t}/:id`, { properties }, { id }),

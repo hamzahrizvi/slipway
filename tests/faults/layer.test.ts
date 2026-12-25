@@ -29,6 +29,9 @@ function setup(seed = 1) {
 }
 
 const hook = (n: number): HttpRequest => ({ method: 'POST', url: 'https://slipway.test/webhooks/stripe', headers: {}, body: `evt_${n}` });
+/** A webhook whose body is a Stripe event about one record. */
+const evt = (n: number, record: string): HttpRequest => ({ ...hook(n), body: JSON.stringify({ id: `evt_${n}`, data: { object: { id: record } } }) });
+const idOf = (d: HttpRequest) => (JSON.parse(d.body!) as { id: string }).id;
 const write = (body = '{"a":"1"}'): HttpRequest => ({ method: 'POST', url: 'https://api.hubapi.com/crm/v3/objects/contacts', headers: {}, body });
 const read: HttpRequest = { method: 'GET', url: 'https://api.hubapi.com/crm/v3/properties/contacts', headers: {} };
 
@@ -74,10 +77,40 @@ describe('stripe webhook faults', () => {
   it('out_of_order holds deliveries and releases them newest first, once', () => {
     const { layer } = setup();
     layer.inject('out_of_order');
-    for (const n of [1, 2, 3]) expect(layer.inbound('stripe', hook(n))).toEqual([]);
+    for (const n of [1, 2, 3]) expect(layer.inbound('stripe', evt(n, 'cus_1'))).toEqual([]);
     expect(layer.releaseHeld('hubspot')).toEqual([]);
-    expect(layer.releaseHeld('stripe').map((d) => d.body)).toEqual(['evt_3', 'evt_2', 'evt_1']);
+    expect(layer.releaseHeld('stripe').map(idOf)).toEqual(['evt_3', 'evt_2', 'evt_1']);
     expect(layer.releaseHeld('stripe')).toEqual([]);
+  });
+
+  it('out_of_order releases nothing until two held events are about one record (lab M5)', () => {
+    const { layer } = setup();
+    layer.inject('out_of_order');
+    layer.inbound('stripe', evt(1, 'cus_1'));
+    layer.inbound('stripe', evt(2, 'cus_2'));
+    expect(layer.releaseHeld('stripe')).toEqual([]);
+    layer.inbound('stripe', evt(3, 'cus_1'));
+    expect(layer.releaseHeld('stripe').map(idOf)).toEqual(['evt_3', 'evt_2', 'evt_1']);
+    // Cleared with one event still held: it is let go as a plain late delivery, not lost.
+    layer.inbound('stripe', evt(4, 'cus_3'));
+    expect(layer.releaseHeld('stripe')).toEqual([]);
+    layer.clear('out_of_order');
+    expect(layer.releaseHeld('stripe').map(idOf)).toEqual(['evt_4']);
+  });
+
+  it('out_of_order with duplicate_webhook: held deliveries come out duplicated, newest first (lab M5)', () => {
+    const { layer } = setup();
+    layer.inject('out_of_order');
+    layer.inject('duplicate_webhook');
+    for (const n of [1, 2]) expect(layer.inbound('stripe', evt(n, 'cus_1'))).toEqual([]);
+    const out = layer.releaseHeld('stripe').map(idOf);
+    for (const id of ['evt_1', 'evt_2']) {
+      const copies = out.filter((x) => x === id).length;
+      expect(copies).toBeGreaterThanOrEqual(2);
+      expect(copies).toBeLessThanOrEqual(4);
+    }
+    expect(out[0]).toBe('evt_2');
+    expect(out.at(-1)).toBe('evt_1');
   });
 
   it('dropped_webhook loses the delivery for good', () => {

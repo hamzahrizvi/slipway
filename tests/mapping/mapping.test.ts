@@ -94,6 +94,15 @@ describe('applyMapping', () => {
     expect(applyMapping(doc([{ from: 'amount', to: 'amount', transform: 'cents_to_units' }]), { amount })).toEqual({ amount: expected });
   });
 
+  it.each([
+    [5000, 'jpy', '5000'],
+    [1234, 'kwd', '1.234'],
+    [1234, 'BHD', '1.234'],
+    [1250, 'eur', '12.50'],
+  ])('cents_to_units turns %s %s into %s (M3)', (amount, currency, expected) => {
+    expect(applyMapping(doc([{ from: 'amount', to: 'amount', transform: 'cents_to_units' }]), { amount, currency })).toEqual({ amount: expected });
+  });
+
   it('lower-cases, and never writes a number transform of something that is not a number', () => {
     const d = doc([
       { from: 'code', to: 'code', transform: 'lower' },

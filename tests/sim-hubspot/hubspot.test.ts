@@ -313,3 +313,13 @@ describe('admin', () => {
     expect(res.json.status).toBe('error');
   });
 });
+
+describe('contact email case (lab M3)', () => {
+  it('stores the email lower-cased and matches an existing contact whatever the case', async () => {
+    const first = await upsert('contacts', 'email', 'ada@example.test');
+    const second = await upsert('contacts', 'email', 'Ada@Example.test', { firstname: 'Ada' });
+    expect(second.status).toBe(200);
+    expect(second.json.results[0]).toMatchObject({ id: first.json.results[0].id, new: false, properties: { email: 'ada@example.test' } });
+    expect(sim.admin.snapshot().contacts.map((c) => c.properties.email)).toEqual(['ada@example.test']);
+  });
+});

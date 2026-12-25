@@ -45,7 +45,10 @@ jobs:
         run: npm ci
 
       - if: steps.script.outputs.present == 'true'
-        run: npm run score:nightly 2>&1 | tee score-nightly.log
+        # pipefail: without it the step takes the exit code of tee and goes green when the script fails.
+        run: |
+          set -o pipefail
+          npm run score:nightly 2>&1 | tee score-nightly.log
 
       # ponytail: uploads what the script printed. If it starts writing result files, add their path here.
       - if: always() && steps.script.outputs.present == 'true'

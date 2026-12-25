@@ -166,6 +166,11 @@ const FEED_KIND: Record<FeedEntry['kind'], string> = { action: 'Action', fault: 
 
 function BreakIt() {
   const { data, error, act } = useData(api.lab, 500);
+  // The form stays in the page when a customer is added, so keyboard focus stays where it was. Only the
+  // suggested name and email move on to the next person.
+  const addForm = useRef<HTMLFormElement>(null);
+  const customerCount = data?.stripe.customers.length;
+  useEffect(() => addForm.current?.reset(), [customerCount]);
   if (!data) return <Problem error={error} />;
   const { customers, payments } = data.stripe;
   const { contacts, deals } = data.hubspot;
@@ -202,7 +207,7 @@ function BreakIt() {
       <div className="actions">
         <form
           className="card"
-          key={customers.length}
+          ref={addForm}
           onSubmit={submit((f) => api.addCustomer({ name: String(f.get('name')), email: String(f.get('email')) }))}
         >
           <h2>Add a customer</h2>
@@ -462,7 +467,8 @@ function Score() {
         Every nightly run, including the ones that failed. Nightly runs use simulated Stripe and HubSpot, not the real services.
       </p>
       <Problem error={error} />
-      <div className="scroll">
+      {data?.length === 0 && <p>No nightly run has been recorded yet.</p>}
+      <div className="scroll" hidden={!data?.length}>
         <table className="runs">
           <thead>
             <tr>

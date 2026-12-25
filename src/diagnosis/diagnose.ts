@@ -65,7 +65,11 @@ export function diagnose(evidence: Evidence): Finding[] {
     // ponytail: counts over the whole evidence window, not errors in a row; the caller picks the window.
     const down = failed('server') + failed('connection');
     const timeouts = failed('timeout');
-    const outage = down >= OUTAGE_AT;
+    // An outage can show up as nothing but timeouts: it is one when no call in the window succeeded at all.
+    // ponytail: a run of timeouts after an earlier success in the same window stays AMBIGUOUS_TIMEOUT, because
+    // parallel jobs that each lose one answer look the same; telling them apart needs per-job evidence.
+    const ok = attempts.filter((a) => a.errorClass === null).length;
+    const outage = down >= OUTAGE_AT || (ok === 0 && down + timeouts >= OUTAGE_AT);
     add('PROVIDER_OUTAGE', 'provider', provider, 'incident', outage ? down + timeouts : 0,
       `${n(down + timeouts, 'call')} to ${name} failed with a server error, a connection error or a timeout.`,
       `Nothing to do: jobs are held and will resume when a probe call to ${name} succeeds.`);

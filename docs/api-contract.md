@@ -11,6 +11,7 @@ which the UI shows as written.
 
 | Method and path | Request body | Response |
 |---|---|---|
+| `POST /api/sandbox` | none | `{ expiresAt: string }` and a `slipway_session` cookie that names the visitor's sandbox |
 | `GET /api/connections` | none | `Connection[]`, one per provider |
 | `POST /api/connections/:provider/reconnect` | none | `Connection` (the reconnected one) |
 | `GET /api/golive` | none | `Gate[]`, all eight, in checklist order |
@@ -105,5 +106,11 @@ interface NightlyRun {
 
 ## Demo mode
 
-Until the server exists the UI runs on the in-memory demo in `web/src/api.ts` (clearly marked there). Build or
-run with `VITE_API=real` to make the UI call the endpoints above instead.
+Every call except `POST /api/sandbox` answers `401` without a valid sandbox cookie. `realApi` handles that
+itself: on a `401` it calls `POST /api/sandbox` once and sends the refused call again, which covers both a
+first visit and an expired sandbox.
+
+A build calls the endpoints above by default. Build or run with the flag `VITE_API=demo` to get the
+in-memory demo in `web/src/api.ts` instead (clearly marked there). The demo invents customers, payments and
+incidents so the pages can be tried without a server, and never invents score rows: its `GET /api/score/runs`
+stand-in returns an empty list.

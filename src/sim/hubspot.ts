@@ -77,6 +77,9 @@ export function createHubSpotSim(opts: { clock: Clock; seed: number }): HubSpotS
   const error = (status: number, category: string, message: string, extra: Record<string, unknown> = {}) =>
     json(status, { status: 'error', message, correlationId: `sim-${seed}-${++serial}`, category, ...extra });
   const invalid = (message: string) => error(400, 'VALIDATION_ERROR', message);
+  /** The real service stores contact emails lower-cased, so uniqueness ignores case. */
+  const lowerEmail = (type: HubSpotObjectType, vals: Record<string, string | null>): Record<string, string | null> =>
+    type === 'contacts' && typeof vals.email === 'string' ? { ...vals, email: vals.email.toLowerCase() } : vals;
 
   /** Why this write must be refused, or null. Nothing is changed here, so a refused write leaves no trace. */
   function refusal(type: HubSpotObjectType, self: HubSpotObject | null, vals: Record<string, string | null>) {
@@ -155,8 +158,8 @@ export function createHubSpotSim(opts: { clock: Clock; seed: number }): HubSpotS
         if (p && !p.hasUniqueValue) {
           return invalid(`Property "${idProperty}" cannot be used as idProperty: its values are not unique`);
         }
-        const vals = { ...values(input.properties), [idProperty]: id };
-        const existing = [...objects[type].values()].find((o) => o.properties[idProperty] === id) ?? null;
+        const vals = lowerEmail(type, { ...values(input.properties), [idProperty]: id });
+        const existing = [...objects[type].values()].find((o) => o.properties[idProperty] === vals[idProperty]) ?? null;
         const refused = refusal(type, existing, vals); // also covers an idProperty that no longer exists
         if (refused) return refused;
         results.push({ ...structuredClone(save(type, existing, vals)), new: !existing });
@@ -179,7 +182,7 @@ export function createHubSpotSim(opts: { clock: Clock; seed: number }): HubSpotS
       const type = m[1] as HubSpotObjectType;
       const o = objects[type].get(m[2]!);
       if (!o) return error(404, 'OBJECT_NOT_FOUND', `Object not found. objectId: ${m[2]}`);
-      const vals = values(body?.properties);
+      const vals = lowerEmail(type, values(body?.properties));
       return refusal(type, o, vals) ?? json(200, save(type, o, vals));
     }
 
@@ -269,9 +272,9 @@ export function createHubSpotSim(opts: { clock: Clock; seed: number }): HubSpotS
         limit = maxPer10s ?? DEFAULT_LIMIT;
       },
       createContact(properties) {
-        const refused = refusal('contacts', null, properties);
+        const refused = refusal('contacts', null, lowerEmail('contacts', properties));
         if (refused) throw new Error(JSON.parse(refused.body).message);
-        return structuredClone(save('contacts', null, properties));
+        return structuredClone(save('contacts', null, lowerEmail('contacts', properties)));
       },
       snapshot() {
         return structuredClone({

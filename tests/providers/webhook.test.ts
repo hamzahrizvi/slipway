@@ -59,6 +59,10 @@ describe('verifyStripeSignature', () => {
     expect(verifyStripeSignature(BODY, `t=${T},v1=${other},v1=${other}`, SECRET, at(0))).toEqual({ ok: false, reason: 'bad_signature' });
   });
 
+  it('refuses an empty signing secret even when the signature matches it (H1)', () => {
+    expect(verifyStripeSignature(BODY, header(T, ''), '', at(0))).toEqual({ ok: false, reason: 'bad_signature' });
+  });
+
   it('does not throw on a v1 of the wrong length', () => {
     expect(verifyStripeSignature(BODY, `t=${T},v1=abc`, SECRET, at(0))).toEqual({ ok: false, reason: 'bad_signature' });
     expect(verifyStripeSignature(BODY, `t=${T},v1=${sign(BODY, SECRET, T)}00`, SECRET, at(0))).toEqual({ ok: false, reason: 'bad_signature' });

@@ -79,7 +79,14 @@ export async function call<T>(
   api: Api,
   method: HttpRequest['method'],
   template: string,
-  o: { params?: Record<string, string>; query?: string; body?: string; contentType?: string } = {},
+  o: {
+    params?: Record<string, string>;
+    query?: string;
+    body?: string;
+    contentType?: string;
+    /** True for a 2xx answer that is not a success (HubSpot's 207 with no result). */
+    rejects?: (data: unknown) => boolean;
+  } = {},
 ): Promise<T> {
   const route = `${method} ${template}`;
   const path = template.replace(/:(\w+)/g, (_, k: string) => {
@@ -106,8 +113,14 @@ export async function call<T>(
   try {
     const res = await api.transport(req, { timeoutMs: DEFAULT_TIMEOUT_MS });
     status = res.status;
-    if (status >= 200 && status < 300) data = res.body === '' ? undefined : JSON.parse(res.body);
-    else err = toError(api.provider, res, secret);
+    if (status >= 200 && status < 300) {
+      data = res.body === '' ? undefined : JSON.parse(res.body);
+      // Decided here, before the Attempt is written, so the record says failure. The credential stays out of detail.
+      if (o.rejects?.(data)) {
+        const detail = data === undefined ? undefined : JSON.parse(secret ? res.body.replaceAll(secret, '[redacted]') : res.body);
+        err = new ProviderError({ provider: api.provider, status, errorClass: 'unknown', detail });
+      }
+    } else err = toError(api.provider, res, secret);
   } catch (e) {
     // No response (status null), or a 2xx whose body is not JSON (status set, class unknown).
     err = new ProviderError({ provider: api.provider, status, errorClass: e instanceof TransportError ? e.kind : 'unknown' });

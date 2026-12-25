@@ -266,7 +266,7 @@ describe('the product cannot tell the layer is there', () => {
     expect(seen(real)).toMatchObject({ status: 429, errorClass: 'rate_limit', code: 'RATE_LIMITS', retryAfterMs: 10_000 });
   });
 
-  // MISMATCH (see docs/review/contract-tests.md, M1): the two 429 bodies do not have the same fields.
+  // Was mismatch M1 in docs/review/contract-tests.md: the fault layer's body had errorType and no correlationId.
   it('the injected 429 body has the same fields as the simulated HubSpot\'s own 429 body', async () => {
     const { real, injected } = await both429();
     expect(Object.keys(injected.detail as object).sort()).toEqual(Object.keys(real.detail as object).sort());
@@ -275,7 +275,9 @@ describe('the product cannot tell the layer is there', () => {
   it('out_of_order: a held delivery verifies only if released within the 300 s signature tolerance', async () => {
     const w = await setup();
     w.faults.inject('out_of_order');
-    w.stripeSim.admin.createCustomer({ email: contact.email });
+    // Two events for one record: the layer releases nothing less (lab M5).
+    const cus = w.stripeSim.admin.createCustomer({ email: contact.email });
+    w.stripeSim.admin.updateCustomer(cus.id, { name: 'Ada Quill' });
     expect(w.deliver()).toEqual([]);
     w.clock.advance(300_000);
     const [held] = w.faults.releaseHeld('stripe');

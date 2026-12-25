@@ -23,13 +23,24 @@ function seeded(seed: number): () => number {
   };
 }
 
-const RATE_LIMIT_BODY = JSON.stringify({
-  status: 'error',
-  message: 'You have reached your ten_secondly_rolling limit.',
-  errorType: 'RATE_LIMIT',
-  policyName: 'TEN_SECONDLY_ROLLING',
-  category: 'RATE_LIMITS',
-});
+/** The same fields, in the same order, as the simulated HubSpot's own 429 body. */
+const rateLimitBody = (correlationId: string) =>
+  JSON.stringify({
+    status: 'error',
+    message: 'You have reached your ten_secondly_rolling limit.',
+    correlationId,
+    category: 'RATE_LIMITS',
+    policyName: 'TEN_SECONDLY_ROLLING',
+  });
+
+/** The record a Stripe event is about, or undefined for a body that is not an event. */
+function recordOf(d: HttpRequest): unknown {
+  try {
+    return JSON.parse(d.body ?? '').data.object.id;
+  } catch {
+    return undefined;
+  }
+}
 
 export function createFaultLayer(opts: {
   clock: Clock;
@@ -43,6 +54,7 @@ export function createFaultLayer(opts: {
   const active = new Set<FaultId>();
   const log: GroundTruth[] = [];
   let held: HttpRequest[] = [];
+  let serial = 0;
   /** Writes already answered with a timeout once; their retry passes through. */
   const timedOut = new Set<string>();
 
@@ -63,7 +75,7 @@ export function createFaultLayer(opts: {
               'x-hubspot-ratelimit-remaining': '0',
               'x-hubspot-ratelimit-interval-milliseconds': '10000',
             },
-            body: RATE_LIMIT_BODY,
+            body: rateLimitBody(`sim-${opts.seed}-f${++serial}`),
           };
         }
         if (active.has('timeout_after_success') && (req.method === 'POST' || req.method === 'PUT' || req.method === 'PATCH')) {
@@ -91,9 +103,16 @@ export function createFaultLayer(opts: {
 
     releaseHeld(provider) {
       if (provider !== 'stripe') return [];
+      // While the fault is on, hold until two held events are about one record: releasing fewer is only
+      // a late delivery, and nothing would arrive after a newer event for the same record.
+      if (active.has('out_of_order')) {
+        const ids = held.map(recordOf).filter((id) => id !== undefined);
+        if (new Set(ids).size === ids.length) return [];
+      }
       const out = held.reverse();
       held = [];
-      return out;
+      if (!active.has('duplicate_webhook')) return out;
+      return out.flatMap((d) => Array<HttpRequest>(2 + Math.floor(rand() * 3)).fill(d));
     },
 
     inject(faultId) {

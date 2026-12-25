@@ -1,5 +1,6 @@
 // The server contract the web UI codes against. The same contract is written out in docs/api-contract.md.
-// Two implementations behind one flag: `realApi` calls the server, `createDemoApi` is an in-memory stand-in.
+// Two implementations: `realApi` calls the server and is what a build uses. `createDemoApi` is an in-memory
+// stand-in, used only when the build flag VITE_API=demo asks for it.
 import type { Cause, FaultId, Provider, Side } from '../../src/core/types.ts';
 import { FAULT_TRUTH } from '../../src/core/types.ts';
 
@@ -115,12 +116,27 @@ export const FAULTS: Record<FaultId, { title: string; simulates: string }> = {
 
 // ---------- real implementation: the server in src/api ----------
 
-async function call<T>(method: string, path: string, body?: unknown): Promise<T> {
-  const res = await fetch(`/api${path}`, {
+const send = (method: string, path: string, body?: unknown) =>
+  fetch(`/api${path}`, {
     method,
     headers: body === undefined ? undefined : { 'content-type': 'application/json' },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
+
+// The server keeps each visitor's data in a sandbox named by a cookie, and answers 401 to a call without
+// one. So the first call of a first visit starts a sandbox (POST /api/sandbox) and is sent again, and so is
+// a call that finds its sandbox expired. Calls refused together share one new sandbox.
+// ponytail: started on the first 401, not on every page load, so a reload keeps the sandbox the cookie
+// already names and does not use up another of the limited places on the server.
+let starting: Promise<Response> | null = null;
+const startSandbox = () => (starting ??= send('POST', '/sandbox').finally(() => (starting = null)));
+
+async function call<T>(method: string, path: string, body?: unknown): Promise<T> {
+  let res = await send(method, path, body);
+  if (res.status === 401) {
+    const made = await startSandbox();
+    res = made.ok ? await send(method, path, body) : made.clone();
+  }
   if (!res.ok) {
     const problem = (await res.json().catch(() => null)) as { error?: string } | null;
     throw new Error(problem?.error ?? `${method} /api${path} failed with status ${res.status}`);
@@ -128,7 +144,7 @@ async function call<T>(method: string, path: string, body?: unknown): Promise<T>
   return (await res.json()) as T;
 }
 
-const realApi: Api = {
+export const realApi: Api = {
   connections: () => call('GET', '/connections'),
   reconnect: (provider) => call('POST', `/connections/${provider}/reconnect`),
   gates: () => call('GET', '/golive'),
@@ -181,11 +197,10 @@ const INCIDENT_TEXT: Partial<Record<FaultId, [summary: string, fix: string]>> = 
   worker_crash: ['A worker stopped while it held a job.', 'The lease ran out and another worker ran the job again. The job is safe to repeat.'],
 };
 
-function createDemoApi(): Api {
+export function createDemoApi(): Api {
   const iso = (msAgo = 0) => new Date(Date.now() - msAgo).toISOString();
   const out = <T,>(value: T) => Promise.resolve(structuredClone(value));
   const HOUR = 3_600_000;
-  const DAY = 24 * HOUR;
   let seq = 1003;
   let hubSeq = 5504;
   let feedSeq = 0;
@@ -233,21 +248,6 @@ function createDemoApi(): Api {
     { id: 'test_run', status: 'waiting', evidence: 'Not run yet.', checkedAt: null },
     { id: 'sign_off', status: 'waiting', evidence: 'Nobody has signed off yet.', checkedAt: null },
     { id: 'live', status: 'waiting', evidence: 'Not live.', checkedAt: null },
-  ];
-
-  const night = (n: number) => new Date(new Date(Date.now() - n * DAY).setHours(2, 0, 0, 0)).toISOString();
-  const run = (n: number, seed: number, lost: number, dup: number, correct: number, note: string | null = null, injected = 10): NightlyRun => ({
-    id: `run_${seed}`, startedAt: night(n), seed, status: note ? 'failed' : 'passed', faultsInjected: injected,
-    recordsLost: lost, recordsDuplicated: dup, causesCorrect: correct, causesTotal: injected, note,
-  });
-  const runs: NightlyRun[] = [
-    run(0, 48213, 0, 0, 10),
-    run(1, 48212, 0, 0, 10),
-    run(2, 48211, 0, 0, 9, 'One cause was wrong: a timeout after a successful write was reported as a HubSpot outage.'),
-    run(3, 48210, 0, 0, 10),
-    run(4, 48209, 1, 0, 10, 'One payment was missing from HubSpot after a dropped webhook. The sweep window was too short.'),
-    run(5, 48208, 0, 0, 4, 'The run stopped after 4 of 10 faults because the test database did not start. Counts cover those 4 only.', 4),
-    run(6, 48207, 0, 0, 10),
   ];
 
   const say = (kind: FeedEntry['kind'], text: string) => {
@@ -469,12 +469,13 @@ function createDemoApi(): Api {
       say('action', `Incident ${inc.id}: ${text}`);
       return out(inc);
     },
-    runs: () => out(runs),
+    // No invented score rows: a nightly run is listed only when the server has recorded one.
+    runs: () => out([]),
   };
 }
 
 // ---------- the one flag ----------
 
-/** Build or run with VITE_API=real to call the server. Anything else uses the demo implementation. */
-export const DEMO = import.meta.env.VITE_API !== 'real';
+/** The server is the default. Build or run with VITE_API=demo to get the in-memory demo instead. */
+export const DEMO = import.meta.env.VITE_API === 'demo';
 export const api: Api = DEMO ? createDemoApi() : realApi;

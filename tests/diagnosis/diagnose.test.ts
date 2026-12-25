@@ -101,6 +101,21 @@ const cases: [string, Partial<Evidence>, Partial<Finding>[]][] = [
     [{ cause: 'AMBIGUOUS_TIMEOUT', side: 'provider', provider: 'hubspot', severity: 'incident', evidenceCount: 1 }],
   ],
   [
+    'three timeouts and no successful call are an outage (M2)',
+    { attempts: [attempt('timeout'), attempt('timeout'), attempt('timeout')] },
+    [{ cause: 'PROVIDER_OUTAGE', side: 'provider', provider: 'hubspot', severity: 'incident', evidenceCount: 3 }],
+  ],
+  [
+    'two server errors and a timeout in a row are an outage (M2)',
+    { attempts: [attempt('server'), attempt('server'), attempt('timeout')] },
+    [{ cause: 'PROVIDER_OUTAGE', provider: 'hubspot', evidenceCount: 3 }],
+  ],
+  [
+    'timeouts with a success between them stay ambiguous timeouts',
+    { attempts: [attempt('timeout'), attempt(null), attempt('timeout'), attempt(null), attempt('timeout')] },
+    [{ cause: 'AMBIGUOUS_TIMEOUT', provider: 'hubspot', evidenceCount: 3 }],
+  ],
+  [
     'a crashed worker',
     { expiredLeases: [{ jobId: 'job_1', at }] },
     [{ cause: 'WORKER_CRASH', side: 'platform', provider: null, severity: 'incident', evidenceCount: 1 }],

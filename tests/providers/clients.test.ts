@@ -307,6 +307,16 @@ describe('HubSpot requests', () => {
     expect(await failure(h.hubspot.upsert('deals', 'stripe_payment_intent_id', 'pi_1', {}))).toMatchObject({ errorClass: 'unknown' });
   });
 
+  it('records an upsert with no result as a failed attempt and keeps the token out of detail (L1)', async () => {
+    const h = harness(res(207, { status: 'COMPLETE', results: [], errors: [{ message: `bad token ${TOKEN}` }] }));
+    const err = await failure(h.hubspot.upsert('deals', 'stripe_payment_intent_id', 'pi_1', {}));
+    expect(err).toMatchObject({ status: 207, errorClass: 'unknown' });
+    expect(JSON.stringify(err.detail)).toContain('[redacted]');
+    expect(JSON.stringify(err.detail)).not.toContain(TOKEN);
+    expect(h.attempts).toHaveLength(1);
+    expect(h.attempts[0]).toMatchObject({ status: 207, errorClass: 'unknown' });
+  });
+
   it('sends the documented bodies for the other calls', async () => {
     const prop = { name: 'stripe_customer_id', label: 'Stripe customer', type: 'string' as const, fieldType: 'text', groupName: 'contactinformation' };
     const found = { id: '5', properties: { email: 'a@b.test' }, createdAt: 'x', updatedAt: 'x', archived: false };

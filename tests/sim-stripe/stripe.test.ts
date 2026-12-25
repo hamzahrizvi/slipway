@@ -344,3 +344,23 @@ describe('repeatability', () => {
     expect(admin.snapshot().customers).toEqual([expect.objectContaining({ id, email: 'kept@example.test', deleted: true })]);
   });
 });
+
+describe('deleting a webhook endpoint (lab M4)', () => {
+  it('removes the endpoint and its pending deliveries, so a rotated secret can be cured', async () => {
+    const { sim, admin, createEndpoint } = setup();
+    const old = (await createEndpoint(['*'])).body;
+    admin.rotateWebhookSecret();
+    admin.createCustomer({ email: 'ada@example.test' });
+    const del = (path: string) => sim.handle({ method: 'DELETE', url: BASE + path, headers: { authorization: `Bearer ${admin.apiKey()}` } });
+    const res = await del(`/v1/webhook_endpoints/${old.id}`);
+    expect(res.status).toBe(200);
+    expect(JSON.parse(res.body)).toEqual({ id: old.id, object: 'webhook_endpoint', deleted: true });
+    expect(admin.dueDeliveries()).toEqual([]);
+    expect((await del(`/v1/webhook_endpoints/${old.id}`)).status).toBe(404);
+    const fresh = (await createEndpoint(['*'])).body;
+    admin.createCustomer({ email: 'bea@example.test' });
+    const due = admin.dueDeliveries();
+    expect(due).toHaveLength(1);
+    expect(verifies(due[0]!.request, fresh.secret)).toBe(true);
+  });
+});

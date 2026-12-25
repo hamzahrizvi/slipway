@@ -296,6 +296,15 @@ export function createStripeSim(opts: { clock: Clock; seed: number; retrySchedul
       return json(200, endpoint);
     }
 
+    // Deleting an endpoint is how a customer cures a rotated secret: delete the old one, create a new one.
+    if (route === 'DELETE webhook_endpoints' && id) {
+      const index = endpoints.findIndex((e) => e.id === id);
+      if (index < 0) return missing('webhook_endpoint', id);
+      const [gone] = endpoints.splice(index, 1);
+      for (let i = deliveries.length - 1; i >= 0; i--) if (deliveries[i]!.endpoint === gone) deliveries.splice(i, 1);
+      return json(200, { id, object: 'webhook_endpoint', deleted: true });
+    }
+
     return error(404, `Unrecognized request URL (${req.method}: ${url.pathname}).`);
   };
 

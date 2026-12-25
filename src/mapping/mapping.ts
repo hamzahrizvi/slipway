@@ -21,8 +21,14 @@ function hasPath(sample: unknown, path: string): boolean {
   return true;
 }
 
+// ponytail: Stripe's lists as documented; a currency Stripe adds later is treated as two-decimal until it is listed here.
+const ZERO_DECIMAL = ['BIF', 'CLP', 'DJF', 'GNF', 'JPY', 'KMF', 'KRW', 'MGA', 'PYG', 'RWF', 'UGX', 'VND', 'VUV', 'XAF', 'XOF', 'XPF'];
+const THREE_DECIMAL = ['BHD', 'JOD', 'KWD', 'OMR', 'TND'];
+
 /** Gives '' when there is nothing to write: no last name, or a number transform on something that is not a number. */
-function transform(value: unknown, t: Transform): string {
+function transform(value: unknown, t: Transform, currency: unknown): string {
+  const code = String(currency).toUpperCase();
+  const decimals = ZERO_DECIMAL.includes(code) ? 0 : THREE_DECIMAL.includes(code) ? 3 : 2;
   const text = String(value).trim();
   const space = text.indexOf(' ');
   const num = Number(value);
@@ -37,9 +43,9 @@ function transform(value: unknown, t: Transform): string {
       return space < 0 ? text : text.slice(0, space);
     case 'last_name':
       return space < 0 ? '' : text.slice(space + 1).trim();
-    // ponytail: assumes a two-decimal currency; zero-decimal ones (JPY) need a per-currency table.
+    // Stripe amounts are in the currency's smallest unit; two decimals when the source names no currency.
     case 'cents_to_units':
-      return Number.isFinite(num) ? (num / 100).toFixed(2) : '';
+      return Number.isFinite(num) ? (num / 10 ** decimals).toFixed(decimals) : '';
     case 'unix_to_ms':
       return Number.isFinite(num) ? String(num * 1000) : '';
   }
@@ -51,7 +57,7 @@ export function applyMapping(doc: MappingDoc, source: unknown): Record<string, s
     const value = read(source, field.from);
     // An object here means the path stops short ("address"); writing "[object Object]" helps nobody.
     if (value == null || value === '' || typeof value === 'object') continue;
-    const result = transform(value, field.transform ?? 'identity');
+    const result = transform(value, field.transform ?? 'identity', read(source, 'currency'));
     if (result !== '') out[field.to] = result;
   }
   return { ...out, ...doc.constants };

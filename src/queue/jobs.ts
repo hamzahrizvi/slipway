@@ -66,7 +66,7 @@ export function claim(sql: Sql, workerId: string, now: Date): Promise<Job | null
           and (j.bypass_hold or not exists (
             select 1 from connections c
             where c.tenant_id = j.tenant_id and (c.status <> 'active' or c.not_before > ${now})))
-        order by j.run_at, j.created_at, j.id
+        order by j.run_at, j.seq
         limit 1
         for update skip locked)
       returning id, tenant_id as "tenantId", kind, object_key as "objectKey", attempts, run_at as "runAt"`;
@@ -92,11 +92,18 @@ export function backoffMs(attempts: number, rand: () => number): number {
 
 // A job going back to ready takes the place of a newer ready job for the same object: both would do the
 // same work (the handler reads the truth from the provider) and only one ready job per object may exist.
+// The upsert comes first because a delete alone does not see an enqueue that has not committed yet, and
+// the move to ready then broke jobs_one_ready_per_object. The upsert waits for that enqueue, and from
+// then until our commit it holds the object's ready slot, so a later enqueue waits for us and coalesces.
+// ponytail: a receiver that enqueues two objects in one transaction while the reaper takes back the same
+// two can deadlock with it, and Postgres ends one of them (40P01). Reap one job per transaction if seen.
 async function dropReadyTwins(tx: Tx, jobIds: string[]): Promise<void> {
-  await tx`
-    delete from jobs r using jobs j
-    where j.id = any(${jobIds}::uuid[]) and r.state = 'ready'
-      and r.tenant_id = j.tenant_id and r.kind = j.kind and r.object_key = j.object_key`;
+  const slots = await tx<{ id: string }[]>`
+    insert into jobs (tenant_id, kind, object_key, run_at, created_at)
+    select tenant_id, kind, object_key, run_at, created_at from jobs where id = any(${jobIds}::uuid[])
+    on conflict (tenant_id, kind, object_key) where state = 'ready' do update set run_at = jobs.run_at
+    returning id`;
+  await tx`delete from jobs where id = any(${slots.map((r) => r.id)}::uuid[])`;
 }
 
 /**
@@ -124,23 +131,27 @@ export function fail(
   });
 }
 
+export const LEASE_EXPIRED_LAST = `lease expired on the last attempt (${MAX_ATTEMPTS} of ${MAX_ATTEMPTS}): the worker died or hung`;
+
 /**
- * Returns running jobs whose worker stopped: locked longer ago than the lease. They go back to ready,
- * due now. Returns their ids (evidence of a crashed worker).
+ * Takes back running jobs whose worker stopped: locked longer ago than the lease. They go back to ready,
+ * due now, or end as dead when that run was the last attempt (a job that kills its worker every time
+ * must not come back for ever). Returns their ids (evidence of a crashed worker).
  */
 export function reapExpired(sql: Sql, now: Date, leaseMs: number): Promise<string[]> {
   return withSystem(sql, async (tx) => {
     const cutoff = new Date(now.getTime() - leaseMs);
-    const stuck = await tx<{ id: string }[]>`
-      select id from jobs where state = 'running' and locked_at < ${cutoff} for update skip locked`;
+    const stuck = await tx<{ id: string; spent: boolean }[]>`
+      select id, attempts >= ${MAX_ATTEMPTS} as spent from jobs
+      where state = 'running' and locked_at < ${cutoff} for update skip locked`;
     const ids = stuck.map((r) => r.id);
     if (!ids.length) return ids;
-    await dropReadyTwins(tx, ids);
-    // ponytail: a job that kills its worker every time comes back for ever, one lease apart, because only
-    // fail() ends a job as dead. Send it to dead here once attempts >= MAX_ATTEMPTS if that is ever seen.
+    const retry = stuck.filter((r) => !r.spent).map((r) => r.id); // a job going dead leaves its ready twin alone
+    if (retry.length) await dropReadyTwins(tx, retry);
     await tx`
-      update jobs set state = 'ready', locked_by = null, locked_at = null, run_at = ${now},
-        last_error = 'lease expired'
+      update jobs set locked_by = null, locked_at = null, run_at = ${now},
+        state = case when attempts >= ${MAX_ATTEMPTS} then 'dead' else 'ready' end,
+        last_error = case when attempts >= ${MAX_ATTEMPTS} then ${LEASE_EXPIRED_LAST} else 'lease expired' end
       where id = any(${ids}::uuid[])`;
     return ids;
   });

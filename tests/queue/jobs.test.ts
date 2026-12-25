@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, beforeEach, expect, test } from 'vitest';
 import { withTenant } from '../../src/db/pool.ts';
-import { BACKOFF_CAP_MS, backoffMs, claim, complete, enqueue, fail, MAX_ATTEMPTS, reapExpired } from '../../src/queue/jobs.ts';
+import { BACKOFF_CAP_MS, backoffMs, claim, complete, enqueue, fail, LEASE_EXPIRED_LAST, MAX_ATTEMPTS, reapExpired } from '../../src/queue/jobs.ts';
 import type { EnqueueInput } from '../../src/queue/jobs.ts';
 import { createTestDb } from '../helpers/db.ts';
 import type { TestDb } from '../helpers/db.ts';
@@ -153,4 +153,70 @@ test('a held tenant does not hold another tenant', async () => {
   const mine = await add({ kind: 'sync', objectKey: 'customer:cus_1' }, at(1));
   expect((await claim(db.sql, 'w1', at(2)))?.id).toBe(mine);
   expect(await claim(db.sql, 'w1', at(2))).toBeNull();
+});
+
+// An enqueue for the object that has inserted its ready row and not committed yet. `release` commits it.
+function openEnqueue(objectKey: string, now: Date) {
+  let release!: () => void;
+  let inserted!: () => void;
+  const gate = new Promise<void>((r) => { release = r; });
+  const ready = new Promise<void>((r) => { inserted = r; });
+  const done = withTenant(db.sql, tenant, async (tx) => {
+    await enqueue(tx, { tenantId: tenant, kind: 'sync', objectKey }, now);
+    inserted();
+    await gate;
+  });
+  return { ready, release, done };
+}
+const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const readyIds = async () => (await db.admin<{ id: string }[]>`select id from jobs where state = 'ready'`).map((r) => r.id).sort();
+
+test('fail survives an enqueue for the same object that commits while it runs', async () => {
+  const id = await add({ kind: 'sync', objectKey: 'customer:cus_1' });
+  await claim(db.sql, 'w1', t0);
+  const open = openEnqueue('customer:cus_1', at(1));
+  await open.ready;
+  const failing = fail(db.sql, id, 'w1', 'boom', at(2), () => 0.5);
+  await pause(300); // fail is now waiting on the uncommitted ready row
+  open.release();
+  expect(await failing).toBe('ready'); // was: 23505 jobs_one_ready_per_object
+  await open.done;
+  expect(await readyIds()).toEqual([id]);
+});
+
+test('the reaper survives an enqueue for a stuck object that commits while it runs', async () => {
+  const stuck = [await add({ kind: 'sync', objectKey: 'customer:cus_1' }), await add({ kind: 'sync', objectKey: 'customer:cus_2' })].sort();
+  await claim(db.sql, 'crashed', t0);
+  await claim(db.sql, 'crashed', t0);
+  const open = openEnqueue('customer:cus_1', at(30));
+  await open.ready;
+  const reaping = reapExpired(db.sql, at(61), 60_000);
+  await pause(300);
+  open.release();
+  expect((await reaping).sort()).toEqual(stuck); // was: 23505, and neither job taken back
+  await open.done;
+  expect(await readyIds()).toEqual(stuck);
+});
+
+test('a job whose worker dies on every attempt ends as dead instead of coming back for ever', async () => {
+  const id = await add({ kind: 'sync', objectKey: 'customer:cus_1' });
+  for (let attempt = 1; attempt < MAX_ATTEMPTS; attempt++) {
+    expect(await claim(db.sql, 'crashed', at(attempt * 100))).toMatchObject({ id, attempts: attempt });
+    expect(await reapExpired(db.sql, at(attempt * 100 + 61), 60_000)).toEqual([id]);
+    expect((await row(id)).state).toBe('ready');
+  }
+  const last = MAX_ATTEMPTS * 100;
+  expect(await claim(db.sql, 'crashed', at(last))).toMatchObject({ id, attempts: MAX_ATTEMPTS });
+  const newer = await add({ kind: 'sync', objectKey: 'customer:cus_1' }, at(last + 1)); // an event that arrived meanwhile
+  expect(await reapExpired(db.sql, at(last + 61), 60_000)).toEqual([id]);
+  expect(await row(id)).toMatchObject({ state: 'dead', last_error: LEASE_EXPIRED_LAST, locked_by: null, locked_at: null });
+  expect(await claim(db.sql, 'w2', at(last + 61))).toMatchObject({ id: newer, attempts: 1 }); // the dead job did not take it along
+});
+
+test('jobs due at the same instant are claimed in the order they were enqueued', async () => {
+  const ids: string[] = [];
+  for (let i = 0; i < 8; i++) ids.push(await add({ kind: 'sync', objectKey: `customer:cus_${i}` }));
+  const claimed: string[] = [];
+  for (let i = 0; i < 8; i++) claimed.push((await claim(db.sql, 'w1', t0))!.id);
+  expect(claimed).toEqual(ids);
 });
