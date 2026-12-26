@@ -28,7 +28,7 @@ events whose webhook never arrived.
 | `src/sim` | lab | Simulated Stripe and HubSpot |
 | `src/faults` | lab | Fault layer and the answer key |
 | `src/lab` | lab | One simulated customer (`createWorld`), its clock, its history, the oracle, throwaway databases |
-| `src/score` | lab | The score: seeded worlds of random work and faults, judged on records and causes |
+| `src/score` | lab | The score: seeded worlds of random work and faults, judged on records and causes; random stories, judged on records |
 | `web` | UI | React app |
 | `infra`, `.github` | ops | Terraform, Dockerfile, CI |
 
@@ -174,8 +174,24 @@ rhythm (a sweep and a tick every five seconds). After each fault everything must
 the product must have named the right cause, side and provider with no incident of another cause. `--world <seed>`
 plays one world again. `npm run score:nightly` injects 500 and records the run in `score/history`.
 
-What it does not cover: two faults at once on one customer, values cleared in Stripe, and an email changed to one
-that another contact already has. Several customers side by side are covered by `tests/scenarios/two-visitors.test.ts`.
+What it does not cover: two faults at once on one customer (the stories do), values cleared in Stripe, and an email changed
+to one that another contact already has. Several customers side by side are covered by `tests/scenarios/two-visitors.test.ts`.
+
+A stopped worker (`worker_crash`) stops during the next job it gets, before any one of its provider calls or database
+transactions, chosen from the seed. Nothing it would have done after that happens. Where it stops, the job stays `running`
+until its lease ends, except for a probe that was already let go of. `createWorld({ stopHere })` picks the point in a test.
+
+## Random stories
+
+`npm run score -- --stories 1000 --seed 7` plays random stories. A story is one new customer and 5 to 20 random steps:
+records added, changed, paid, refunded and deleted, faults switched on and off (at most two at once), workers stopped.
+Then every fault is put right. The story passes when the world comes to rest with nothing lost, duplicated or mismatched
+and no job `ready`, `running` or `dead`, a dead job whose record a later job brought over included. Which causes were
+named is not judged. A story that failed is printed with its seed and its steps, and the command exits 1; `--story <seed>`
+plays it again step for step. 25 stories run with the normal tests.
+
+What the stories leave out is printed with every result: a value emptied in Stripe, an email changed to one that another
+contact has, changes made in HubSpot.
 
 ## Fault to cause
 
