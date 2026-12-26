@@ -8,7 +8,7 @@ import { seeded } from '../faults/layer.ts';
 import { createManualClock } from '../lab/clock.ts';
 import type { ManualClock } from '../lab/clock.ts';
 import { checkWorld } from '../lab/oracle.ts';
-import { createWorld as realWorld } from '../lab/world.ts';
+import { createWorld as realWorld, stopAnywhere } from '../lab/world.ts';
 
 export const FAULTS_PER_WORLD = 5;
 const FAULTS = Object.keys(FAULT_TRUTH) as FaultId[];
@@ -64,13 +64,18 @@ export function isCorrect(fault: FaultId, incidents: Named[], notes: Named[]): b
 
 export type CreateWorld = typeof realWorld;
 
+/** Everything random in one world, from its seed. */
+export function dice(seed: number) {
+  const rand = seeded(seed);
+  const int = (min: number, max: number) => min + Math.floor(rand() * (max - min + 1));
+  return { int, pick: <T>(xs: readonly T[]): T => xs[int(0, xs.length - 1)]! };
+}
+
 /** Plays one world. Everything in it follows from the seed, so a failing world can be played again. */
 export async function playWorld(sql: Sql, worldSeed: number, createWorld: CreateWorld = realWorld): Promise<Episode[]> {
-  const rand = seeded(worldSeed);
-  const int = (min: number, max: number) => min + Math.floor(rand() * (max - min + 1));
-  const pick = <T>(xs: readonly T[]): T => xs[int(0, xs.length - 1)]!;
+  const { int, pick } = dice(worldSeed);
   const clock = createManualClock();
-  const w = await createWorld({ sql, clock, seed: worldSeed });
+  const w = await createWorld({ sql, clock, seed: worldSeed, stopHere: stopAnywhere(worldSeed) });
   try {
     const act = workload(w, int, pick);
     const live = liveFor([w], clock);
@@ -162,7 +167,10 @@ const LAST = ['Brandvold', 'Akintola', 'van der Solheim', 'Okonjo', "O'Velloran"
 
 // Left out on purpose: clearing a value (it stays in HubSpot, which the product does not handle yet), and changing
 // an email to one that another contact has (a person has to settle that, so it raises an incident of its own).
-function workload(w: World, int: (min: number, max: number) => number, pick: <T>(xs: readonly T[]) => T) {
+// `say` hears in words what was done.
+export function workload(
+  w: World, int: (min: number, max: number) => number, pick: <T>(xs: readonly T[]) => T, say: (did: string) => void = () => {},
+) {
   const s = w.stripe.admin;
   let n = 0;
   const name = () => `${pick(FIRST)} ${pick(LAST)}`;
@@ -171,26 +179,35 @@ function workload(w: World, int: (min: number, max: number) => number, pick: <T>
   const customer = (): string => {
     const email = `person${++n}@example.test`;
     // One in four was already in the CRM, so it must be adopted and not created again.
-    if (int(1, 4) === 1) w.hubspot.admin.createContact({ email, firstname: 'Already here' });
-    return s.createCustomer({ email, name: name(), phone: int(0, 1) ? `555-01${String(n).padStart(2, '0')}` : null }).id;
+    const known = int(1, 4) === 1;
+    if (known) w.hubspot.admin.createContact({ email, firstname: 'Already here' });
+    const { id } = s.createCustomer({ email, name: name(), phone: int(0, 1) ? `555-01${String(n).padStart(2, '0')}` : null });
+    say(`add customer ${id} (${email}${known ? ', already in HubSpot' : ''})`);
+    return id;
   };
   const edit = (id: string) => {
-    s.updateCustomer(id, int(0, 3) ? { name: name() } : { email: `person${++n}.new@example.test` });
+    const patch = int(0, 3) ? { name: name() } : { email: `person${++n}.new@example.test` };
+    s.updateCustomer(id, patch);
+    say(patch.name ? `rename ${id} to ${patch.name}` : `change the email of ${id} to ${patch.email}`);
   };
   const pay = (id: string | null) => {
-    s.createSucceededPayment({ customer: id, amount: int(50, 250_000), currency: pick(['eur', 'usd', 'gbp', 'jpy', 'kwd']), description: `Order ${++n}` });
+    const p = s.createSucceededPayment({ customer: id, amount: int(50, 250_000), currency: pick(['eur', 'usd', 'gbp', 'jpy', 'kwd']), description: `Order ${++n}` });
+    say(`${id ?? 'a guest'} pays ${p.amount} ${p.currency} (${p.id})`);
   };
   const refund = () => {
     const open = s.snapshot().charges.filter((c) => c.payment_intent && c.amount_refunded < c.amount);
     if (!open.length) return;
     const c = pick(open);
-    s.refund(c.payment_intent!, int(0, 1) ? undefined : int(1, c.amount - c.amount_refunded));
+    const amount = int(0, 1) ? undefined : int(1, c.amount - c.amount_refunded);
+    s.refund(c.payment_intent!, amount);
+    say(`refund ${amount ?? 'the rest'} of ${c.payment_intent}`);
   };
   /** A second Stripe customer with an email that is already in use, as a repeat checkout makes. */
   const again = () => {
     const id = pick(customers());
     const { email } = s.snapshot().customers.find((c) => c.id === id)!;
-    s.createCustomer({ email, name: name() });
+    const added = s.createCustomer({ email, name: name() });
+    say(`add customer ${added.id} with the email of ${id} (${email})`);
   };
   const random = () => {
     const known = customers();
@@ -201,7 +218,11 @@ function workload(w: World, int: (min: number, max: number) => number, pick: <T>
     else if (roll <= 15) pay(pick(known));
     else if (roll === 16) pay(null); // a guest checkout: a deal with no contact
     else if (roll <= 19) refund();
-    else s.deleteCustomer(pick(known));
+    else {
+      const id = pick(known);
+      s.deleteCustomer(id);
+      say(`delete ${id}`);
+    }
   };
   return { customer, edit, pay, random };
 }
@@ -255,22 +276,31 @@ export function summarise(seed: number, startedAt: Date, episodes: Episode[]): S
 }
 
 /**
- * Plays enough worlds for `faults` faults, one lane per database.
+ * Plays `count` worlds, one lane per database.
  * The result depends only on the seed, not on how many lanes there are or which finishes first.
  */
+export async function inLanes<T>(
+  lanes: Sql[], seed: number, count: number, play: (sql: Sql, worldSeed: number) => Promise<T>, onPlayed?: (played: T[]) => void,
+): Promise<T[]> {
+  const rand = seeded(seed);
+  const seeds = Array.from({ length: count }, () => Math.floor(rand() * 2 ** 31));
+  const played: T[] = [];
+  let next = 0;
+  await Promise.all(lanes.map(async (sql) => {
+    while (next < seeds.length) {
+      const i = next++;
+      played[i] = await play(sql, seeds[i]!);
+      onPlayed?.(played.filter(() => true)); // without the gaps of the worlds still being played
+    }
+  }));
+  return played;
+}
+
+/** Plays enough worlds for `faults` faults. */
 export async function runScore(opts: {
   lanes: Sql[]; seed: number; faults: number; startedAt: Date; createWorld?: CreateWorld; onWorld?: (done: Episode[]) => void;
 }): Promise<ScoreRun> {
-  const rand = seeded(opts.seed);
-  const seeds = Array.from({ length: Math.ceil(opts.faults / FAULTS_PER_WORLD) }, () => Math.floor(rand() * 2 ** 31));
-  const worlds: Episode[][] = [];
-  let next = 0;
-  await Promise.all(opts.lanes.map(async (sql) => {
-    while (next < seeds.length) {
-      const i = next++;
-      worlds[i] = await playWorld(sql, seeds[i]!, opts.createWorld);
-      opts.onWorld?.(worlds.flat());
-    }
-  }));
+  const worlds = await inLanes(opts.lanes, opts.seed, Math.ceil(opts.faults / FAULTS_PER_WORLD),
+    (sql, worldSeed) => playWorld(sql, worldSeed, opts.createWorld), (played) => opts.onWorld?.(played.flat()));
   return summarise(opts.seed, opts.startedAt, worlds.flat());
 }
