@@ -6,53 +6,67 @@
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import path from 'node:path';
-import { chromium } from 'playwright-core';
-import { beforeAll, expect, onTestFailed, onTestFinished, test } from 'vitest';
+import { type Browser, chromium } from 'playwright-core';
+import { afterAll, beforeAll, expect, onTestFailed, onTestFinished, test } from 'vitest';
 import { GATE_TITLES } from '../../src/core/types.ts';
 import { startDb } from '../../src/db/embedded.ts';
 import { createTestDb } from '../helpers/db.ts';
 
 const ROOT = path.resolve(import.meta.dirname, '../..');
 
-/** Runs src/main.ts on a database of its own and a free port, and returns its address. */
-async function startApp(): Promise<string> {
+let address: string;
+let browser: Browser;
+let said = '';
+const cleanups: (() => unknown)[] = [];
+
+/** Builds the pages, makes a database, runs src/main.ts on it and opens the browser: all before the walk's limit counts. */
+beforeAll(async () => {
   // Built every time: pages left over from last week would pass with last week's buttons.
   execFileSync(process.execPath, ['node_modules/vite/bin/vite.js', 'build', '--logLevel', 'warn'],
     { cwd: ROOT, env: { ...process.env, NODE_ENV: 'production', VITE_API: '' }, stdio: 'pipe' });
 
+  // Making the local database for the first time takes half a minute, once per copy of the code.
   const db = await createTestDb();
-  onTestFinished(() => db.drop());
+  cleanups.push(() => db.drop());
   const url = new URL(await startDb());
   url.pathname = `/${db.admin.options.database}`;
 
   const app = spawn(process.execPath, ['src/main.ts'],
     { cwd: ROOT, env: { PORT: '0', ...process.env, HOST: '127.0.0.1', DATABASE_URL_ADMIN: url.href, DATABASE_URL: undefined } });
   const gone = once(app, 'exit');
-  onTestFinished(async () => { app.kill(); await gone; });
-  let said = '';
-  onTestFailed(() => console.error('errors in the server log:', said.split('\n').filter((line) => line.includes('"level":50'))));
-  return new Promise((ready, fail) => {
+  cleanups.push(async () => { app.kill(); await gone; });
+  address = await new Promise<string>((ready, fail) => {
     const hear = (chunk: Buffer) => {
       said += chunk;
-      const address = /^listening on (\S+)/m.exec(said)?.[1];
-      if (address) ready(address);
+      const found = /^listening on (\S+)/m.exec(said)?.[1];
+      if (found) ready(found);
     };
     app.stdout.on('data', hear);
     app.stderr.on('data', hear);
     void gone.then(() => fail(new Error(`the server stopped before it was listening:\n${said}`)));
   });
-}
 
-// Making the local database for the first time takes half a minute, once per copy of the code. Not part of the walk.
-beforeAll(async () => { await startDb(); });
+  browser = await chromium.launch({ channel: process.platform === 'win32' ? 'msedge' : 'chrome' });
+  cleanups.push(() => browser.close());
+}, 240_000);
 
-// The time limit is part of what is promised: the walk, with everything it starts, stays under a minute.
+// Last in, first out, and every one runs even if an earlier one throws.
+afterAll(async () => { for (const undo of cleanups.reverse()) await Promise.resolve(undo()).catch(() => {}); });
+
+// The time limit is part of what is promised: the walk itself stays under a minute.
 test('a visitor takes the customer live, breaks the connection, puts it right and replays the incident', { timeout: 60_000 }, async () => {
-  const address = await startApp();
-  const browser = await chromium.launch({ channel: process.platform === 'win32' ? 'msedge' : 'chrome' });
-  onTestFinished(() => browser.close());
+  onTestFailed(() => console.error('errors in the server log:', said.split('\n').filter((line) => line.includes('"level":50'))));
   const page = await browser.newPage();
-  page.setDefaultTimeout(30_000);
+  // A step waits at most 30 seconds, and never past 57 of the walk's 60: so a step that never comes fails with its own
+  // name (the button, the line) and not with the limit of the whole test. Playwright fixes a wait's limit when it
+  // starts, so the limit is renewed twice a second.
+  const started = Date.now();
+  const left = () => Math.max(1_000, Math.min(30_000, 57_000 - (Date.now() - started)));
+  page.setDefaultTimeout(left());
+  const renew = setInterval(() => page.setDefaultTimeout(left()), 500);
+  onTestFinished(() => clearInterval(renew));
+  // What the visitor was looking at when it stopped, next to the step the error names.
+  onTestFailed(async () => console.error('the page when it stopped:', page.url(), await page.locator('main').innerText().catch(String)));
   const broken: string[] = [];
   page.on('pageerror', (e) => broken.push(e.message));
 
@@ -117,8 +131,16 @@ test('a visitor takes the customer live, breaks the connection, puts it right an
   await incident.locator('.mark', { hasText: /^Resolved$/ }).waitFor();
   await incident.getByText("The customer's setup (HubSpot)").waitFor();
   await incident.getByText('Affected records (1)').waitFor();
+  // What a replay does cannot be read on the page (the record is in sync already), but HubSpot hears from it:
+  // the Connections card's "last event" is that call, and it moves only if the replay queued something.
+  const lastHubspotCall = async () => {
+    const cards = await (await page.request.get(new URL('/api/connections', address).href)).json() as { provider: string; lastEventAt: string | null }[];
+    return cards.find((c) => c.provider === 'hubspot')?.lastEventAt;
+  };
+  const before = await lastHubspotCall();
   await press('Replay affected records');
   await incident.getByText('Replayed: 1 record queued again.').waitFor();
+  await expect.poll(lastHubspotCall, { timeout: left(), message: 'the replay queued nothing: HubSpot was not called again' }).not.toBe(before);
   await open('Break it');
   await see(/Incident replayed: 1 record queued again/);
   await customer('Late Example').getByText('In sync').waitFor();
