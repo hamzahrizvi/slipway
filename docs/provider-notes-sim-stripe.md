@@ -12,7 +12,7 @@ is not checked, only the path.
 |---|---|
 | `GET /v1/account` | `{id: "acct_..", object: "account"}` |
 | `GET /v1/customers/:id` | the customer; a deleted one is 200 `{id, object: "customer", deleted: true}`; unknown is 404 `resource_missing` |
-| `GET /v1/customers?limit=&starting_after=` | list, newest first, deleted customers left out |
+| `GET /v1/customers?email=&limit=&starting_after=` | list, newest first, deleted customers left out; `email` matches exactly, upper and lower case included, as Stripe documents it |
 | `GET /v1/payment_intents/:id`, `GET /v1/charges/:id` | the object, or 404 `resource_missing` |
 | `GET /v1/events?limit=&starting_after=&created[gte]=&types[]=` | list, newest first |
 | `POST /v1/webhook_endpoints` (form body) | the endpoint with its `secret` |
