@@ -1,0 +1,38 @@
+# Changelog
+
+Versions follow [semantic versioning](https://semver.org). Until 1.0.0 anything may change between minor versions. A new
+minor version is made when a piece of the [roadmap](ROADMAP.md) is finished.
+
+## Unreleased
+
+## 0.1.0 - 2026-12-26
+
+The first public version. Everything runs against simulated Stripe and HubSpot accounts.
+
+### Sync
+- Stripe customers become HubSpot contacts, and payments become deals linked to them. Refunds and deletions follow.
+- Two Stripe customers with one email share one HubSpot contact.
+- A change that fails five times is given up on, named in an incident, and can be replayed.
+- A sweep finds events whose webhook never arrived.
+- A worker that stops during an outage does not hold up its customer.
+
+### Diagnosis
+- Ten kinds of fault are recognised. An incident says the cause, whose side it is on, what to do and which records it
+  touched.
+- A wrong signing secret raises an incident; a stranger's message to the webhook address does not.
+
+### Going live
+- Eight gates, checked by code, with the evidence kept.
+- Mapping document, test report and runbook, written from the database when they are opened.
+
+### Demo
+- Every visitor gets an invented company of their own, deleted after an hour.
+- Ten faults to switch on, with a list of each cause and its effect.
+
+### Checks
+- A seeded score of faults, and random stories with up to two faults at once and workers stopped anywhere in a job.
+- A test that customers cannot see each other, on every table.
+- A walk through the whole demo in a real browser.
+
+### Hosting
+- Dockerfile, GitHub workflows, and Terraform for AWS. The Terraform is tested without an account and was never applied.

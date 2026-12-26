@@ -1,11 +1,15 @@
 {
   "name": "slipway",
+  "version": "0.1.0",
+  "description": "Takes a company's Stripe to HubSpot connection live, and keeps it healthy.",
+  "license": "MIT",
   "private": true,
   "type": "module",
   "engines": {
     "node": ">=24"
   },
   "scripts": {
+    "start": "node src/main.ts",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:browser": "vitest run tests/browser",

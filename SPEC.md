@@ -1,6 +1,6 @@
 # Slipway: technical contract
 
-`PLAN.md` says what is being built and why. This file says how the parts fit. Shared types are in
+`ROADMAP.md` says what is being built. This file says how the parts fit. Shared types are in
 `src/core/types.ts`.
 
 ## One paragraph
