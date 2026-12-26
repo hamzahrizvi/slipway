@@ -40,6 +40,6 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run typecheck
-      - run: npm test
+      - run: npm test # tests/browser is in it: the demo walked in the Chrome that GitHub's runners come with
       - run: npx vitest run --root web # the web tests; the root vitest config only looks in tests/
       - run: npx vite build
