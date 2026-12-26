@@ -123,3 +123,29 @@ it('a tenant cannot replay the incident of another', async () => {
   expect(await mine.engine.replay(mine.tenantId, i!.id)).toBeNull();
   expect(await db.admin`select 1 from jobs`).toHaveLength(0);
 }, 60_000);
+
+it('a worker leaves the jobs, stuck jobs and evidence of a customer it does not serve alone', async () => {
+  const clock = createManualClock();
+  const gone = await createWorld({ sql: db.sql, clock, seed: 12 }); // from here on nobody steps this one
+  const add = (kind: string, objectKey: string, bypassHold = false) =>
+    withTenant(db.sql, gone.tenantId, (tx) => enqueue(tx, { tenantId: gone.tenantId, kind, objectKey, bypassHold }, clock.now()));
+  await add('customer', 'cus_stuck');
+  await db.admin`update jobs set state = 'running', attempts = 1, locked_by = 'gone', locked_at = ${clock.now()}`;
+  await add('customer', 'cus_left');
+  await add('probe', 'hubspot', true);
+  await gone.engine.receiveWebhook(gone.tenantId, 'stripe', { method: 'POST', url: 'https://slipway.test/webhooks/stripe', headers: {}, body: '{}' });
+  const left = () => db.admin`
+    select object_key, state, attempts, locked_by, run_at, last_error from jobs where tenant_id = ${gone.tenantId} order by object_key`;
+  const before = [...(await left())];
+
+  const w = await createWorld({ sql: db.sql, clock, seed: 13 });
+  expect(await w.step()).toBe(false); // nothing of its own to do
+  w.faults.inject('worker_crash');
+  expect(await w.step()).toBe(false); // the worker that crashes takes only its own customer's jobs too
+  w.stripe.admin.createCustomer({ email: 'here@example.test', name: 'Still Here' });
+  await w.settle();
+  expect(checkWorld(w)).toEqual({ lost: [], duplicated: [], mismatched: [] });
+  expect([...(await left())]).toEqual(before);
+  expect((await db.admin`select tenant_id, cause from incidents`).map((r) => [r.tenant_id, r.cause])).toEqual([[w.tenantId, 'WORKER_CRASH']]);
+  expect(await db.admin`select 1 from inbox_events where tenant_id = ${gone.tenantId} and not diagnosed`).toHaveLength(1);
+}, 60_000);

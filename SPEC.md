@@ -41,7 +41,8 @@ Postgres. Migrations are plain `.sql` files in `migrations/`, applied in name or
 Two roles: `slipway_app` (the product; row-level security applies; no access to schema `lab`) and
 `slipway_lab` (simulators, fault injection, scoring). Every product table has `tenant_id uuid not null` and a
 policy `tenant_id = current_setting('app.tenant_id', true)::uuid`, with a second policy letting the system
-context (`current_setting('app.system', true) = 'on'`) see all rows so the worker can claim across tenants.
+context (`current_setting('app.system', true) = 'on'`) see all rows. Row-level security does not narrow
+a worker down to its customers; the claim does (see Queue rules).
 
 | Table | Purpose | Key points |
 |---|---|---|
@@ -63,13 +64,17 @@ context (`current_setting('app.system', true) = 'on'`) see all rows so the worke
   job and takes the earlier `run_at`. Events are hints; the handler reads the truth from the provider.
 - **One object at a time:** a `ready` job is not claimable while another job with the same `object_key` is
   `running`.
+- **Who may claim what:** a worker is set up with the customers it serves (`createSyncEngine(deps, tenants)`) and
+  claims, takes back and diagnoses for those only. The job of any other customer, a probe included, stays as it is and
+  uses no attempt: this worker has neither its credentials nor its way to the providers. In the demo every visitor has
+  a worker of its own. Jobs of a customer whose worker is gone wait in the table; nobody else reads or runs them.
 - **Claim:** `FOR UPDATE SKIP LOCKED`, oldest `run_at` first, skipping jobs whose connection is paused or
   whose `not_before` is in the future. Held jobs do not use up attempts.
 - **Go-live:** no job of a tenant is claimed, not even a probe, until `tenants.live_at` is set. Webhooks are
   stored and jobs queued meanwhile.
 - **Failure:** backoff with jitter, capped; after the last attempt the job is `dead` with its last error.
-- **Lease:** a `running` job whose `locked_at` is older than the lease goes back to `ready`. Handlers are
-  therefore idempotent.
+- **Lease:** a `running` job whose `locked_at` is older than the lease goes back to `ready`, put there by a worker that
+  serves its customer. Handlers are therefore idempotent.
 - The current time is always passed in from the `Clock`, never `now()` in SQL.
 
 ## Sync rules
@@ -125,8 +130,8 @@ rhythm (a sweep and a tick every five seconds). After each fault everything must
 the product must have named the right cause, side and provider with no incident of another cause. `--world <seed>`
 plays one world again. `npm run score:nightly` injects 500 and records the run in `score/history`.
 
-What it does not cover: two faults at once, values cleared in Stripe, and an email changed to one that another
-contact already has.
+What it does not cover: two faults at once on one customer, values cleared in Stripe, and an email changed to one
+that another contact already has. Several customers side by side are covered by `tests/scenarios/two-visitors.test.ts`.
 
 ## Fault to cause
 

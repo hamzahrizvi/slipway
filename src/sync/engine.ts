@@ -315,7 +315,8 @@ export function createHandlers(deps: EngineDeps) {
   return { activeDoc, linkOf, dealProps, syncCustomer, syncPayment };
 }
 
-export function createSyncEngine(deps: EngineDeps): SyncEngine {
+/** `tenants` are the customers this engine serves: it runs and takes back their jobs and reads their evidence, nobody else's. */
+export function createSyncEngine(deps: EngineDeps, tenants: TenantId[]): SyncEngine {
   const { sql, clock } = deps;
   const rand = deps.rand ?? Math.random;
   const { syncCustomer, syncPayment } = createHandlers(deps);
@@ -420,7 +421,7 @@ export function createSyncEngine(deps: EngineDeps): SyncEngine {
     },
 
     async runOnce(workerId) {
-      const job = await claim(sql, workerId, clock.now());
+      const job = await claim(sql, tenants, workerId, clock.now());
       if (!job) return false;
       try {
         const c = await clientsFor(deps, job.tenantId, job.id);
@@ -478,15 +479,15 @@ export function createSyncEngine(deps: EngineDeps): SyncEngine {
 
     async tick() {
       const now = clock.now();
-      const reaped = await reapExpired(sql, now, LEASE_MS);
+      const reaped = await reapExpired(sql, tenants, now, LEASE_MS);
       await withSystem(sql, async (tx) => {
         const crashed = reaped.length
           ? await tx<{ id: string; tenant_id: string; object_key: string }[]>`select id, tenant_id, object_key from jobs where id = any(${reaped}::uuid[])`
           : [];
-        const tenants = await tx<{ id: string }[]>`select id from tenants`;
+        const served = await tx<{ id: string }[]>`select id from tenants where id = any(${tenants}::uuid[])`;
         const paused = await tx<{ tenant_id: string; provider: Provider }[]>`
-          select tenant_id, provider from connections where status = 'paused_outage'`;
-        for (const { id } of tenants) {
+          select tenant_id, provider from connections where tenant_id = any(${tenants}::uuid[]) and status = 'paused_outage'`;
+        for (const { id } of served) {
           const unread = await tx<(Attempt & { id: string; record: string | null })[]>`
             select a.id, a.provider, a.route, a.status, a.error_class as "errorClass", a.code, a.latency_ms as "latencyMs", a.at,
               case when j.kind in ('customer', 'payment') then j.object_key end as record

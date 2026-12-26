@@ -45,11 +45,13 @@ export async function enqueue(tx: Tx, job: EnqueueInput, now: Date): Promise<str
 }
 
 /**
- * Takes the oldest due job, across tenants, and marks it running. Skipped: an object that already has a
- * running job, every job of a tenant that is not live yet, and every job of a tenant with a connection that
- * is not active or whose not_before is still ahead (unless the job bypasses the hold). A skipped job is not touched, so it uses no attempt.
+ * Takes the oldest due job of the tenants this worker serves and marks it running. Another tenant's job is
+ * never touched, a probe included: only its own worker holds its credentials and its way to the providers.
+ * Skipped: an object that already has a running job, every job of a tenant that is not live yet, and every job
+ * of a tenant with a connection that is not active or whose not_before is still ahead (unless the job bypasses
+ * the hold). A skipped job is not touched, so it uses no attempt.
  */
-export function claim(sql: Sql, workerId: string, now: Date): Promise<Job | null> {
+export function claim(sql: Sql, tenants: TenantId[], workerId: string, now: Date): Promise<Job | null> {
   return withSystem(sql, async (tx) => {
     // ponytail: one claim at a time, system-wide. Without it two workers could each take a different
     // kind of job for the same object in the same instant. Per-object locks if claiming ever shows up
@@ -59,7 +61,7 @@ export function claim(sql: Sql, workerId: string, now: Date): Promise<Job | null
       update jobs set state = 'running', locked_by = ${workerId}, locked_at = ${now}, attempts = attempts + 1
       where id = (
         select j.id from jobs j
-        where j.state = 'ready' and j.run_at <= ${now}
+        where j.tenant_id = any(${tenants}::uuid[]) and j.state = 'ready' and j.run_at <= ${now}
           and exists (select 1 from tenants t where t.id = j.tenant_id and t.live_at is not null)
           and not exists (
             select 1 from jobs r
@@ -135,16 +137,16 @@ export function fail(
 export const LEASE_EXPIRED_LAST = `lease expired on the last attempt (${MAX_ATTEMPTS} of ${MAX_ATTEMPTS}): the worker died or hung`;
 
 /**
- * Takes back running jobs whose worker stopped: locked longer ago than the lease. They go back to ready,
- * due now, or end as dead when that run was the last attempt (a job that kills its worker every time
- * must not come back for ever). Returns their ids (evidence of a crashed worker).
+ * Takes back these tenants' running jobs whose worker stopped: locked longer ago than the lease. They go back
+ * to ready, due now, or end as dead when that run was the last attempt (a job that kills its worker every
+ * time must not come back for ever). Returns their ids (evidence of a crashed worker).
  */
-export function reapExpired(sql: Sql, now: Date, leaseMs: number): Promise<string[]> {
+export function reapExpired(sql: Sql, tenants: TenantId[], now: Date, leaseMs: number): Promise<string[]> {
   return withSystem(sql, async (tx) => {
     const cutoff = new Date(now.getTime() - leaseMs);
     const stuck = await tx<{ id: string; spent: boolean }[]>`
       select id, attempts >= ${MAX_ATTEMPTS} as spent from jobs
-      where state = 'running' and locked_at < ${cutoff} for update skip locked`;
+      where tenant_id = any(${tenants}::uuid[]) and state = 'running' and locked_at < ${cutoff} for update skip locked`;
     const ids = stuck.map((r) => r.id);
     if (!ids.length) return ids;
     const retry = stuck.filter((r) => !r.spent).map((r) => r.id); // a job going dead leaves its ready twin alone
