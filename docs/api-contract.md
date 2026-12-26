@@ -105,6 +105,9 @@ interface NightlyRun {
 - A one-off fault (duplicate, out of order, dropped, timeout after success, worker crash) leaves `activeFaults`
   once it has hit a record. A lasting one stays until it is cleared, or for `bad_signature` and `auth_expired`
   until the provider is reconnected.
+- A customer added through `POST /api/lab/customers` is created and then updated at once (a tag HubSpot does not get),
+  as a sign-up that saves in two steps: `out_of_order` needs two events about one record. A payment taken through
+  `POST /api/lab/payments` gets the description `Order <number>`, which is the deal's name.
 - `feed` entries are full sentences. The UI adds nothing to them but the time and the kind.
 - Sign-off is refused without a name.
 
