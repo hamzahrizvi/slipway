@@ -30,7 +30,7 @@ function stubWorld(tenantId: string) {
   return { world, inject, customers };
 }
 
-function setup(opts: { maxSandboxes?: number; sandboxTtlMs?: number } = {}) {
+function setup(opts: { maxSandboxes?: number; sandboxTtlMs?: number; trustProxy?: boolean } = {}) {
   let now = Date.UTC(2031, 0, 1);
   const clock: Clock = { now: () => new Date(now), sleep: async () => {} };
   const made: ReturnType<typeof stubWorld>[] = [];
@@ -151,6 +151,18 @@ describe('routes', () => {
     expect((await app.inject({ url: '/api/lab', headers: { cookie } })).statusCode).toBe(200); // reads are not limited
     advance(10_000);
     expect((await post()).statusCode).toBe(200);
+  });
+
+  it('behind a gateway counts each visitor alone, by the address the gateway gives; without one that header means nothing', async () => {
+    const post = (app: ReturnType<typeof setup>['app'], headers: Record<string, string>) =>
+      app.inject({ method: 'POST', url: '/api/lab/faults/rate_limit', headers }).then((r) => r.statusCode);
+    const behind = setup({ trustProxy: true }).app;
+    for (let i = 0; i < 30; i++) await post(behind, { 'x-visitor-address': '192.0.2.1' });
+    expect(await post(behind, { 'x-visitor-address': '192.0.2.1', 'x-forwarded-for': '198.51.100.9' })).toBe(429); // X-Forwarded-For can be forged
+    expect(await post(behind, { 'x-visitor-address': '192.0.2.2' })).toBe(401); // counted alone: past the limit, and asked for a sandbox
+    const alone = setup().app;
+    for (let i = 0; i < 30; i++) await post(alone, { 'x-visitor-address': `192.0.2.${i}` });
+    expect(await post(alone, { 'x-visitor-address': '192.0.2.99' })).toBe(429);
   });
 
   it('answers a failure with one sentence and no stack trace, and refuses an oversized body', async () => {

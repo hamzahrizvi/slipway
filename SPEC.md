@@ -20,7 +20,7 @@ events whose webhook never arrived.
 | `src/db` | product | Postgres start-up for dev and tests, migrations runner, tenant-scoped transactions |
 | `src/queue` | product | Job table access: enqueue (coalescing), claim, complete, fail with backoff, lease reaper |
 | `src/providers` | product | Stripe and HubSpot clients over a `Transport`, webhook signature checks, error classification |
-| `src/mapping` | product | Apply and validate a `MappingDoc` |
+| `src/mapping` | product | Apply and validate a `MappingDoc`; `reconcile`, the two-way write rule |
 | `src/diagnosis` | product | `diagnose(evidence)`: coded rules from evidence to findings |
 | `src/sync` | product | Receiver, job handlers, sweep, connection health (built after the above) |
 | `src/golive` | product | The eight go-live gates, checked by code, and the three hand-over documents |
@@ -43,6 +43,9 @@ Two roles: `slipway_app` (the product; row-level security applies; no access to 
 policy `tenant_id = current_setting('app.tenant_id', true)::uuid`, with a second policy letting the system
 context (`current_setting('app.system', true) = 'on'`) see all rows. Row-level security does not narrow
 a worker down to its customers; the claim does (see Queue rules).
+
+Migration 001 gives both roles a fixed password for developer machines. Online `APP_DB_PASSWORD` is set, made by Terraform:
+every start gives `slipway_app` that password and leaves `slipway_lab` without one, so neither fixed password works there.
 
 | Table | Purpose | Key points |
 |---|---|---|
@@ -99,6 +102,31 @@ expired", whether it failed or read a customer with no rows left. When a server 
 
 - The sweep leaves an event alone for 30 seconds, because its webhook may still be on the way, and never looks
   further back than the moment the customer connected.
+
+## Two-way rules
+
+`reconcile(settings, base, stripe, hubspot, policy)` in `src/mapping/reconcile.ts` is a plain function: no network, no
+database. Each field has a setting (`stripe` owns it, `hubspot` owns it, or `both` may change it); the customer has one
+policy (`stripe_wins`, `hubspot_wins`, `ask`). `base` is what both sides held at the last sync. A side that still holds
+`base` is unchanged, so our own write coming back is no change. `''` is an empty value. Nothing uses the function yet.
+
+| Setting | `base` | Stripe / HubSpot against `base` | Write | Remember |
+|---|---|---|---|---|
+| any | none | Stripe has a value | Stripe's value to HubSpot | Stripe's value |
+| any | none | Stripe is empty, HubSpot has a value | nothing (nothing is ever written to Stripe now) | nothing |
+| any | none | both are empty | nothing | the empty value, so a value filled in later counts as a change |
+| `stripe` | set | any | Stripe's value to HubSpot, if HubSpot differs (a change on HubSpot is put back) | Stripe's value |
+| `hubspot` | set | any | HubSpot's value to Stripe, if Stripe differs (a change on Stripe is put back) | HubSpot's value |
+| `both` | set | neither changed | nothing | `base` |
+| `both` | set | only Stripe changed | Stripe's value to HubSpot, emptying included | Stripe's value |
+| `both` | set | only HubSpot changed | HubSpot's value to Stripe, emptying included | HubSpot's value |
+| `both` | set | both changed to the same value | nothing | that value |
+| `both` | set | both changed to different values, `stripe_wins` | Stripe's value to HubSpot | Stripe's value |
+| `both` | set | both changed to different values, `hubspot_wins` | HubSpot's value to Stripe | HubSpot's value |
+| `both` | set | both changed to different values, `ask` | nothing; the field is returned with both values | `base` (it clashes again until a person decides) |
+
+Fields are decided one by one: a field waiting for a person does not hold back the others. Doing what the answer says
+and asking again gives nothing to write, except for fields that wait for a person.
 
 ## Customers with one email
 

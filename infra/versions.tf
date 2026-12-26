@@ -1,4 +1,4 @@
-# NOT VALIDATED OR APPLIED YET. See README.md.
+# Checked by Terraform, not applied yet. See README.md.
 terraform {
   # 1.10 brought the S3 lockfile, 1.11 the write-only attributes used for the database password.
   required_version = ">= 1.11"

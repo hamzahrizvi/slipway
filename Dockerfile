@@ -1,4 +1,5 @@
-# Not built yet: this machine has no Docker. The image is built in GitHub Actions (deploy.yml).
+# Checked (tests/infra, and "docker build --check" in ci.yml) but not built yet: the owner's PC has no Docker.
+# The image is built in GitHub Actions (deploy.yml).
 FROM node:24-slim
 
 WORKDIR /app

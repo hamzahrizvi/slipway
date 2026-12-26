@@ -1,9 +1,9 @@
 # Slipway hosting (Terraform, AWS eu-west-2)
 
-> **Not validated or applied yet.** These files were written on a machine with no Terraform, no Docker and
-> no AWS account. Nothing here has been through `terraform validate`, `terraform plan` or a real apply, the
-> Dockerfile has never been built, and the workflows have never run. Expect to fix things on the first run.
-> The likeliest places are listed under "Check first" at the bottom.
+> **Checked, not applied yet.** `terraform validate` accepts these files, `terraform test` passes on a make-believe
+> AWS, and the workflows and the Dockerfile pass a checker. None of it has met a real AWS account: no real
+> `terraform plan` or apply, no built image, no workflow run. Expect to fix things on the first run. The
+> likeliest places are listed under "Check first" at the bottom.
 
 ## What gets built
 
@@ -20,31 +20,38 @@ only from the task.
 | `versions.tf` | Terraform and provider versions, the S3 state backend with its lockfile, the AWS provider |
 | `variables.tf` | Everything account-specific (repository, alert email, state bucket) and the few settings |
 | `network.tf` | VPC, two public and two private subnets, internet gateway, the three security groups |
-| `database.tf` | RDS Postgres `db.t4g.micro`, encrypted, private; its connection URL in Parameter Store |
+| `database.tf` | RDS Postgres `db.t4g.micro`, encrypted, private; its connection URL and the product's password in Parameter Store |
 | `service.tf` | ECR repository, log group (14 days), ECS cluster, task and service, Cloud Map, API Gateway and VPC link |
 | `deploy.tf` | GitHub OIDC provider, the plan role and the deploy role, the budget with alerts at 25 and 40 USD |
 | `outputs.tf` | The public address and the values GitHub needs |
+| `hosting.tftest.hcl` | `terraform test`: what the hosting must do, checked without an account |
+| `.terraform.lock.hcl` | The exact provider versions, for Windows and for the Linux runner |
 | `.gitignore` | Keeps `terraform.tfvars` and saved plans out of git |
 | `../Dockerfile`, `../.dockerignore` | The image: `node:24-slim`, `npm ci`, `vite build`, runs `node src/main.ts` as user `node` |
-| `../.github/workflows/ci.yml` | Every push and pull request: type-check, tests against a Postgres container, web build |
+| `../.github/workflows/ci.yml` | Every push and pull request: type-check, tests against a Postgres container, web build, and the checks of the hosting files |
 | `../.github/workflows/nightly.yml` | Nightly `npm run score:nightly`, once that script exists; keeps its output as an artifact |
-| `../.github/workflows/deploy.yml` | Manual deploy: build and push the image, plan, then apply after an approval |
+| `../.github/workflows/deploy.yml` | Manual deploy: check that GitHub waits for an approval, build and push the image, plan, then apply after it |
 
 ## Secrets
 
 - The database password is generated during apply and passed to RDS and, inside the connection URL, to
   Parameter Store (SecureString) through write-only attributes. It is not in the plan, the state or any
   variable. The task receives the URL as `DATABASE_URL_ADMIN` from Parameter Store when it starts.
-- The plan role can read that parameter (it has AWS's `ReadOnlyAccess`). The database cannot be reached
+- That sign-in is the admin's and is used for the migrations only. The product itself signs in as `slipway_app`,
+  with a second password made and kept the same way (`APP_DB_PASSWORD`). Every start of the server gives the
+  role that password and leaves `slipway_lab` without one, so the two passwords written in the first migration
+  do not work here.
+- The plan role can read both parameters (it has AWS's `ReadOnlyAccess`). The database cannot be reached
   from outside the VPC.
-- To change the password, raise the default of `db_password_version` in `variables.tf` by one and apply.
-  Do the same in the same apply whenever the database is replaced, or the two copies will not match.
+- To change both passwords, raise the default of `db_password_version` in `variables.tf` by one and deploy it
+  through the workflow: the server reads them when it starts.
+  Do the same in the same apply whenever the database is replaced, or the copies will not match.
 - GitHub holds no AWS keys. The workflow signs in through OIDC as one of two roles.
 - The state file still lists resource names and addresses. The state bucket is private and encrypted.
 
 ## Bootstrap (one-off)
 
-Needs Terraform 1.11 or later and the AWS CLI (`scoop install terraform aws`), and a terminal signed in to
+Needs Terraform 1.17.3, the version the workflows use, and the AWS CLI (`scoop install terraform aws`), and a terminal signed in to
 the AWS account as an administrator (`aws sts get-caller-identity` shows who you are).
 
 1. Create the state bucket. Bucket names are global, so pick your own.
@@ -69,17 +76,18 @@ the AWS account as an administrator (`aws sts get-caller-identity` shows who you
    If the account already has a GitHub OIDC provider, add `create_github_oidc_provider = false` here and
    also change that default in `variables.tf`, so the workflow agrees with your machine.
 
-3. Initialise, record provider versions for both Windows and the Linux runner, and check the files:
+3. Initialise and check the files:
 
    ```bash
    cd infra
    terraform init -backend-config="bucket=$BUCKET"
-   terraform providers lock -platform=windows_amd64 -platform=linux_amd64
    terraform fmt -check
    terraform validate
+   terraform test
    ```
 
-   Commit `infra/.terraform.lock.hcl`.
+   After raising a provider version, run
+   `terraform providers lock -platform=windows_amd64 -platform=linux_amd64` and commit `.terraform.lock.hcl`.
 
 4. First apply, from your machine. It has to be local, because it creates the roles the workflow signs in
    with. Read the plan before applying.
@@ -94,12 +102,22 @@ the AWS account as an administrator (`aws sts get-caller-identity` shows who you
 
 5. In GitHub, under Settings:
    - Environments: create `production`, add yourself as a required reviewer, limit it to the `main` branch.
+     The deploy looks for the reviewer first and stops, with nothing changed, when there is none. On a private
+     repository GitHub offers required reviewers with GitHub Enterprise only, so make the repository public first.
    - Variables (repository): `AWS_PLAN_ROLE_ARN`, `AWS_DEPLOY_ROLE_ARN` and `ECR_REPOSITORY` from
      `terraform output`, and `TF_STATE_BUCKET`.
    - Secrets (repository): `BUDGET_EMAIL`, the same address as in `terraform.tfvars`.
 
 6. Run the deploy workflow on `main` (Actions, deploy, Run workflow). Read the plan in the `plan` job's log,
    then approve the `apply` job.
+
+## What a deploy does to the demo
+
+A deploy stops the old server before it starts the new one, so **the demo is away for that moment**: from the
+stop until the new server has been started, has run its migrations and listens. Expect minutes rather than
+seconds; it has not been measured. Two servers must not run side by side, because a server that starts deletes
+the demo customers it finds, and those would belong to the visitors still on the old one. Visitors who were
+there start a new sandbox afterwards. If the new version does not start, AWS starts the previous one again.
 
 ## Plan, apply, destroy
 
@@ -149,17 +167,16 @@ The budget only sends email; it does not stop anything. Budget figures trail rea
 
 Things most likely to need a fix on the first real run:
 
-1. `terraform validate`: the write-only attributes (`password_wo`, `value_wo`) and the ephemeral
-   `random_password` are recent features, written here from memory.
+1. The write-only attributes (`password_wo`, `value_wo`): Terraform accepts them, but no real password has gone
+   through them yet.
 2. The deploy role's policy in `deploy.tf` was written from memory. A first apply through the workflow may
    stop on a missing permission; the error names the action to add. The role can manage IAM roles named
    `slipway-*`, itself included, so treat it as privileged (see the comment in the file).
 3. API Gateway reaching the task through Cloud Map SRV records: confirm with a request to `api_url` after
    the first deploy.
-4. `src/main.ts` did not exist when this was written. The task gives it `HOST=0.0.0.0`, `PORT=3000` and
-   `DATABASE_URL_ADMIN` (the database's master user over TLS, the name `src/db` already reads; not the
-   `slipway_app` role from the spec). It must listen on `0.0.0.0:3000`. Creating the two database roles
-   and running migrations in the cloud is not covered here.
+4. The visitor's address: the gateway puts it in the header `X-Visitor-Address`, and the server counts the limit
+   on changes by it (`TRUST_PROXY=1`). Confirm it from two networks: reach the limit on one (31 changes in ten
+   seconds) and see that the other still gets through.
 5. `db_engine_version` defaults to 18, while developer machines and CI run Postgres 19. See what RDS offers
    with `aws rds describe-db-engine-versions --engine postgres --query "DBEngineVersions[].EngineVersion"`
    and match them if you can.
