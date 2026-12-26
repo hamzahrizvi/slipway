@@ -35,7 +35,7 @@ resource "aws_cloudwatch_log_group" "app" {
   retention_in_days = 14
 }
 
-# Role ECS uses to start the task: pull the image, write logs, read the database URL.
+# Role ECS uses to start the task: pull the image, write logs, read the database URL and password.
 resource "aws_iam_role" "execution" {
   name = "${var.name}-task-execution"
   assume_role_policy = jsonencode({
@@ -54,14 +54,14 @@ resource "aws_iam_role_policy_attachment" "execution" {
 }
 
 resource "aws_iam_role_policy" "execution_secrets" {
-  name = "read-database-url"
+  name = "read-database-secrets"
   role = aws_iam_role.execution.id
   policy = jsonencode({
     Version = "2012-10-17"
     Statement = [{
       Effect   = "Allow"
       Action   = "ssm:GetParameters"
-      Resource = aws_ssm_parameter.database_url_admin.arn
+      Resource = [aws_ssm_parameter.database_url_admin.arn, aws_ssm_parameter.app_db_password.arn]
     }]
   })
 }
@@ -90,14 +90,16 @@ resource "aws_ecs_task_definition" "app" {
     essential    = true
     portMappings = [{ containerPort = local.app_port, protocol = "tcp" }]
 
-    # src/main.ts did not exist when this was written: if it wants other names, change them here.
+    # The names are the ones src/main.ts reads.
     environment = [
       { name = "NODE_ENV", value = "production" },
       { name = "HOST", value = "0.0.0.0" },
       { name = "PORT", value = tostring(local.app_port) },
+      { name = "TRUST_PROXY", value = "1" }, # take the visitor's address from the gateway, see request_parameters below
     ]
     secrets = [
       { name = "DATABASE_URL_ADMIN", valueFrom = aws_ssm_parameter.database_url_admin.arn },
+      { name = "APP_DB_PASSWORD", valueFrom = aws_ssm_parameter.app_db_password.arn },
     ]
 
     logConfiguration = {
@@ -150,7 +152,13 @@ resource "aws_ecs_service" "app" {
     container_port = local.app_port
   }
 
-  # A bad image stops after a few failed starts and the previous version keeps running.
+  # The old server stops before the new one starts, and there are never two: a starting server deletes the demo
+  # customers it finds, which would be those of the visitors on the old one. The demo is away for that moment.
+  deployment_maximum_percent         = 100
+  deployment_minimum_healthy_percent = 0
+  availability_zone_rebalancing      = "DISABLED" # it moves a task by starting a second one first
+
+  # A bad image is given up after a few failed starts and the previous version is started again.
   deployment_circuit_breaker {
     enable   = true
     rollback = true
@@ -175,6 +183,12 @@ resource "aws_apigatewayv2_integration" "app" {
   connection_type    = "VPC_LINK"
   connection_id      = aws_apigatewayv2_vpc_link.main.id
   integration_uri    = aws_service_discovery_service.app.arn
+
+  # The visitor's address, for the limit on changes. The gateway does not let us set X-Forwarded-For (it is
+  # reserved), so it goes in a header of our own. "overwrite" replaces whatever a visitor put there.
+  request_parameters = {
+    "overwrite:header.x-visitor-address" = "$context.identity.sourceIp"
+  }
 }
 
 resource "aws_apigatewayv2_route" "default" {

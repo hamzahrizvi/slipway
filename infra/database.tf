@@ -1,11 +1,17 @@
-# RDS Postgres in the private subnets, plus its connection URL in Parameter Store.
+# RDS Postgres in the private subnets, plus the admin's connection URL and the product's own password in
+# Parameter Store.
 #
-# The password is generated as an ephemeral value and handed to RDS and to Parameter Store through
-# write-only attributes, so it is never written to the plan or the state. Both are (re)written only when
+# The passwords are generated as ephemeral values and handed to RDS and to Parameter Store through
+# write-only attributes, so they are never written to the plan or the state. All are (re)written only when
 # var.db_password_version changes. If the database is ever replaced, raise that variable in the same
 # apply, or the new database and the stored URL will not match.
 
 ephemeral "random_password" "db" {
+  length  = 32
+  special = false
+}
+
+ephemeral "random_password" "app" {
   length  = 32
   special = false
 }
@@ -51,5 +57,14 @@ resource "aws_ssm_parameter" "database_url_admin" {
   name             = "/${var.name}/database-url-admin"
   type             = "SecureString"
   value_wo         = "postgres://${local.db_user}:${ephemeral.random_password.db.result}@${aws_db_instance.main.address}:5432/${local.db_name}?sslmode=require"
+  value_wo_version = var.db_password_version
+}
+
+# What the product signs in with (role slipway_app). src/main.ts gives the role this password at every start,
+# in place of the one written in the first migration.
+resource "aws_ssm_parameter" "app_db_password" {
+  name             = "/${var.name}/app-db-password"
+  type             = "SecureString"
+  value_wo         = ephemeral.random_password.app.result
   value_wo_version = var.db_password_version
 }
