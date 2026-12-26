@@ -114,8 +114,17 @@ npm run check                  # types and all tests
 npx vitest run --root web      # tests of the web app
 ```
 
-The tests include one that walks the whole demo in a real browser (Edge on Windows, Chrome elsewhere). GitHub runs the
-same checks on every push, and a 500-fault score every night.
+The tests include one that walks the whole demo in a real browser (Edge on Windows, Chrome elsewhere).
+
+## From commit to release
+
+1. **Every commit on `main`** goes through all the tests, the web build and the hosting checks on GitHub.
+2. **Only if they pass** the container image is built, started against an empty database and visited. It is then kept as
+   `ghcr.io/hamzahrizvi/slipway:main`.
+3. **A version tag** goes the same way, and becomes a release with its part of the [changelog](CHANGELOG.md) as text.
+4. **Every night** 500 faults are played.
+
+There is no hosted demo yet, so nothing is deployed.
 
 ## What is where
 
