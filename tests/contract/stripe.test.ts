@@ -101,6 +101,19 @@ describe('stripe client against the simulated Stripe: lists', () => {
     expect(got).toEqual(want);
   });
 
+  it('listCustomers by email gives the live ones with exactly that email, newest first', async () => {
+    const { sim, client, attempts } = setup();
+    const add = (email: string) => sim.admin.createCustomer({ email }).id;
+    const old = add('ada+shop@quillfern.test');
+    add('Ada+Shop@quillfern.test');
+    sim.admin.deleteCustomer(add('ada+shop@quillfern.test'));
+    add('other@quillfern.test');
+    const newer = add('ada+shop@quillfern.test');
+    expect((await client.listCustomers({ email: 'ada+shop@quillfern.test' })).data.map((c) => c.id)).toEqual([newer, old]);
+    expect((await client.listCustomers({ email: 'nobody@quillfern.test' })).data).toEqual([]);
+    expect(attempts[0]!.route).toBe('GET /v1/customers'); // the email stays out of the evidence
+  });
+
   it('pages through events newest first', async () => {
     const { clock, sim, client } = setup();
     for (let i = 0; i < 5; i++) {

@@ -34,6 +34,7 @@ export function createStripeClient(opts: {
     getCharge: (id) => get('/v1/charges/:id', { id }),
     listCustomers: (p = {}) =>
       get('/v1/customers', undefined, [
+        ['email', p.email],
         ['limit', p.limit],
         ['starting_after', p.startingAfter],
       ]),

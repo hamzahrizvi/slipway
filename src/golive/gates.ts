@@ -201,8 +201,13 @@ export function createGoLive(deps: EngineDeps): GoLive {
         }
       };
       const doc = await handlers.activeDoc(tenantId, 'customer_to_contact');
+      /** The contact it shares can wait for the job of the customer that owns it, and before go-live no job runs. So that one is synced here too. */
+      const syncCustomer = async (id: string) => {
+        const at = await handlers.syncCustomer(c, tenantId, id);
+        if (at?.behind) await handlers.syncCustomer(c, tenantId, at.behind);
+      };
       for (const x of s.customers) {
-        await tryOne(x.id, 'customer', 'contacts', () => handlers.syncCustomer(c, tenantId, x.id), async () => applyMapping(doc, x));
+        await tryOne(x.id, 'customer', 'contacts', () => syncCustomer(x.id), async () => applyMapping(doc, x));
       }
       for (const x of s.payments) {
         await tryOne(x.id, 'payment_intent', 'deals', () => handlers.syncPayment(c, tenantId, x.id), () => handlers.dealProps(c, tenantId, x));
