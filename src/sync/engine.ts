@@ -242,15 +242,22 @@ export function createHandlers(deps: EngineDeps) {
   // still end as an EMAIL_CONFLICT. Only the newest 100 customers with the email are looked at.
   async function shareWithChanged(c: Clients, tenantId: TenantId, email: string, on: string | null): Promise<Place | null> {
     const same = (await c.stripe.listCustomers({ email, limit: 100 })).data.map((x) => x.id);
-    const [first] = await withTenant(sql, tenantId, (tx) => tx<{ customer: string; contact: string }[]>`
+    const found = await withTenant(sql, tenantId, (tx) => tx<{ customer: string; contact: string }[]>`
       select stripe_id as customer, hubspot_id as contact from links
       where stripe_type = 'customer' and stripe_id = any(${same}::text[]) and not shared
-        and (${on}::text is null or hubspot_id = ${on}) order by synced_at, stripe_id limit 1`);
-    if (!first) return null;
-    // The email may be there already and only the search behind. Then nothing is left to do for the other customer.
-    const { properties } = await c.hubspot.get('contacts', first.contact, HOLDER);
-    const written = properties.email?.toLowerCase() === email.toLowerCase();
-    return { id: first.contact, shared: true, behind: written ? undefined : first.customer };
+        and (${on}::text is null or hubspot_id = ${on}) order by synced_at, stripe_id`);
+    for (const { customer, contact } of found) {
+      try {
+        const { properties } = await c.hubspot.get('contacts', contact, HOLDER);
+        // The email may be there already and only the search behind. Then nothing is left to do for the other customer.
+        const written = properties.email?.toLowerCase() === email.toLowerCase();
+        return { id: contact, shared: true, behind: written ? undefined : customer };
+      } catch (e) {
+        // Someone removed or merged that contact in HubSpot. There is nothing to share, and the new customer goes on without it.
+        if (!(e instanceof ProviderError) || e.errorClass !== 'not_found') throw e;
+      }
+    }
+    return null;
   }
 
   /** Writes the customer to its contact, and finds that contact first when it has none of its own. */
@@ -287,15 +294,15 @@ export function createHandlers(deps: EngineDeps) {
     }
   }
 
-  /** Resolves the contact id, or null for a deleted customer we never synced. */
-  async function syncCustomer(c: Clients, tenantId: TenantId, id: string): Promise<string | null> {
+  /** Resolves where the customer is now, or null for a deleted customer we never synced. */
+  async function syncCustomer(c: Clients, tenantId: TenantId, id: string): Promise<Place | null> {
     const customer = await c.stripe.getCustomer(id);
     const link = await linkOf(tenantId, 'customer', id);
     if (customer.deleted) {
-      if (!link || link.shared) return link?.id ?? null; // the contact is another customer's: leave it alone
+      if (!link || link.shared) return link ?? null; // the contact is another customer's: leave it alone
       await c.hubspot.update('contacts', link.id, { stripe_customer_deleted: 'true' });
       await withTenant(sql, tenantId, (tx) => wakeOthers(tx, tenantId, link.id, id));
-      return link.id;
+      return link;
     }
     const doc = await activeDoc(tenantId, 'customer_to_contact');
     const at = await place(c, tenantId, customer, link, doc);
@@ -315,7 +322,7 @@ export function createHandlers(deps: EngineDeps) {
           select stripe_id from links where stripe_type = 'payment_intent' and contact_id = ${link.id}`);
       }
     });
-    return at.id;
+    return at;
   }
 
   async function dealProps(c: Clients, tenantId: TenantId, pi: StripePaymentIntent): Promise<Record<string, string>> {
@@ -334,7 +341,7 @@ export function createHandlers(deps: EngineDeps) {
       withTenant(sql, tenantId, (tx) => saveLink(tx, tenantId, 'payment_intent', id, 'deals', { id: dealId, contactId }));
     await save(before);
     if (!pi.customer) return;
-    const contactId = (await linkOf(tenantId, 'customer', pi.customer))?.id ?? (await syncCustomer(c, tenantId, pi.customer));
+    const contactId = (await linkOf(tenantId, 'customer', pi.customer))?.id ?? (await syncCustomer(c, tenantId, pi.customer))?.id;
     if (!contactId) return;
     await c.hubspot.associateDealToContact(dealId, contactId);
     if (before && before !== contactId) await c.hubspot.detachDealFromContact(dealId, before);

@@ -157,6 +157,45 @@ it('a new customer that is synced before the one that changed to its email waits
   expect(checkWorld(w)).toEqual(CLEAN);
 }, 60_000);
 
+it('a contact that is gone from HubSpot does not stop a new customer with that email, nor one that was sharing it', async () => {
+  const first = add('Pat First');
+  const sharing = add('Pat Second');
+  const other = add('Robin Other', 'robin@example.test');
+  const lone = add('Sam First', 'sam@example.test');
+  await w.settle();
+  const id = (cus: string) => contacts().find((c) => c.properties.stripe_customer_id === cus)?.id;
+  // The simulator's only way to remove a contact.
+  w.hubspot.admin.mergeContacts(id(other.id)!, id(first.id)!);
+  w.hubspot.admin.mergeContacts(id(other.id)!, id(lone.id)!);
+  const again = add('Sam Again', 'sam@example.test');
+  const p = pay(again.id);
+  w.stripe.admin.updateCustomer(sharing.id, { name: 'Pat Renamed' });
+  await w.settle();
+  expect(contacts()).toHaveLength(3);
+  expect(contacts().find((c) => c.id === id(again.id))!.properties.email).toBe('sam@example.test');
+  expect(contacts().find((c) => c.id === id(sharing.id))!.properties.email).toBe(EMAIL);
+  expect(contactOf(p.id)).toEqual([id(again.id)]);
+  expect(await deadJobs()).toBe(0);
+  expect(await incidents()).toEqual([]);
+  expect(checkWorld(w)).toEqual(CLEAN);
+}, 60_000);
+
+it('when the contact of one customer with the email is gone, a new one shares the contact of the next that has it', async () => {
+  const first = add('Pat First');
+  const other = add('Robin Other', 'robin@example.test');
+  await w.settle();
+  w.stripe.admin.updateCustomer(other.id, { email: EMAIL });
+  await w.settle();
+  const id = (cus: string) => contacts().find((c) => c.properties.stripe_customer_id === cus)!.id;
+  w.hubspot.admin.mergeContacts(id(other.id), id(first.id));
+  const p = pay(add('Pat Third').id);
+  await w.settle();
+  expect(contacts().map((c) => c.properties)).toMatchObject([{ stripe_customer_id: other.id, email: EMAIL }]);
+  expect(contactOf(p.id)).toEqual([contacts()[0]!.id]);
+  expect(await deadJobs()).toBe(0);
+  expect(await incidents()).toEqual([['EMAIL_CONFLICT', 'resolved']]);
+}, 60_000);
+
 it('syncing a new customer asks Stripe twice at most, however many customers there are', async () => {
   for (let i = 0; i < 120; i++) add(`Pat Number${i}`, `pat${i}@example.test`);
   await w.settle();
