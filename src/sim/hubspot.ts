@@ -290,7 +290,10 @@ export function createHubSpotSim(opts: { clock: Clock; seed: number }): HubSpotS
 
     if ((m = /^GET \/crm\/v3\/objects\/(contacts|deals)\/([^/]+)$/.exec(key))) {
       const type = m[1] as HubSpotObjectType;
-      const o = objects[type].get(m[2]!);
+      const by = query.get('idProperty');
+      if (by && !props[type].some((p) => p.name === by && p.hasUniqueValue)) return invalid(`Property "${by}" cannot be used as idProperty`);
+      const id = decodeURIComponent(m[2]!);
+      const o = by ? [...objects[type].values()].find((x) => x.properties[by] === id) : objects[type].get(id);
       if (!o) return error(404, 'OBJECT_NOT_FOUND', `Object not found. objectId: ${m[2]}`);
       // Only the properties asked for come back, as in the real service.
       return json(200, { ...o, properties: only(type, o, (query.get('properties') ?? '').split(',')) });

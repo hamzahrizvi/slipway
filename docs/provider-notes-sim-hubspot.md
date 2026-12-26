@@ -13,6 +13,7 @@ HubSpot's public documentation, read on 26 December 2026.
 | `GET /crm/v3/properties/{type}` | 200 `{results}` |
 | `POST /crm/v3/properties/{type}` | **201** with the property; 409 if the name exists |
 | `POST /crm/v3/objects/{type}/batch/upsert` | 200 `{status: "COMPLETE", results}` each with `new` |
+| `GET /crm/v3/objects/{type}/{id}` | 200 with the object and the `properties` asked for; 404 if missing. With `idProperty` the id is that unique property's value |
 | `PATCH /crm/v3/objects/{type}/{id}` | 200 with the object; 404 if missing |
 | `POST /crm/v3/objects/{type}/search` | 200 `{total, results}`, and `paging.next.after` while there are more |
 | `PUT /crm/v4/objects/deals/{dealId}/associations/default/contacts/{contactId}` | 200 `{}`; 404 if either is missing |

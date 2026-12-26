@@ -212,8 +212,8 @@ export interface HubSpotClient {
   update(objectType: HubSpotObjectType, id: string, properties: Record<string, string>): Promise<HubSpotObject>;
   /** Only a few default properties come back unless the others are named. */
   search(objectType: HubSpotObjectType, propertyName: string, value: string, properties?: string[]): Promise<HubSpotObject[]>;
-  /** One record by its HubSpot id, with the named properties. */
-  get(objectType: HubSpotObjectType, id: string, properties: string[]): Promise<HubSpotObject>;
+  /** One record by its HubSpot id, or by its value of the unique `idProperty`, with the named properties. */
+  get(objectType: HubSpotObjectType, id: string, properties: string[], idProperty?: string): Promise<HubSpotObject>;
   /** Idempotent. */
   associateDealToContact(dealId: string, contactId: string): Promise<void>;
   /** Idempotent. */
