@@ -115,7 +115,7 @@ interface NightlyRun {
 
 Every call except `POST /api/sandbox` answers `401` without a valid sandbox cookie. `realApi` handles that
 itself: on a `401` it calls `POST /api/sandbox` once and sends the refused call again, which covers both a
-first visit and an expired sandbox.
+first visit and an expired sandbox. A call sent before the sandbox was made and refused after it is only sent again.
 
 A build calls the endpoints above by default. Build or run with the flag `VITE_API=demo` to get the
 in-memory demo in `web/src/api.ts` instead (clearly marked there). The demo invents customers, payments and
