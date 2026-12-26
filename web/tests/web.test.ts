@@ -80,3 +80,24 @@ test('adding a customer does not remount the form (static check: no DOM test env
 test('the Incidents page says that a change given up on shows there (static check: no DOM test environment here)', () => {
   expect(read('web/src/App.tsx')).toContain('A change that still fails after five tries is given up on');
 });
+
+test('an Activity line about an incident is a link that opens it (static check: no DOM test environment here)', () => {
+  expect(read('web/src/App.tsx')).toContain('<a href={`#/incidents/${f.incidentId}`}>{f.text}</a>');
+});
+
+test('in the demo too a rate limit stays on until it is switched off, and its lines link to the incident', async () => {
+  vi.useFakeTimers();
+  const demo = createDemoApi();
+  await demo.injectFault('rate_limit');
+  await demo.editCustomer('cus_1001', { name: 'Ilse New' });
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect((await demo.lab()).activeFaults).toEqual(['rate_limit']);
+  await demo.clearFault('rate_limit');
+  await vi.advanceTimersByTimeAsync(5_000);
+  const { feed, activeFaults, stripe } = await demo.lab();
+  vi.useRealTimers();
+  expect(activeFaults).toEqual([]);
+  expect(stripe.customers[0]!.sync).toBe('in_sync');
+  const [incident] = await demo.incidents();
+  expect(feed.filter((l) => l.incidentId === incident!.id).map((l) => l.kind)).toEqual(['recovery', 'effect']);
+});
