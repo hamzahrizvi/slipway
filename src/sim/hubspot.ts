@@ -1,6 +1,8 @@
 // Simulated HubSpot (lab code). State is in memory; time comes only from the injected clock.
+import { createHash, createHmac } from 'node:crypto';
 import type {
   Clock,
+  HttpRequest,
   HttpResponse,
   HubSpotObject,
   HubSpotObjectType,
@@ -11,6 +13,15 @@ import type {
 
 const WINDOW_MS = 10_000;
 const DEFAULT_LIMIT = 100;
+const MINUTE_MS = 60_000;
+/** Wait before each retry of a webhook delivery. HubSpot documents ten within 24 hours, not when; the times are ours. */
+const RETRY_SCHEDULE_MS = [1 / 6, 1, 5, 15, 60, 120, 240, 300, 300, 360].map((minutes) => minutes * MINUTE_MS);
+/** The most changes in one webhook delivery. */
+const BATCH = 100;
+/** A search gives no more than this many results, however they are paged. */
+const SEARCH_CAP = 10_000;
+/** HubSpot's name for the time a contact last changed. Deals have another one, which nothing here needs yet. */
+const CHANGED = 'lastmodifieddate';
 /** What a search returns when the caller names no properties. */
 const SEARCH_DEFAULTS: Record<HubSpotObjectType, string[]> = {
   contacts: ['email', 'firstname', 'lastname'],
@@ -36,6 +47,18 @@ function prop(
   hasUniqueValue = false,
 ): HubSpotProperty {
   return { name, label, type, fieldType, groupName, hasUniqueValue };
+}
+
+/** changeSource: who made a change. All an app learns about it is that some app's API call did it, not whose. */
+type Source = 'INTEGRATION' | 'CRM_UI';
+
+interface Delivery {
+  id: string;
+  events: object[];
+  dueAt: number; // ms
+  failures: number;
+  /** Handed out by dueDeliveries and not yet reported. Not handed out again until it is. */
+  inFlight: boolean;
 }
 
 // Request bodies come from outside, so they are read defensively.
@@ -73,6 +96,15 @@ export function createHubSpotSim(opts: { clock: Clock; seed: number }): HubSpotS
   let nextId = 101;
   let limit = DEFAULT_LIMIT;
   let serial = 0;
+  const clientSecret = `client-secret-sim-${seed}`;
+  let webhookUrl: string | null = null;
+  /** Changes not yet put in a delivery, oldest first. */
+  const unsent: object[] = [];
+  const deliveries: Delivery[] = [];
+  let deliverySeq = 0;
+  let eventSeq = 0;
+  /** What the listener is subscribed to; the place in the list is the subscription's id. */
+  const subscriptions: string[] = [];
 
   const json = (status: number, body: unknown, headers: Record<string, string> = {}): HttpResponse => ({
     status,
@@ -111,16 +143,64 @@ export function createHubSpotSim(opts: { clock: Clock; seed: number }): HubSpotS
     return null;
   }
 
-  const only = (o: HubSpotObject, names: string[]) =>
-    Object.fromEntries(names.filter((name) => name in o.properties).map((name) => [name, o.properties[name]]));
+  function only(type: HubSpotObjectType, o: HubSpotObject, names: string[]) {
+    const all = type === 'contacts' ? { ...o.properties, [CHANGED]: o.updatedAt } : o.properties;
+    return Object.fromEntries(names.filter((name) => name in all).map((name) => [name, all[name]]));
+  }
 
-  function save(type: HubSpotObjectType, self: HubSpotObject | null, vals: Record<string, string | null>) {
+  function emit(
+    kind: 'creation' | 'propertyChange' | 'merge' | 'deletion',
+    id: string,
+    source: Source,
+    extra: { propertyName?: string; [k: string]: unknown } = {},
+  ) {
+    if (!webhookUrl) return;
+    const subscription = `${kind} ${extra.propertyName ?? ''}`;
+    if (!subscriptions.includes(subscription)) subscriptions.push(subscription);
+    unsent.push({
+      eventId: ++eventSeq,
+      subscriptionId: subscriptions.indexOf(subscription) + 1,
+      portalId: hubId,
+      appId: 1,
+      occurredAt: clock.now().getTime(),
+      subscriptionType: `contact.${kind}`,
+      objectId: Number(id),
+      changeSource: source,
+      ...extra,
+    });
+  }
+
+  function save(type: HubSpotObjectType, self: HubSpotObject | null, vals: Record<string, string | null>, source: Source) {
     const now = clock.now().toISOString();
     const o = self ?? { id: String(nextId++), properties: {}, createdAt: now, updatedAt: now, archived: false };
+    const changed = Object.entries(vals).filter(([name, v]) => (v ?? '') !== (o.properties[name] ?? ''));
     Object.assign(o.properties, vals);
     o.updatedAt = now;
     objects[type].set(o.id, o);
+    if (type === 'contacts') {
+      if (!self) emit('creation', o.id, source);
+      for (const [name, v] of changed) emit('propertyChange', o.id, source, { propertyName: name, propertyValue: v ?? '' });
+    }
     return o;
+  }
+
+  /** Signed as sent now: v3 over the method, the decoded address, the body and the time; v1 over the body alone. */
+  function signed(url: string, events: object[], attemptNumber: number): HttpRequest {
+    const body = JSON.stringify(events.map((e) => ({ ...e, attemptNumber })));
+    const at = String(clock.now().getTime());
+    const decoded = url.replace(/%(3A|2F|3F|40|21|24|27|28|29|2A|2C|3B)/gi, decodeURIComponent);
+    return {
+      method: 'POST',
+      url,
+      headers: {
+        'content-type': 'application/json',
+        'x-hubspot-request-timestamp': at,
+        'x-hubspot-signature-v3': createHmac('sha256', clientSecret).update(`POST${decoded}${body}${at}`).digest('base64'),
+        'x-hubspot-signature-version': 'v1',
+        'x-hubspot-signature': createHash('sha256').update(clientSecret + body).digest('hex'),
+      },
+      body,
+    };
   }
 
   function route(key: string, body: Json, token: { scopes: string[] }, query: URLSearchParams): HttpResponse {
@@ -170,30 +250,50 @@ export function createHubSpotSim(opts: { clock: Clock; seed: number }): HubSpotS
         const existing = [...objects[type].values()].find((o) => o.properties[idProperty] === vals[idProperty]) ?? null;
         const refused = refusal(type, existing, vals); // also covers an idProperty that no longer exists
         if (refused) return refused;
-        results.push({ ...structuredClone(save(type, existing, vals)), new: !existing });
+        results.push({ ...structuredClone(save(type, existing, vals, 'INTEGRATION')), new: !existing });
       }
       return json(200, { status: 'COMPLETE', results });
     }
 
     if ((m = /^POST \/crm\/v3\/objects\/(contacts|deals)\/search$/.exec(key))) {
       const groups = arr(body?.filterGroups).map((g) => arr(g?.filters));
-      // ponytail: EQ is the only operator, and there is no paging. Add operators when a caller needs one.
-      if (groups.flat().some((f) => f?.operator !== 'EQ')) return invalid('Only the EQ operator is supported');
       const type = m[1] as HubSpotObjectType;
+      // ponytail: EQ on any field, GTE and oldest first on a contact's last change. Add others when a caller needs one.
+      const byTime = (f: Json) => type === 'contacts' && f?.propertyName === CHANGED;
+      if (groups.flat().some((f) => f?.operator !== (byTime(f) ? 'GTE' : 'EQ'))) {
+        return invalid(`Only EQ is supported, and only GTE on the ${CHANGED} of contacts`);
+      }
+      if (groups.flat().some((f) => byTime(f) && !/^\d+$/.test(String(f.value)))) {
+        return invalid(`${CHANGED} is compared with a time in milliseconds`);
+      }
+      const sorts = arr(body?.sorts);
+      if (sorts.length > 1 || sorts.some((s) => !byTime(s) || s.direction !== 'ASCENDING')) {
+        return invalid(`Only one sort is supported: ${CHANGED} of contacts, ASCENDING`);
+      }
+      const size = Number(body?.limit ?? 10);
+      const after = Number(body?.after ?? 0);
+      if (!Number.isInteger(size) || size < 1 || size > 200) return invalid('limit must be from 1 to 200');
+      if (!Number.isInteger(after) || after < 0 || after + size > SEARCH_CAP) {
+        return invalid(`after must be a whole number, and paging stops at ${SEARCH_CAP} results`);
+      }
+      const matches = (o: HubSpotObject, f: Json) =>
+        byTime(f) ? Date.parse(o.updatedAt) >= Number(f.value) : o.properties[f.propertyName] === String(f.value);
       const found = [...objects[type].values()].filter(
-        (o) =>
-          !groups.length || groups.some((fs) => fs.every((f) => o.properties[f.propertyName] === String(f.value))),
+        (o) => !groups.length || groups.some((fs) => fs.every((f) => matches(o, f))),
       );
+      if (sorts.length) found.sort((a, b) => Date.parse(a.updatedAt) - Date.parse(b.updatedAt));
       const names = [...SEARCH_DEFAULTS[type], ...arr(body?.properties).map(String)];
-      const results = found.slice(0, Number(body?.limit ?? 10)).map((o) => ({ ...o, properties: only(o, names) }));
-      return json(200, { total: found.length, results });
+      const results = found.slice(after, after + size).map((o) => ({ ...o, properties: only(type, o, names) }));
+      const paging = after + size < found.length ? { paging: { next: { after: String(after + size) } } } : {};
+      return json(200, { total: found.length, results, ...paging });
     }
 
     if ((m = /^GET \/crm\/v3\/objects\/(contacts|deals)\/([^/]+)$/.exec(key))) {
-      const o = objects[m[1] as HubSpotObjectType].get(m[2]!);
+      const type = m[1] as HubSpotObjectType;
+      const o = objects[type].get(m[2]!);
       if (!o) return error(404, 'OBJECT_NOT_FOUND', `Object not found. objectId: ${m[2]}`);
       // Only the properties asked for come back, as in the real service.
-      return json(200, { ...o, properties: only(o, (query.get('properties') ?? '').split(',')) });
+      return json(200, { ...o, properties: only(type, o, (query.get('properties') ?? '').split(',')) });
     }
 
     if ((m = /^PATCH \/crm\/v3\/objects\/(contacts|deals)\/([^/]+)$/.exec(key))) {
@@ -201,7 +301,7 @@ export function createHubSpotSim(opts: { clock: Clock; seed: number }): HubSpotS
       const o = objects[type].get(m[2]!);
       if (!o) return error(404, 'OBJECT_NOT_FOUND', `Object not found. objectId: ${m[2]}`);
       const vals = lowerEmail(type, values(body?.properties));
-      return refusal(type, o, vals) ?? json(200, save(type, o, vals));
+      return refusal(type, o, vals) ?? json(200, save(type, o, vals, 'INTEGRATION'));
     }
 
     if ((m = /^PUT \/crm\/v4\/objects\/deals\/([^/]+)\/associations\/default\/contacts\/([^/]+)$/.exec(key))) {
@@ -266,6 +366,19 @@ export function createHubSpotSim(opts: { clock: Clock; seed: number }): HubSpotS
     return { ...res, headers: { ...res.headers, ...rateHeaders(limit - token.calls.length) } };
   };
 
+  /** The rest is what people do in the CRM itself. */
+  function liveContact(id: string): HubSpotObject {
+    const o = objects.contacts.get(id);
+    if (!o) throw new Error(`No such contact: ${id}`);
+    return o;
+  }
+  function saveByHand(self: HubSpotObject | null, properties: Record<string, string>): HubSpotObject {
+    const vals = lowerEmail('contacts', properties);
+    const refused = refusal('contacts', self, vals);
+    if (refused) throw new Error(JSON.parse(refused.body).message);
+    return structuredClone(save('contacts', self, vals, 'CRM_UI'));
+  }
+
   return {
     handle,
     admin: {
@@ -296,14 +409,54 @@ export function createHubSpotSim(opts: { clock: Clock; seed: number }): HubSpotS
       setRateLimit(maxPer10s) {
         limit = maxPer10s ?? DEFAULT_LIMIT;
       },
-      createContact(properties) {
-        const refused = refusal('contacts', null, lowerEmail('contacts', properties));
-        if (refused) throw new Error(JSON.parse(refused.body).message);
-        return structuredClone(save('contacts', null, lowerEmail('contacts', properties)));
+      createContact: (properties) => saveByHand(null, properties),
+      updateContact: (id, properties) => saveByHand(liveContact(id), properties),
+      deleteContact(id) {
+        liveContact(id);
+        objects.contacts.delete(id);
+        for (let i = associations.length - 1; i >= 0; i--) if (associations[i]!.contactId === id) associations.splice(i, 1);
+        emit('deletion', id, 'CRM_UI');
       },
       mergeContacts(keep, drop) {
+        if (keep === drop) throw new Error(`Contact ${keep} cannot be merged with itself`);
+        const kept = liveContact(keep);
+        liveContact(drop);
         objects.contacts.delete(drop);
         for (const a of associations) if (a.contactId === drop) a.contactId = keep;
+        kept.updatedAt = clock.now().toISOString();
+        emit('merge', keep, 'CRM_UI', { primaryObjectId: Number(keep), mergedObjectIds: [Number(drop)], numberOfPropertiesMoved: 0 });
+      },
+      registerWebhook(url) {
+        webhookUrl = url;
+        return { clientSecret };
+      },
+      dueDeliveries() {
+        const url = webhookUrl;
+        if (!url) return [];
+        const now = clock.now().getTime();
+        while (unsent.length) {
+          deliveries.push({ id: `hsd_${++deliverySeq}`, events: unsent.splice(0, BATCH), dueAt: now, failures: 0, inFlight: false });
+        }
+        return deliveries
+          .filter((d) => !d.inFlight && d.dueAt <= now)
+          .map((d) => {
+            d.inFlight = true;
+            return { deliveryId: d.id, request: signed(url, d.events, d.failures) };
+          });
+      },
+      reportDelivery(deliveryId, result) {
+        const index = deliveries.findIndex((d) => d.id === deliveryId && d.inFlight);
+        const delivery = deliveries[index];
+        if (!delivery) return; // already settled, or never handed out
+        const delivered = typeof result === 'number' && result >= 200 && result < 300;
+        const wait = RETRY_SCHEDULE_MS[delivery.failures];
+        if (delivered || wait === undefined) {
+          deliveries.splice(index, 1); // done, or given up
+          return;
+        }
+        delivery.failures++;
+        delivery.inFlight = false;
+        delivery.dueAt = clock.now().getTime() + wait;
       },
       snapshot() {
         return structuredClone({

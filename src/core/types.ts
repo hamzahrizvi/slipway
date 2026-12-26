@@ -403,8 +403,20 @@ export interface HubSpotSimAdmin {
   setRateLimit(maxPer10s: number | null): void;
   /** Data that was in the CRM before we connected. */
   createContact(properties: Record<string, string>): HubSpotObject;
+  /** A person edited a contact in the CRM. '' empties a field. */
+  updateContact(id: string, properties: Record<string, string>): HubSpotObject;
+  deleteContact(id: string): void;
   /** An admin merged two contacts. The first keeps its values and takes over the other's deals; the other is gone. */
   mergeContacts(keep: string, drop: string): void;
+  /**
+   * Webhooks for contacts go to this address from now on: added, deleted, merged, and an edit of any field. A person sets
+   * this in the app's settings; HubSpot has no call for it. A second address replaces the first. Until then nothing is sent.
+   */
+  registerWebhook(url: string): { clientSecret: string };
+  /** Webhook deliveries due at clock.now(), already signed. One holds several changes. The caller sends each and reports back. */
+  dueDeliveries(): { deliveryId: string; request: HttpRequest }[];
+  /** A non-2xx status or 'failed' makes the same delivery due again later. */
+  reportDelivery(deliveryId: string, result: number | 'failed'): void;
   snapshot(): {
     contacts: HubSpotObject[];
     deals: HubSpotObject[];
