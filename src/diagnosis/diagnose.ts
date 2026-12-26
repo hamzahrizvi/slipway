@@ -5,7 +5,30 @@ const OUTAGE_AT = 3;
 
 const n = (count: number, word: string) => `${count} ${word}${count === 1 ? '' : 's'}`;
 
-/** Coded rules from what the product observed to what went wrong. At most one finding per cause and provider. */
+const REFUSALS: Record<ErrorClass, [Side, string]> = {
+  auth: ['customer_config', 'refused our access'],
+  rate_limit: ['provider', 'turned the call away for exceeding its rate limit'],
+  server: ['provider', 'answered with a server error'],
+  timeout: ['provider', 'did not answer in time'],
+  connection: ['provider', 'could not be reached'],
+  validation: ['customer_config', 'rejected the data as not valid'],
+  not_found: ['customer_config', 'said that something the change needs does not exist'],
+  conflict: ['customer_config', 'said the change clashes with a record that is already there'],
+  unknown: ['provider', 'gave an answer that could not be read'],
+};
+
+/** A job's last error in plain words. A provider's refusal reads "hubspot validation CODE" (ProviderError's message). */
+function lastError(error: string): { side: Side; provider: Provider | null; why: string } {
+  const [, provider, errorClass, code] = /^(stripe|hubspot) (\w+)(?: (\S+))?$/.exec(error) ?? [];
+  if (errorClass && Object.hasOwn(REFUSALS, errorClass)) {
+    const [side, what] = REFUSALS[errorClass as ErrorClass];
+    return { side, provider: provider as Provider, why: `${NAMES[provider as Provider]} ${what}${code ? ` (${code})` : ''}` };
+  }
+  const why = error.startsWith('lease expired') ? 'the worker stopped or hung while working on it' : `Slipway itself failed: ${error}`;
+  return { side: 'platform', provider: null, why };
+}
+
+/** Coded rules from what the product observed to what went wrong. At most one finding per cause and provider, except GAVE_UP: one per record. */
 export function diagnose(evidence: Evidence): Finding[] {
   const findings: Finding[] = [];
   // A rule with no evidence raises nothing, so every rule below just passes what it found.
@@ -91,6 +114,14 @@ export function diagnose(evidence: Evidence): Finding[] {
   add('WORKER_CRASH', 'platform', null, 'incident', crashed,
     `A worker stopped while running ${n(crashed.length, 'job')}.`,
     'Nothing to do: each job returned to the queue when its lease ran out and was run again.');
+
+  // The newest error of each record.
+  for (const g of new Map(evidence.givenUp.map((x) => [x.record, x])).values()) {
+    const { side, provider, why } = lastError(g.error);
+    add('GAVE_UP', side, provider, 'incident', [g],
+      `Slipway gave up on ${g.record} after ${g.attempts} tries; the last error was that ${why.replace(/\.$/, '')}.`,
+      'Put right what the last error says, then replay this incident: the record is read from Stripe as it is at that moment.');
+  }
 
   return findings;
 }

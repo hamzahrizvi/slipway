@@ -30,7 +30,8 @@ export interface EnqueueInput {
 }
 
 /**
- * Adds a job, or keeps the ready job that already exists for this object and takes the earlier run_at.
+ * Adds a job, or keeps the ready job that already exists for this object and takes the earlier run_at. A job
+ * waiting for its next try keeps its own: otherwise a burst of changes would use up every try at once.
  * Runs in the caller's transaction (withTenant or withSystem), so it commits together with whatever
  * caused it, such as the inbox row. Returns the id of the ready job.
  */
@@ -39,7 +40,7 @@ export async function enqueue(tx: Tx, job: EnqueueInput, now: Date): Promise<str
     insert into jobs (tenant_id, kind, object_key, run_at, bypass_hold, created_at)
     values (${job.tenantId}, ${job.kind}, ${job.objectKey}, ${job.runAt ?? now}, ${job.bypassHold ?? false}, ${now})
     on conflict (tenant_id, kind, object_key) where state = 'ready'
-    do update set run_at = least(jobs.run_at, excluded.run_at)
+    do update set run_at = case when jobs.attempts > 0 then jobs.run_at else least(jobs.run_at, excluded.run_at) end
     returning id`;
   return row!.id;
 }

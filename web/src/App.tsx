@@ -411,7 +411,10 @@ function Incidents({ id }: { id: string | undefined }) {
   return (
     <section>
       <h1>Incidents</h1>
-      <p className="lead">What went wrong, whose side it was on, and what was done about it.</p>
+      <p className="lead">
+        What went wrong, whose side it was on, and what was done about it. A change that still fails after five tries is given up on
+        and gets an incident of its own, with the record and the last error: put that right, then replay it.
+      </p>
       <Problem error={error} />
       {data?.length === 0 && <p>No incidents so far.</p>}
       <div className="split">
