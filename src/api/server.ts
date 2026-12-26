@@ -7,8 +7,8 @@ import Fastify from 'fastify';
 import type { FastifyRequest } from 'fastify';
 import fastifyStatic from '@fastify/static';
 import type { Sql } from 'postgres';
-import { FAULT_TRUTH } from '../core/types.ts';
-import type { Clock, FaultId, GateId, World } from '../core/types.ts';
+import { CAUSE_TITLES, FAULTS } from '../core/types.ts';
+import type { Cause, Clock, FaultId, GateId, Provider, World } from '../core/types.ts';
 import { withSystem, withTenant } from '../db/pool.ts';
 
 export interface ServerOptions {
@@ -26,8 +26,16 @@ export interface ServerOptions {
   logger?: boolean;
 }
 
-interface FeedEntry { id: number; at: string; kind: 'action' | 'fault' | 'effect' | 'recovery'; text: string }
-interface Sandbox { world: World; expiresAt: number; feed: FeedEntry[]; feedSeq: number; live: boolean; expired: boolean }
+interface FeedEntry { id: number; at: string; kind: 'action' | 'fault' | 'effect' | 'recovery'; text: string; incidentId: string | null }
+interface Sandbox {
+  world: World; expiresAt: number; feed: FeedEntry[]; feedSeq: number; live: boolean; expired: boolean;
+  /** What Activity has already said, so no line comes twice. */
+  said: Set<string>;
+  /** Records changed on the page and not in HubSpot yet, with the time of the last change. */
+  waiting: Map<string, number>;
+  /** When a fault that raises no incident was last switched on. */
+  since: Map<FaultId, number>;
+}
 
 const COOKIE = 'slipway_session';
 const EXPIRED = 'This sandbox has expired. Start a new one.';
@@ -38,6 +46,25 @@ const NOTES: Record<string, string> = {
   paused_auth: 'The provider refused the stored login. Reconnect to renew it.',
   paused_outage: 'The provider is answering with errors. Calls resume by themselves when a probe succeeds.',
   disconnected: 'Not connected.',
+};
+
+/** The two faults that raise no incident: what Activity says when the inbox has seen one. */
+const NOTED = {
+  duplicate_webhook: `${CAUSE_TITLES.DUPLICATE_DELIVERY}. Stripe sent the same event more than once. Each repeat was recognised by its event id and dropped, so nothing is needed.`,
+  out_of_order: `${CAUSE_TITLES.OUT_OF_ORDER}. An event came after a newer one for the same record. Slipway reads the record itself from Stripe, so the late event changed nothing and nothing is needed.`,
+};
+/** How each kind of incident ends. `them` is the provider it was about. */
+const RECOVERED: Record<Exclude<Cause, 'DUPLICATE_DELIVERY' | 'OUT_OF_ORDER'>, (them: string) => string> = {
+  MISSED_WEBHOOK: (them) => `The missing events were found in ${them}'s own log and handled.`,
+  SIGNATURE_MISMATCH: (them) => `The rejected events were found in ${them}'s own log and handled.`,
+  AUTH_EXPIRED: (them) => `${them} accepts our login again and no change is waiting.`,
+  RATE_LIMITED: (them) => `${them} takes our calls again and no change is waiting.`,
+  PROVIDER_OUTAGE: (them) => `${them} answers again and no change is waiting.`,
+  AMBIGUOUS_TIMEOUT: (them) => `The call to ${them} was made again. Writes are keyed on the Stripe id, so there is no second record.`,
+  SCHEMA_DRIFT: (them) => `${them} has the field again and no change is waiting.`,
+  WORKER_CRASH: () => 'The job went back to the queue and another worker ran it.',
+  EMAIL_CONFLICT: () => 'The email clash is settled.',
+  GAVE_UP: () => 'The record went through after all.',
 };
 
 /** A name split into first and last and joined again loses its extra spaces, so names are compared without them. */
@@ -98,16 +125,17 @@ export function buildServer(opts: ServerOptions) {
     return s;
   };
 
-  const say = (s: Sandbox, kind: FeedEntry['kind'], text: string) => {
-    s.feed.unshift({ id: ++s.feedSeq, at: clock.now().toISOString(), kind, text });
+  /** `at` is when it happened, which may be before the newest line: nobody asks while the visitor is on another page. */
+  const say = (s: Sandbox, kind: FeedEntry['kind'], text: string, incidentId: string | null = null, at = clock.now()) => {
+    s.feed.push({ id: ++s.feedSeq, at: at.toISOString(), kind, text, incidentId });
+    s.feed.sort((a, b) => b.at.localeCompare(a.at) || b.id - a.id);
     s.feed.length = Math.min(s.feed.length, 50);
   };
 
   // ponytail: sync is judged from the two simulators' own records against the default mapping's fields
   // (email, first and last name, amount). A custom mapping needs the links table's synced_hash instead.
-  // The feed holds what this server did (actions, faults); the engine does not report effects or recoveries yet.
   // A customer with the email of another one shares that customer's contact, so it is in sync when the contact is there.
-  const labState = (s: Sandbox) => {
+  const records = (s: Sandbox) => {
     const stripe = s.world.stripe.admin.snapshot();
     const hub = s.world.hubspot.admin.snapshot();
     const contacts = hub.contacts.map((c) => ({
@@ -122,7 +150,7 @@ export function buildServer(opts: ServerOptions) {
       amount: Math.round(Number(d.properties.amount ?? 0) * 100),
       contactId: hub.associations.find((a) => a.dealId === d.id)?.contactId ?? null,
     }));
-    const alive = new Set(stripe.customers.filter((c) => !c.deleted).map((c) => c.id));
+    const alive = new Map(stripe.customers.filter((c) => !c.deleted).map((c) => [c.id, c.name ?? c.id]));
     return {
       stripe: {
         customers: stripe.customers.filter((c) => !c.deleted).map((c) => {
@@ -132,7 +160,9 @@ export function buildServer(opts: ServerOptions) {
           const own = contacts.find((h) => h.stripeCustomerId === c.id);
           const shared = own || !email ? undefined : contacts.find((h) => sameEmail(h) && alive.has(h.stripeCustomerId));
           const match = shared || (own && words(own.name) === words(name) && sameEmail(own));
-          return { id: c.id, name, email, sync: match ? 'in_sync' : 'pending', sharedContactId: shared?.id ?? null };
+          const note = shared && words(shared.name) !== words(name)
+            ? `${alive.get(shared.stripeCustomerId)}'s details stand: the name ${name} was not copied.` : null;
+          return { id: c.id, name, email, sync: match ? 'in_sync' : 'pending', sharedContactId: shared?.id ?? null, note };
         }),
         // A refund shows on the charge. The deal carries what is left, so that is what the two sides are compared on.
         payments: stripe.paymentIntents.map((p) => {
@@ -142,15 +172,72 @@ export function buildServer(opts: ServerOptions) {
         }),
       },
       hubspot: { contacts, deals },
-      live: s.live,
-      activeFaults: [...new Set(s.world.faults.truth().filter((t) => t.endedAt === null).map((t) => t.faultId))],
-      feed: s.feed,
     };
+  };
+
+  const activeFaults = (s: Sandbox) =>
+    [...new Set(s.world.faults.truth().filter((t) => t.endedAt === null).map((t) => t.faultId))];
+
+  /**
+   * Tells Activity what Slipway did since the last look, from Slipway's own tables. Everything after the read is done
+   * without waiting, so two requests at the same moment cannot both say a line.
+   */
+  // ponytail: three small reads for every poll of the page. Let the engine report as it goes if many visitors watch at once.
+  const catchUp = async (s: Sandbox) => {
+    const seen = await withTenant(sql, s.world.tenantId, async (tx) => ({
+      incidents: await tx`select id, cause, provider, summary, detected_at, resolved_at from incidents order by detected_at`,
+      inbox: await tx`
+        select out_of_order, received_at, last_duplicate_at from inbox_events
+        where out_of_order or last_duplicate_at is not null order by received_at`,
+      links: await tx`select stripe_id, hubspot_id, synced_at from links where stripe_id = any(${[...s.waiting.keys()]}::text[])`,
+    }));
+    const once = (key: string, ...line: [kind: FeedEntry['kind'], text: string, incidentId: string | null, at: Date]) => {
+      if (s.said.has(key)) return;
+      s.said.add(key);
+      say(s, ...line);
+    };
+
+    for (const i of seen.incidents) {
+      const cause = i.cause as keyof typeof RECOVERED;
+      once(`noticed ${i.id}`, 'effect', `Slipway noticed: ${CAUSE_TITLES[cause]}. ${i.summary}`, i.id, i.detected_at);
+      if (!i.resolved_at) continue;
+      const them = (i.provider as Provider | null) === 'stripe' ? 'Stripe' : 'HubSpot';
+      once(`resolved ${i.id}`, 'recovery', `Resolved: ${CAUSE_TITLES[cause]}. ${RECOVERED[cause](them)}`, i.id, i.resolved_at);
+    }
+    // These two raise no incident that takes the later ones in, so each is said once for every time it is switched on.
+    for (const fault of ['duplicate_webhook', 'out_of_order'] as const) {
+      const since = s.since.get(fault) ?? 0;
+      const at = seen.inbox.map((e) => (fault === 'duplicate_webhook' ? e.last_duplicate_at : e.out_of_order ? e.received_at : null) as Date | null)
+        .find((t) => t && t.getTime() >= since);
+      if (at) once(`${fault} ${since}`, 'effect', `Slipway noticed: ${NOTED[fault]}`, null, at);
+    }
+
+    if (!seen.links.length) return;
+    // Slipway has worked on the record since the change, and HubSpot now holds what Stripe has.
+    const { stripe, hubspot } = records(s);
+    for (const l of seen.links) {
+      const id = l.stripe_id as string;
+      const at = l.synced_at as Date;
+      if (at.getTime() < (s.waiting.get(id) ?? Infinity)) continue;
+      const customer = stripe.customers.find((c) => c.id === id);
+      if ((customer ?? stripe.payments.find((p) => p.id === id))?.sync !== 'in_sync') continue;
+      s.waiting.delete(id);
+      const contact = `contact ${hubspot.contacts.find((c) => c.id === l.hubspot_id)?.name} (${l.hubspot_id})`;
+      const deal = `deal ${s.world.hubspot.admin.snapshot().deals.find((d) => d.id === l.hubspot_id)?.properties.dealname} (${l.hubspot_id})`;
+      say(s, 'effect', customer?.sharedContactId
+        ? `HubSpot: Stripe customer ${id} shares ${contact}, which has the same email.${customer.note ? ` ${customer.note}` : ''}`
+        : `HubSpot: ${customer ? contact : deal} is up to date with Stripe ${customer ? 'customer' : 'payment'} ${id}.`, null, at);
+    }
+  };
+
+  const labState = async (s: Sandbox) => {
+    await catchUp(s);
+    return { ...records(s), live: s.live, activeFaults: activeFaults(s), feed: s.feed };
   };
 
   const faultId = (req: FastifyRequest): FaultId => {
     const { faultId: id } = req.params as { faultId: string };
-    return Object.hasOwn(FAULT_TRUTH, id) ? (id as FaultId) : refuse(404, 'No such fault.');
+    return Object.hasOwn(FAULTS, id) ? (id as FaultId) : refuse(404, 'No such fault.');
   };
 
   const text = (value: unknown, what: string): string =>
@@ -196,7 +283,10 @@ export function buildServer(opts: ServerOptions) {
     const id = randomUUID();
     const expiresAt = clock.now().getTime() + ttlMs;
     // Reserve the place before the slow part, so a burst of visitors cannot pass the cap together.
-    const s: Sandbox = { world: undefined as never, expiresAt, feed: [], feedSeq: 0, live: false, expired: false };
+    const s: Sandbox = {
+      world: undefined as never, expiresAt, feed: [], feedSeq: 0, live: false, expired: false,
+      said: new Set(), waiting: new Map(), since: new Map(),
+    };
     sandboxes.set(id, s);
     try {
       s.world = await opts.createWorld({
@@ -290,6 +380,7 @@ export function buildServer(opts: ServerOptions) {
     // Saved in two steps, as a sign-up form does. "Events out of order" needs two events about one record to have
     // something to reorder. The tag is not mapped, so HubSpot is the same either way.
     s.world.stripe.admin.updateCustomer(c.id, { metadata: { signup: 'demo' } });
+    s.waiting.set(c.id, clock.now().getTime());
     say(s, 'action', `Stripe: customer ${c.id} added.`);
     return labState(s);
   });
@@ -302,7 +393,13 @@ export function buildServer(opts: ServerOptions) {
     const patch: { name?: string; email?: string } = {};
     if (body.name !== undefined) patch.name = text(body.name, 'A name');
     if (body.email !== undefined) patch.email = text(body.email, 'An email address');
+    await catchUp(s); // an earlier change that has arrived gets its line before this one takes its place
     s.world.stripe.admin.updateCustomer(id, patch);
+    s.waiting.set(id, clock.now().getTime());
+    // Saved in two steps too. Stripe stamps its events in whole seconds, so two updates can only be told apart, and seen
+    // to be out of order, when the second is a second later.
+    void clock.sleep(1_100).then(() => s.world.stripe.admin.updateCustomer(id, { metadata: { edited: 'demo' } }))
+      .catch((err) => app.log.error(err, 'the second step of an edit failed'));
     say(s, 'action', `Stripe: customer ${id} edited.`);
     return labState(s);
   });
@@ -315,6 +412,7 @@ export function buildServer(opts: ServerOptions) {
     // The description becomes the deal's name in HubSpot. The numbers go on from the company's history.
     const description = `Order ${1040 + s.world.stripe.admin.snapshot().paymentIntents.length}`;
     const p = s.world.stripe.admin.createSucceededPayment({ customer: customerId as string, amount, currency: 'eur', description });
+    s.waiting.set(p.id, clock.now().getTime());
     say(s, 'action', `Stripe: payment ${p.id} taken for ${customerId as string}.`);
     return labState(s);
   });
@@ -331,16 +429,22 @@ export function buildServer(opts: ServerOptions) {
   app.post('/api/lab/faults/:faultId', async (req) => {
     const s = visitor(req);
     const id = faultId(req);
-    s.world.faults.inject(id);
-    say(s, 'fault', `Fault switched on: ${id}.`);
+    await catchUp(s);
+    // Two tabs can both press the button. The second press changes nothing, so it is not said.
+    if (!activeFaults(s).includes(id)) {
+      s.world.faults.inject(id);
+      s.since.set(id, clock.now().getTime());
+      say(s, 'fault', `Fault switched on: ${FAULTS[id].title}.`);
+    }
     return labState(s);
   });
 
   app.delete('/api/lab/faults/:faultId', async (req) => {
     const s = visitor(req);
     const id = faultId(req);
+    const wasOn = activeFaults(s).includes(id);
     await s.world.cure(id);
-    say(s, 'action', `Fault switched off: ${id}.`);
+    if (wasOn) say(s, 'action', `Fault switched off: ${FAULTS[id].title}.`);
     return labState(s);
   });
 
@@ -363,7 +467,7 @@ export function buildServer(opts: ServerOptions) {
     const incident = (await incidents(s)).find((i) => i.id === id) ?? refuse(404, 'No such incident.');
     const count = await s.world.engine.replay(s.world.tenantId, incident.id as string);
     if (!count) refuse(409, 'This incident touched no records, so there is nothing to replay.');
-    say(s, 'action', `Incident replayed: ${count} record${count === 1 ? '' : 's'} queued again.`);
+    say(s, 'action', `Incident replayed: ${count} record${count === 1 ? '' : 's'} queued again.`, id);
     return (await incidents(s)).find((i) => i.id === id);
   });
 

@@ -58,7 +58,8 @@ interface Gate {
 interface LabState {
   stripe: {
     // sharedContactId: the contact of another customer with the same email, when this one has none of its own
-    customers: { id: string; name: string; email: string; sync: 'in_sync' | 'pending'; sharedContactId: string | null }[];
+    // note: a full sentence when that contact carries another name: whose details stand, and which name was not copied
+    customers: { id: string; name: string; email: string; sync: 'in_sync' | 'pending'; sharedContactId: string | null; note: string | null }[];
     payments: { id: string; customerId: string; amount: number; currency: string; sync: 'in_sync' | 'pending' }[];
   };
   hubspot: {
@@ -67,7 +68,8 @@ interface LabState {
   };
   activeFaults: FaultId[];
   live: boolean;                // false until go-live passes: changes are stored and wait
-  feed: { id: number; at: string; kind: 'action' | 'fault' | 'effect' | 'recovery'; text: string }[]; // newest first, at most 50
+  // newest first by `at`, at most 50. incidentId: the incident the line is about, when it is about one
+  feed: { id: number; at: string; kind: 'action' | 'fault' | 'effect' | 'recovery'; text: string; incidentId: string | null }[];
 }
 
 interface Incident {
@@ -102,13 +104,20 @@ interface NightlyRun {
 
 - `sync` on a Stripe-side row is the server's own verdict: `in_sync` only when the HubSpot copy matches the
   current Stripe record. The UI pairs rows by `stripeCustomerId` and `stripePaymentId` and does not compare fields.
-- A one-off fault (duplicate, out of order, dropped, timeout after success, worker crash) leaves `activeFaults`
-  once it has hit a record. A lasting one stays until it is cleared, or for `bad_signature` and `auth_expired`
-  until the provider is reconnected.
+- `out_of_order` and `worker_crash` end by themselves: they leave `activeFaults` once they have hit a record. The other
+  eight, `rate_limit` and `provider_down` included, stay on until they are switched off, or for `bad_signature` and
+  `auth_expired` until the provider is reconnected.
+- `schema_drift` is set off by a payment, `out_of_order` by a customer added or edited, the others by any change. The name
+  and text of each fault are `FAULTS` in `src/core/types.ts`.
 - A customer added through `POST /api/lab/customers` is created and then updated at once (a tag HubSpot does not get),
-  as a sign-up that saves in two steps: `out_of_order` needs two events about one record. A payment taken through
+  as a sign-up that saves in two steps: `out_of_order` needs two events about one record. A customer edited through
+  `PATCH /api/lab/customers/:id` is tagged too, a second later, because Stripe's event times are whole seconds. A payment taken through
   `POST /api/lab/payments` gets the description `Order <number>`, which is the deal's name.
-- `feed` entries are full sentences. The UI adds nothing to them but the time and the kind.
+- `feed` entries are full sentences. The UI adds nothing to them but the time and the kind, and makes an entry with an
+  `incidentId` a link to that incident.
+- Besides what the visitor did, `feed` says once: that Slipway noticed an incident and that it was resolved; that events
+  came twice or out of order, for every time that fault is switched on (these raise no incident); and that a customer
+  added or edited, or a payment, has reached HubSpot. Two changes to one record that arrive together get one line.
 - Sign-off is refused without a name.
 
 ## Demo mode

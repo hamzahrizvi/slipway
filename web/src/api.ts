@@ -2,7 +2,7 @@
 // Two implementations: `realApi` calls the server and is what a build uses. `createDemoApi` is an in-memory
 // stand-in, used only when the build flag VITE_API=demo asks for it.
 import type { Cause, FaultId, Gate, GateId, Provider, Side } from '../../src/core/types.ts';
-import { FAULT_TRUTH } from '../../src/core/types.ts';
+import { FAULT_TRUTH, FAULTS } from '../../src/core/types.ts';
 
 export type { Cause, FaultId, Gate, GateId, Provider, Side };
 
@@ -20,13 +20,17 @@ export interface Connection {
 }
 
 export type SyncMark = 'in_sync' | 'pending';
-/** sharedContactId: the contact of another customer with the same email, when this one has none of its own. */
-export interface LabCustomer { id: string; name: string; email: string; sync: SyncMark; sharedContactId: string | null }
+/**
+ * sharedContactId: the contact of another customer with the same email, when this one has none of its own.
+ * note: a full sentence when that contact carries another name, saying whose details stand and which name was not copied.
+ */
+export interface LabCustomer { id: string; name: string; email: string; sync: SyncMark; sharedContactId: string | null; note: string | null }
 /** amount is in the smallest currency unit. */
 export interface LabPayment { id: string; customerId: string; amount: number; currency: string; sync: SyncMark }
 export interface LabContact { id: string; stripeCustomerId: string; name: string; email: string }
 export interface LabDeal { id: string; stripePaymentId: string; amount: number; contactId: string | null }
-export interface FeedEntry { id: number; at: string; kind: 'action' | 'fault' | 'effect' | 'recovery'; text: string }
+/** incidentId: the incident the line is about, when it is about one. */
+export interface FeedEntry { id: number; at: string; kind: 'action' | 'fault' | 'effect' | 'recovery'; text: string; incidentId: string | null }
 
 export interface LabState {
   stripe: { customers: LabCustomer[]; payments: LabPayment[] };
@@ -84,20 +88,6 @@ export interface Api {
   replayIncident(id: string): Promise<Incident>;
   runs(): Promise<NightlyRun[]>;
 }
-
-/** The ten faults, in plain words. Typed against FaultId so a new fault cannot be forgotten here. */
-export const FAULTS: Record<FaultId, { title: string; simulates: string }> = {
-  duplicate_webhook: { title: 'Duplicate webhook', simulates: 'Stripe sends the next event twice.' },
-  out_of_order: { title: 'Out of order', simulates: 'The next event arrives after a newer event for the same record.' },
-  dropped_webhook: { title: 'Dropped webhook', simulates: 'Stripe sends the next event but it never arrives.' },
-  bad_signature: { title: 'Bad signature', simulates: 'The Stripe signing secret was changed, so every webhook fails its signature check.' },
-  auth_expired: { title: 'Expired login', simulates: 'The HubSpot token has expired, so HubSpot refuses every call.' },
-  rate_limit: { title: 'Rate limit', simulates: 'HubSpot refuses calls for a short while because too many were made.' },
-  provider_down: { title: 'HubSpot down', simulates: 'HubSpot answers every call with a server error for a short while.' },
-  timeout_after_success: { title: 'Timeout after success', simulates: 'HubSpot saves the next write but its answer never comes back.' },
-  schema_drift: { title: 'Field removed', simulates: 'A HubSpot admin deleted a field that the mapping writes to.' },
-  worker_crash: { title: 'Worker crash', simulates: 'The Slipway worker stops halfway through the next job.' },
-};
 
 // ---------- real implementation: the server in src/api ----------
 
@@ -169,7 +159,7 @@ const HOLD_TEXT: Record<(typeof BLOCKERS)[number], (id: string) => string> = {
   auth_expired: (id) => `HubSpot answered 401 for ${id}: the token has expired. The connection is paused and the job is held without using up an attempt.`,
   rate_limit: (id) => `HubSpot answered 429 for ${id}. The job waits for as long as HubSpot asked.`,
   provider_down: (id) => `HubSpot answered 503 for ${id}. Calls to HubSpot are paused until a single probe call succeeds.`,
-  schema_drift: (id) => `HubSpot answered 400 for ${id}: a mapped contact field no longer exists. Customer updates are paused; payments keep flowing.`,
+  schema_drift: (id) => `HubSpot answered 400 for ${id}: a mapped deal field no longer exists. Payments are paused; customer updates keep flowing.`,
 };
 
 const LIFT_TEXT: Partial<Record<FaultId, string>> = {
@@ -177,7 +167,7 @@ const LIFT_TEXT: Partial<Record<FaultId, string>> = {
   auth_expired: 'HubSpot token renewed. Held jobs were released; none used up an attempt.',
   rate_limit: "HubSpot's rate limit window passed. Waiting jobs continue.",
   provider_down: 'A probe call to HubSpot succeeded, so held jobs continue.',
-  schema_drift: 'The contact field exists again. Customer updates are flowing.',
+  schema_drift: 'The deal field exists again. Payments are flowing.',
 };
 
 const INCIDENT_TEXT: Partial<Record<FaultId, [summary: string, fix: string]>> = {
@@ -187,7 +177,7 @@ const INCIDENT_TEXT: Partial<Record<FaultId, [summary: string, fix: string]>> = 
   rate_limit: ['HubSpot refused calls because its rate limit was reached (429).', 'Slipway waits for as long as HubSpot asked, then continues.'],
   provider_down: ['HubSpot answered with server errors (503).', 'Slipway paused HubSpot calls and probes with a single call until it answers again.'],
   timeout_after_success: ['A HubSpot write timed out, so it was unclear whether it had been saved.', 'Slipway retried with an upsert keyed on the Stripe id, which cannot create a second record.'],
-  schema_drift: ['HubSpot rejected a contact write because a mapped field no longer exists.', 'Restore the field in HubSpot or take it out of the mapping. Only customer updates are paused.'],
+  schema_drift: ['HubSpot rejected a deal write because a mapped field no longer exists.', 'Restore the field in HubSpot or take it out of the mapping. Only payments are paused.'],
   worker_crash: ['A worker stopped while it held a job.', 'The lease ran out and another worker ran the job again. The job is safe to repeat.'],
 };
 
@@ -200,9 +190,9 @@ export function createDemoApi(): Api {
   let feedSeq = 0;
 
   const customers: LabCustomer[] = [
-    { id: 'cus_1001', name: 'Ilse Brandvold', email: 'ilse.brandvold@example.test', sync: 'in_sync', sharedContactId: null },
-    { id: 'cus_1002', name: 'Joren Akintola', email: 'joren.akintola@example.test', sync: 'in_sync', sharedContactId: null },
-    { id: 'cus_1003', name: 'Pim Castellane', email: 'pim.castellane@example.test', sync: 'in_sync', sharedContactId: null },
+    { id: 'cus_1001', name: 'Ilse Brandvold', email: 'ilse.brandvold@example.test', sync: 'in_sync', sharedContactId: null, note: null },
+    { id: 'cus_1002', name: 'Joren Akintola', email: 'joren.akintola@example.test', sync: 'in_sync', sharedContactId: null, note: null },
+    { id: 'cus_1003', name: 'Pim Castellane', email: 'pim.castellane@example.test', sync: 'in_sync', sharedContactId: null, note: null },
   ];
   const payments: LabPayment[] = [
     { id: 'pi_0901', customerId: 'cus_1001', amount: 4900, currency: 'eur', sync: 'in_sync' },
@@ -216,7 +206,7 @@ export function createDemoApi(): Api {
   hubSeq = 5505;
 
   const feed: FeedEntry[] = [];
-  const faults = new Map<FaultId, number | null>(); // value: when a timed fault ends by itself
+  const faults = new Set<FaultId>();
   const jobs: Job[] = [];
   const rejected: Job[] = []; // webhooks refused for a bad signature, waiting for the sweep
 
@@ -244,12 +234,12 @@ export function createDemoApi(): Api {
     { id: 'live', status: 'waiting', evidence: 'Not live.', details: [], checkedAt: null },
   ];
 
-  const say = (kind: FeedEntry['kind'], text: string) => {
-    feed.unshift({ id: ++feedSeq, at: iso(), kind, text });
+  const say = (kind: FeedEntry['kind'], text: string, incidentId: string | null = null) => {
+    feed.unshift({ id: ++feedSeq, at: iso(), kind, text, incidentId });
     feed.length = Math.min(feed.length, 50);
   };
 
-  const openIncident = (fault: FaultId, record: string) => {
+  const openIncident = (fault: FaultId, record: string): string => {
     const truth = FAULT_TRUTH[fault];
     let inc = incidents.find((i) => i.cause === truth.cause && i.state !== 'resolved');
     if (!inc) {
@@ -258,10 +248,12 @@ export function createDemoApi(): Api {
       incidents.unshift(inc);
     }
     if (!inc.affected.includes(record)) inc.affected.push(record);
+    return inc.id;
   };
 
   const resolveIncident = (fault: FaultId, action: string) => {
     const inc = incidents.find((i) => i.cause === FAULT_TRUTH[fault].cause && i.state !== 'resolved');
+    say('recovery', action, inc?.id);
     if (!inc) return;
     inc.state = 'resolved';
     inc.resolvedAt = iso();
@@ -280,16 +272,16 @@ export function createDemoApi(): Api {
     say('action', `Stripe: ${type} for ${id}. Webhook ${evt} sent.`);
     if (faults.has('bad_signature')) {
       rejected.push(job);
-      openIncident('bad_signature', id);
+      const inc = openIncident('bad_signature', id);
       conns.stripe.note = 'Webhooks are failing their signature check. Reconnect to store the current signing secret.';
-      return say('effect', `Webhook ${evt} rejected: its signature does not match the stored signing secret. ${id} stays pending until Stripe is reconnected.`);
+      return say('effect', `Webhook ${evt} rejected: its signature does not match the stored signing secret. ${id} stays pending until Stripe is reconnected.`, inc);
     }
-    if (faults.delete('dropped_webhook')) {
+    if (faults.has('dropped_webhook')) {
       enqueue({ ...job, runAt: Date.now() + 5000, retry: 'sweep' });
       return say('effect', `Webhook ${evt} never arrived, so nothing has been told about ${id}. The sweep of Stripe's event log runs in a few seconds.`);
     }
-    if (faults.delete('duplicate_webhook')) say('effect', `Webhook ${evt} arrived twice. The inbox kept the first and dropped the second because that event id was already stored. No incident raised.`);
-    if (faults.delete('out_of_order')) say('effect', `Webhook ${evt} arrived after a newer event for ${id}. The job reads the current record from Stripe, so the stale event cannot overwrite newer data.`);
+    if (faults.has('duplicate_webhook')) say('effect', `Webhook ${evt} arrived twice. The inbox kept the first and dropped the second because that event id was already stored. No incident raised.`);
+    if (kind === 'customer' && faults.delete('out_of_order')) say('effect', `Webhook ${evt} arrived after a newer event for ${id}. The job reads the current record from Stripe, so the stale event cannot overwrite newer data.`);
     conns.stripe.lastEvent = `${type} received`;
     conns.stripe.lastEventAt = iso();
     enqueue(job);
@@ -330,13 +322,11 @@ export function createDemoApi(): Api {
     }
     const text = LIFT_TEXT[fault];
     if (!text) return; // a one-off fault that was switched off before it hit anything
-    say('recovery', text);
     resolveIncident(fault, text);
   };
 
   const tick = () => {
     const now = Date.now();
-    for (const [fault, until] of [...faults]) if (until !== null && until <= now) lift(fault);
     for (const job of [...jobs]) {
       if (job.runAt > now) continue;
       const { id } = job;
@@ -344,15 +334,14 @@ export function createDemoApi(): Api {
         job.retry = null;
         openIncident('dropped_webhook', id);
         const text = `The sweep found the event for ${id} in Stripe's event log and queued it.`;
-        say('recovery', text);
         resolveIncident('dropped_webhook', text);
       }
-      const block = BLOCKERS.find((f) => faults.has(f) && (f !== 'schema_drift' || job.kind === 'customer'));
+      const block = BLOCKERS.find((f) => faults.has(f) && (f !== 'schema_drift' || job.kind === 'payment'));
       if (block) {
         if (job.held !== block) {
           job.held = block;
-          openIncident(block, id);
-          say('effect', HOLD_TEXT[block](id));
+          const inc = openIncident(block, id);
+          say('effect', HOLD_TEXT[block](id), inc);
           if (block === 'auth_expired') Object.assign(conns.hubspot, { status: 'paused_auth', note: 'HubSpot refused the token. Reconnect to renew it.' });
           if (block === 'provider_down') Object.assign(conns.hubspot, { status: 'paused_outage', note: 'HubSpot is answering with server errors. Calls resume by themselves when a probe succeeds.' });
         }
@@ -364,27 +353,25 @@ export function createDemoApi(): Api {
       if (job.retry === null && faults.delete('worker_crash')) {
         job.retry = 'lease';
         job.runAt = now + 3000;
-        openIncident('worker_crash', id);
-        say('effect', `The worker stopped halfway through the job for ${id}. Its lease on the job runs out in 3 seconds.`);
+        const inc = openIncident('worker_crash', id);
+        say('effect', `The worker stopped halfway through the job for ${id}. Its lease on the job runs out in 3 seconds.`, inc);
         continue;
       }
-      if (job.retry === null && faults.delete('timeout_after_success')) {
+      if (job.retry === null && faults.has('timeout_after_success')) {
         write(job);
         job.retry = 'timeout';
         job.runAt = now + 2500;
-        openIncident('timeout_after_success', id);
-        say('effect', `HubSpot saved ${id} but its answer timed out, so Slipway cannot tell whether the write happened. It will try again.`);
+        const inc = openIncident('timeout_after_success', id);
+        say('effect', `HubSpot saved ${id} but its answer timed out, so Slipway cannot tell whether the write happened. It will try again.`, inc);
         continue;
       }
       const result = write(job);
       if (job.retry === 'lease') {
         const text = `The lease ran out and another worker took the job for ${id}. Nothing was written twice.`;
-        say('recovery', text);
         resolveIncident('worker_crash', text);
       }
       if (job.retry === 'timeout') {
         const text = `The retry for ${id} upserted on the Stripe id and found the record already there: one record, not two.`;
-        say('recovery', text);
         resolveIncident('timeout_after_success', text);
       }
       const record = job.kind === 'customer' ? customers.find((c) => c.id === id) : payments.find((p) => p.id === id);
@@ -395,7 +382,7 @@ export function createDemoApi(): Api {
   };
   setInterval(tick, 300);
 
-  const lab = (): Promise<LabState> => out({ stripe: { customers, payments }, hubspot: { contacts, deals }, activeFaults: [...faults.keys()], live: true, feed });
+  const lab = (): Promise<LabState> => out({ stripe: { customers, payments }, hubspot: { contacts, deals }, activeFaults: [...faults], live: true, feed });
 
   return {
     connections: () => out(Object.values(conns)),
@@ -425,7 +412,7 @@ export function createDemoApi(): Api {
     lab,
     addCustomer({ name, email }) {
       const id = `cus_${++seq}`;
-      customers.push({ id, name, email, sync: 'pending', sharedContactId: null });
+      customers.push({ id, name, email, sync: 'pending', sharedContactId: null, note: null });
       emit('customer', id, 'customer.created');
       return lab();
     },
@@ -444,8 +431,8 @@ export function createDemoApi(): Api {
       return lab();
     },
     injectFault(id) {
-      faults.set(id, id === 'rate_limit' || id === 'provider_down' ? Date.now() + 8000 : null);
-      say('fault', `Fault switched on: ${FAULTS[id].title}. ${FAULTS[id].simulates}`);
+      faults.add(id);
+      say('fault', `Fault switched on: ${FAULTS[id].title}.`);
       return lab();
     },
     clearFault(id) {
@@ -460,7 +447,7 @@ export function createDemoApi(): Api {
       for (const rec of inc.affected) enqueue({ kind: rec.startsWith('cus_') ? 'customer' : 'payment', id: rec, runAt: Date.now() + 600, held: null, retry: null });
       const text = `Replayed ${inc.affected.length} affected records. Writes are keyed on the Stripe id, so a replay cannot create a second record.`;
       inc.actions.push(text);
-      say('action', `Incident ${inc.id}: ${text}`);
+      say('action', `Incident ${inc.id}: ${text}`, inc.id);
       return out(inc);
     },
     // No invented score rows: a nightly run is listed only when the server has recorded one.
