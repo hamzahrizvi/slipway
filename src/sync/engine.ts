@@ -12,7 +12,7 @@ import { applyMapping, defaultMappings } from '../mapping/mapping.ts';
 import { createHubSpotClient } from '../providers/hubspot.ts';
 import { createStripeClient } from '../providers/stripe.ts';
 import { verifyStripeSignature } from '../providers/webhook.ts';
-import { claim, complete, enqueue, fail, reapExpired } from '../queue/jobs.ts';
+import { claim, complete, completeIn, enqueue, fail, reapExpired } from '../queue/jobs.ts';
 import type { Job } from '../queue/jobs.ts';
 
 export const LEASE_MS = 60_000;
@@ -378,16 +378,23 @@ export function createSyncEngine(deps: EngineDeps, tenants: TenantId[]): SyncEng
         where id = ${job.id} and state = 'running'`;
     });
 
-  const probe = (tx: Tx, tenantId: TenantId, provider: Provider, now: Date) =>
-    enqueue(tx, { tenantId, kind: 'probe', objectKey: provider, runAt: new Date(now.getTime() + PROBE_EVERY_MS), bypassHold: true }, now);
+  /** The next test call, unless one is already waiting or running: a provider has one. */
+  const probe = async (tx: Tx, tenantId: TenantId, provider: Provider, now: Date) => {
+    const open = await tx`
+      select 1 from jobs where tenant_id = ${tenantId} and kind = 'probe' and object_key = ${provider} and state in ('ready', 'running')`;
+    if (!open.length) await enqueue(tx, { tenantId, kind: 'probe', objectKey: provider, runAt: new Date(now.getTime() + PROBE_EVERY_MS), bypassHold: true }, now);
+  };
 
   async function onError(job: Job, workerId: string, e: unknown): Promise<void> {
     const now = clock.now();
     const message = e instanceof Error ? e.message : String(e);
     if (job.kind === 'probe') {
       // Still down: look again later. A probe never dies, the circuit would stay open for ever.
-      await complete(sql, job.id, workerId);
-      await withTenant(sql, job.tenantId, (tx) => probe(tx, job.tenantId, job.objectKey as Provider, now));
+      // One transaction: a worker that stopped between the two would leave the connection paused with no test call.
+      await withSystem(sql, async (tx) => {
+        await completeIn(tx, job.id, workerId);
+        await probe(tx, job.tenantId, job.objectKey as Provider, now);
+      });
       return;
     }
     if (e instanceof ProviderError) {
@@ -527,6 +534,8 @@ export function createSyncEngine(deps: EngineDeps, tenants: TenantId[]): SyncEng
         const served = await tx<{ id: string }[]>`select id from tenants where id = any(${tenants}::uuid[])`;
         const paused = await tx<{ tenant_id: string; provider: Provider }[]>`
           select tenant_id, provider from connections where tenant_id = any(${tenants}::uuid[]) and status = 'paused_outage'`;
+        // A connection paused for an outage always has a test call coming; one that lost its call gets a new one.
+        for (const c of paused) await probe(tx, c.tenant_id, c.provider, now);
         for (const { id } of served) {
           const unread = await tx<(Attempt & { id: string; record: string | null })[]>`
             select a.id, a.provider, a.route, a.status, a.error_class as "errorClass", a.code, a.latency_ms as "latencyMs", a.at,

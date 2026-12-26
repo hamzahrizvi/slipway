@@ -78,15 +78,17 @@ export function claim(sql: Sql, tenants: TenantId[], workerId: string, now: Date
   });
 }
 
-/** False when the job is no longer this worker's (its lease expired and it was taken back). */
-export function complete(sql: Sql, jobId: string, workerId: string): Promise<boolean> {
-  return withSystem(sql, async (tx) => {
-    const rows = await tx`
-      update jobs set state = 'done', locked_by = null, locked_at = null
-      where id = ${jobId} and state = 'running' and locked_by = ${workerId} returning id`;
-    return rows.length === 1;
-  });
+/** False when the job is no longer this worker's (its lease expired and it was taken back). In the caller's transaction. */
+export async function completeIn(tx: Tx, jobId: string, workerId: string): Promise<boolean> {
+  const rows = await tx`
+    update jobs set state = 'done', locked_by = null, locked_at = null
+    where id = ${jobId} and state = 'running' and locked_by = ${workerId} returning id`;
+  return rows.length === 1;
 }
+
+/** As completeIn, in a transaction of its own. */
+export const complete = (sql: Sql, jobId: string, workerId: string): Promise<boolean> =>
+  withSystem(sql, (tx) => completeIn(tx, jobId, workerId));
 
 /** Delay before retry number `attempts`: doubles from the base, capped, then jittered into its upper half. */
 export function backoffMs(attempts: number, rand: () => number): number {
