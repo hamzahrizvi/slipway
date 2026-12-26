@@ -1,15 +1,16 @@
 // Lab code: one simulated customer. Both simulators, the fault layer and the engine wired together.
 import type { Clock, FaultId, Provider, World } from '../core/types.ts';
 import { withTenant } from '../db/pool.ts';
-import type { Sql } from '../db/pool.ts';
-import { createFaultLayer } from '../faults/layer.ts';
+import type { Sql, Tx } from '../db/pool.ts';
+import { createFaultLayer, seeded } from '../faults/layer.ts';
 import { createGoLive } from '../golive/gates.ts';
 import { createHubSpotClient } from '../providers/hubspot.ts';
 import { createStripeClient } from '../providers/stripe.ts';
-import { claim } from '../queue/jobs.ts';
+import type { Job } from '../queue/jobs.ts';
 import { createHubSpotSim } from '../sim/hubspot.ts';
 import { createStripeSim } from '../sim/stripe.ts';
 import { createSyncEngine, provisionTenant, SWEEP_GRACE_MS } from '../sync/engine.ts';
+import type { EngineDeps } from '../sync/engine.ts';
 import type { ManualClock } from './clock.ts';
 import { addHistory } from './company.ts';
 
@@ -25,6 +26,11 @@ export async function createWorld(opts: {
   live?: boolean;
   /** Give the two accounts some history from before they were connected. */
   company?: boolean;
+  /**
+   * Where worker_crash stops the worker: asked before every provider call and every database transaction of the job it
+   * has, true stops it there. Default: at one point in ten, chosen from the seed.
+   */
+  stopHere?: () => boolean;
 }): Promise<World> {
   const { sql, clock, seed } = opts;
   let agoMs = 0; // history is written by turning Stripe's clock back
@@ -42,7 +48,7 @@ export async function createWorld(opts: {
   let endpoint = await registerEndpoint();
 
   let s = seed >>> 0;
-  const deps = {
+  const deps: EngineDeps = {
     sql,
     clock,
     secretsKey: Buffer.alloc(32, seed & 0xff),
@@ -62,6 +68,42 @@ export async function createWorld(opts: {
   const golive = createGoLive(deps);
   const advance = (clock as Partial<ManualClock>).advance?.bind(clock);
 
+  const stopRand = seeded(~seed);
+  const stopHere = opts.stopHere ?? (() => stopRand() < 0.1);
+  /**
+   * One run of a worker that stops halfway through its job: from that point on none of its calls and transactions
+   * happen, those of its error handling included. A transaction is one point, because Postgres undoes a half-done one.
+   * It stops in this job, so at the latest as it lets go of it. Only a probe may come to its end, because it does
+   * something after letting go; then the next job is the one. Resolves as runOnce does.
+   */
+  async function runAndStop(): Promise<boolean> {
+    let job: Job | null | undefined; // undefined until it has asked for one
+    let stopped = false;
+    const stop = () => { stopped = true; throw new Error('the worker stopped'); };
+    const point = () => { if (stopped || (job && stopHere())) stop(); };
+    const begin = (fn: (tx: Tx) => Promise<unknown>) => {
+      point();
+      return sql.begin(async (tx) => {
+        const result = await fn(tx);
+        if (job === undefined) job = result as Job | null; // a run begins with the claim
+        else if (job && job.kind !== 'probe' && !(await tx`select 1 from jobs where id = ${job.id} and state = 'running'`).length) stop();
+        return result;
+      });
+    };
+    const doomed = createSyncEngine({
+      ...deps,
+      sql: { begin } as unknown as Sql, // all the product's SQL runs in withTenant and withSystem
+      transportFor: (id, provider) => async (req, o) => { point(); return deps.transportFor(id, provider)(req, o); },
+    }, [tenantId]);
+    try {
+      return await doomed.runOnce('crashed-worker');
+    } catch (e) {
+      if (!stopped) throw e;
+      faults.clear('worker_crash'); // one crash per injection, so the fault ends here
+      return true;
+    }
+  }
+
   async function step(): Promise<boolean> {
     let did = false;
     for (const d of stripe.admin.dueDeliveries()) {
@@ -79,10 +121,7 @@ export async function createWorld(opts: {
       await engine.receiveWebhook(tenantId, 'stripe', req);
     }
     if (faults.truth().some((t) => t.faultId === 'worker_crash' && t.endedAt === null)) {
-      // A worker takes a job and dies with it. One crash per injection, so the fault ends here.
-      if (!(await claim(sql, [tenantId], 'crashed-worker', clock.now()))) return did;
-      faults.clear('worker_crash');
-      return true;
+      return (await runAndStop()) || did;
     }
     return (await engine.runOnce('world')) || did;
   }
