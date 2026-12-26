@@ -103,6 +103,11 @@ HubSpot allows one contact per email; Stripe allows any number of customers with
   second writes nothing, and the payments of both are attached to the contact.
 - When the first is deleted, the second takes the contact over. When the first changes email, the second gets a
   contact of its own and its deals move to it.
+- When a synced customer changes to an email and a new customer has that email too, the synced one goes first, whichever
+  job runs first. Before a contact is made for a new customer, Stripe is asked once for the customers with exactly that
+  email. If one of them has a contact of its own, the new customer shares that contact at once, and the other's job is
+  queued to bring the email over. So a fault that turns the order around changes nothing in the end. Two spellings of one
+  email (`Pat@` and `pat@`) are not matched here, and can still end as the incident below.
 - When a customer that has its own contact changes to an email another contact has, only a person can say whether the
   two are one. Everything but the email is synced and an `EMAIL_CONFLICT` incident stays open until it is settled.
 

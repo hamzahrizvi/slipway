@@ -112,6 +112,66 @@ it('an email changed to one that another contact has is an incident, stays open,
   expect(checkWorld(w)).toEqual(CLEAN);
 }, 60_000);
 
+it('that incident stays open when a new customer signs up with the email too, and the new one shares the first contact', async () => {
+  const first = add('Pat First');
+  const other = add('Robin Other', 'robin@example.test');
+  await w.settle();
+  w.stripe.admin.updateCustomer(other.id, { email: EMAIL });
+  const p = pay(add('Pat Third').id);
+  await w.settle();
+  expect(contacts()).toHaveLength(2);
+  expect(contactOf(p.id)).toEqual([contacts().find((c) => c.properties.stripe_customer_id === first.id)!.id]);
+  expect(await incidents()).toEqual([['EMAIL_CONFLICT', 'open']]);
+}, 60_000);
+
+it('a customer that had the email while sharing a contact is not put on the contact of one that changes to it', async () => {
+  const first = add('Pat First');
+  const sharing = add('Pat Second');
+  const other = add('Robin Other', 'robin@example.test');
+  await w.settle();
+  w.stripe.admin.updateCustomer(first.id, { email: 'pat.new@example.test' });
+  await w.step(); // the first one's change is through, the second one's job is next
+  w.stripe.admin.updateCustomer(other.id, { email: EMAIL });
+  await w.settle();
+  expect(contacts()).toHaveLength(3);
+  expect(contacts().find((c) => c.properties.stripe_customer_id === sharing.id)!.properties.email).toBe(EMAIL);
+  expect(await incidents()).toEqual([['EMAIL_CONFLICT', 'open']]);
+}, 60_000);
+
+it('a new customer that is synced before the one that changed to its email waits on that contact, also when looked at twice', async () => {
+  const first = add('Pat First', 'pat.old@example.test');
+  await w.settle();
+  const real = w.hubspot.handle;
+  let refuse = true; // the first one's write does not get through yet
+  w.hubspot.handle = async (req, o) => (refuse && req.body?.includes(first.id) ? { status: 500, headers: {}, body: '' } : real(req, o));
+  w.stripe.admin.updateCustomer(first.id, { email: EMAIL });
+  const p = pay(add('Pat Second').id);
+  for (let i = 0; i < 10; i++) await w.step();
+  w.stripe.admin.updateCustomer(w.stripe.admin.snapshot().customers.at(-1)!.id, { name: 'Pat Renamed' });
+  for (let i = 0; i < 10; i++) await w.step();
+  expect(contacts().map((c) => c.properties.email)).toEqual(['pat.old@example.test']);
+  expect(contactOf(p.id)).toEqual([contacts()[0]!.id]);
+  refuse = false;
+  await w.settle();
+  expect(contacts().map((c) => c.properties)).toMatchObject([{ stripe_customer_id: first.id, lastname: 'First', email: EMAIL }]);
+  expect(checkWorld(w)).toEqual(CLEAN);
+}, 60_000);
+
+it('syncing a new customer asks Stripe twice at most, however many customers there are', async () => {
+  for (let i = 0; i < 120; i++) add(`Pat Number${i}`, `pat${i}@example.test`);
+  await w.settle();
+  const asked: string[] = [];
+  const real = w.stripe.handle;
+  w.stripe.handle = (req, o) => {
+    const url = decodeURIComponent(req.url.replace('https://api.stripe.com', ''));
+    if (!url.startsWith('/v1/events')) asked.push(url);
+    return real(req, o);
+  };
+  const id = add('Pat New', 'Pat+New@example.test').id;
+  await w.settle();
+  expect(asked).toEqual([`/v1/customers/${id}`, '/v1/customers?email=Pat+New@example.test&limit=100']);
+}, 60_000);
+
 it('merging the two contacts in HubSpot and replaying, as the incident advises, settles it', async () => {
   const first = add('Pat First');
   const other = add('Robin Other', 'robin@example.test');
