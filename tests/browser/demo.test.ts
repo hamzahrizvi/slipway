@@ -113,7 +113,8 @@ test('a visitor takes the customer live, breaks the connection, puts it right an
   await open('Incidents');
   await page.getByRole('link', { name: /^Login expired/ }).click();
   const incident = page.getByRole('article');
-  await incident.getByText('Resolved', { exact: true }).first().waitFor();
+  // The state mark, not the word: an open incident has a row labelled "Resolved" too, with the value "Not yet".
+  await incident.locator('.mark', { hasText: /^Resolved$/ }).waitFor();
   await incident.getByText("The customer's setup (HubSpot)").waitFor();
   await incident.getByText('Affected records (1)').waitFor();
   await press('Replay affected records');
