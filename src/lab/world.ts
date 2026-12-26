@@ -20,7 +20,7 @@ export const WEBHOOK_EVENTS = [
 export const DRIFT_PROPERTY = { objectType: 'deals', name: 'dealname' } as const;
 
 export async function createWorld(opts: {
-  sql: Sql; clock: Clock; seed: number; name?: string;
+  sql: Sql; clock: Clock; seed: number; name?: string; sandbox?: { id: string; expiresAt: Date };
   /** False: the customer still has its go-live checklist ahead of it, and no job runs. Default true. */
   live?: boolean;
   /** Give the two accounts some history from before they were connected. */
@@ -52,6 +52,7 @@ export async function createWorld(opts: {
   };
   const tenantId = await provisionTenant(deps, {
     name: opts.name ?? `world-${seed}`,
+    sandbox: opts.sandbox,
     stripe: { apiKey: stripe.admin.apiKey(), webhookSecret: endpoint.secret },
     hubspot: { token },
   });

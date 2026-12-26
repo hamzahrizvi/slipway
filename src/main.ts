@@ -15,6 +15,7 @@ import postgres from 'postgres';
 import { buildServer } from './api/server.ts';
 import type { Clock } from './core/types.ts';
 import { migrate } from './db/migrate.ts';
+import { deleteLeftoverSandboxes } from './demo/cleanup.ts';
 import { startLoop } from './demo/loop.ts';
 import { createWorld } from './lab/world.ts';
 import { setRolePasswords } from './db/passwords.ts';
@@ -55,6 +56,7 @@ const app = buildServer({
   trustProxy: env.TRUST_PROXY === '1',
   logger: true,
 });
+console.log('demo customers left behind and deleted:', await deleteLeftoverSandboxes(sql));
 const stopLoop = startLoop(app.worlds);
 
 for (const signal of ['SIGINT', 'SIGTERM'] as const) {
