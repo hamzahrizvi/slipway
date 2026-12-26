@@ -337,12 +337,16 @@ interface About { record?: string | null }
 /** What the product itself observed. The only input diagnosis gets. */
 export interface Evidence {
   attempts: (Attempt & About)[];
-  webhookRejections: { provider: Provider; reason: 'bad_signature' | 'stale_timestamp' | 'malformed'; at: Date }[];
+  /**
+   * Webhooks we turned away that the provider really sent: its own log has the event, and it never got in. Reported for
+   * as long as nothing shows the secret on file is right. Any other rejected request may be a stranger's and is not evidence.
+   */
+  webhookRejections: ({ provider: Provider; reason: 'bad_signature' | 'stale_timestamp' | 'malformed'; at: Date } & About)[];
   /** Deliveries dropped at the inbox because the event id was already stored. */
   duplicateDeliveries: ({ provider: Provider; eventId: string; at: Date } & About)[];
   /** An event that arrived after a newer event for the same object had been processed. */
   outOfOrderEvents: ({ provider: Provider; eventId: string; at: Date } & About)[];
-  /** Events the sweep found at the provider that never arrived as a webhook. */
+  /** Events the sweep found at the provider that never arrived as a webhook, not even as one we turned away. */
   sweepRecovered: ({ provider: Provider; eventId: string; at: Date } & About)[];
   /** Jobs whose worker stopped renewing its lease. */
   expiredLeases: ({ jobId: string; at: Date } & About)[];
