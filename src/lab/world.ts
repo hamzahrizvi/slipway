@@ -57,7 +57,7 @@ export async function createWorld(opts: {
   });
   // The lab may skip the checklist. The product has no way to.
   if (opts.live !== false) await withTenant(sql, tenantId, (tx) => tx`update tenants set live_at = ${clock.now()}`);
-  const engine = createSyncEngine(deps);
+  const engine = createSyncEngine(deps, [tenantId]);
   const golive = createGoLive(deps);
   const advance = (clock as Partial<ManualClock>).advance?.bind(clock);
 
@@ -79,7 +79,7 @@ export async function createWorld(opts: {
     }
     if (faults.truth().some((t) => t.faultId === 'worker_crash' && t.endedAt === null)) {
       // A worker takes a job and dies with it. One crash per injection, so the fault ends here.
-      if (!(await claim(sql, 'crashed-worker', clock.now()))) return did;
+      if (!(await claim(sql, [tenantId], 'crashed-worker', clock.now()))) return did;
       faults.clear('worker_crash');
       return true;
     }

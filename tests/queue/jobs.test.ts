@@ -1,6 +1,8 @@
 import { afterAll, beforeAll, beforeEach, expect, test } from 'vitest';
 import { withTenant } from '../../src/db/pool.ts';
-import { BACKOFF_CAP_MS, backoffMs, claim, complete, enqueue, fail, LEASE_EXPIRED_LAST, MAX_ATTEMPTS, reapExpired } from '../../src/queue/jobs.ts';
+import type { Sql } from '../../src/db/pool.ts';
+import * as queue from '../../src/queue/jobs.ts';
+import { BACKOFF_CAP_MS, backoffMs, complete, enqueue, fail, LEASE_EXPIRED_LAST, MAX_ATTEMPTS } from '../../src/queue/jobs.ts';
 import type { EnqueueInput } from '../../src/queue/jobs.ts';
 import { createTestDb } from '../helpers/db.ts';
 import type { TestDb } from '../helpers/db.ts';
@@ -11,6 +13,9 @@ const t0 = new Date('2026-01-01T00:00:00Z');
 const at = (seconds: number) => new Date(t0.getTime() + seconds * 1000);
 const add = (job: Omit<EnqueueInput, 'tenantId'>, now = t0) =>
   withTenant(db.sql, tenant, (tx) => enqueue(tx, { tenantId: tenant, ...job }, now));
+// The worker in these tests serves Tenant A, unless a test says otherwise.
+const claim = (sql: Sql, workerId: string, now: Date, serves = [tenant]) => queue.claim(sql, serves, workerId, now);
+const reapExpired = (sql: Sql, now: Date, leaseMs: number, serves = [tenant]) => queue.reapExpired(sql, serves, now, leaseMs);
 const row = async (id: string) => (await db.admin`select * from jobs where id = ${id}`)[0]!;
 
 beforeAll(async () => {
@@ -151,8 +156,9 @@ test('a held tenant does not hold another tenant', async () => {
   await db.admin`insert into connections (tenant_id, provider, status, api_base_url) values (${other!.id}, 'hubspot', 'paused_outage', 'https://api.hubapi.com')`;
   await withTenant(db.sql, other!.id, (tx) => enqueue(tx, { tenantId: other!.id, kind: 'sync', objectKey: 'customer:cus_1' }, t0));
   const mine = await add({ kind: 'sync', objectKey: 'customer:cus_1' }, at(1));
-  expect((await claim(db.sql, 'w1', at(2)))?.id).toBe(mine);
-  expect(await claim(db.sql, 'w1', at(2))).toBeNull();
+  const serves = [other!.id, tenant];
+  expect((await claim(db.sql, 'w1', at(2), serves))?.id).toBe(mine);
+  expect(await claim(db.sql, 'w1', at(2), serves)).toBeNull();
 });
 
 // An enqueue for the object that has inserted its ready row and not committed yet. `release` commits it.
@@ -228,4 +234,51 @@ test('no job of a customer that is not live yet is claimed, not even a probe', a
   expect(await row(id)).toMatchObject({ state: 'ready', attempts: 0 });
   await db.admin`update tenants set live_at = ${at(2)}`;
   expect((await claim(db.sql, 'w1', at(2)))?.id).toBe(id);
+});
+
+/** Another live customer, which the worker in these tests does not serve. */
+const stranger = async () =>
+  (await db.admin<{ id: string }[]>`insert into tenants (name, live_at) values ('Tenant B', ${t0}) returning id`)[0]!.id;
+
+test('a worker never takes a job of a customer it does not serve, not even a probe, and the job uses no attempt', async () => {
+  const other = await stranger();
+  const ids = await withTenant(db.sql, other, async (tx) => [
+    await enqueue(tx, { tenantId: other, kind: 'customer', objectKey: 'cus_1' }, t0),
+    await enqueue(tx, { tenantId: other, kind: 'probe', objectKey: 'hubspot', bypassHold: true }, t0),
+  ]);
+  const mine = await add({ kind: 'customer', objectKey: 'cus_1' }, at(1));
+  expect((await claim(db.sql, 'w1', at(2)))?.id).toBe(mine); // the others are older, and are passed over
+  expect(await claim(db.sql, 'w1', at(2))).toBeNull();
+  expect(await claim(db.sql, 'w1', at(2), [])).toBeNull(); // serving nobody is not serving everybody
+  for (const id of ids) expect(await row(id)).toMatchObject({ state: 'ready', attempts: 0, locked_by: null });
+  expect(ids).toContain((await claim(db.sql, 'w2', at(2), [other]))?.id); // its own worker still gets them
+});
+
+test('a worker does not take back the running job of a customer it does not serve', async () => {
+  const other = await stranger();
+  const id = await withTenant(db.sql, other, (tx) => enqueue(tx, { tenantId: other, kind: 'customer', objectKey: 'cus_1' }, t0));
+  await claim(db.sql, 'w2', t0, [other]);
+  expect(await reapExpired(db.sql, at(61), 60_000)).toEqual([]);
+  expect(await row(id)).toMatchObject({ state: 'running', locked_by: 'w2' });
+  expect(await reapExpired(db.sql, at(61), 60_000, [other])).toEqual([id]);
+});
+
+test('jobs left behind by a customer without a worker are not even read when another customer claims', async () => {
+  const gone = await stranger();
+  await db.admin`
+    insert into jobs (tenant_id, kind, object_key, state, run_at, created_at)
+    select ${gone}, 'customer', 'cus_' || n, 'ready', ${t0}::timestamptz - n * interval '1 second', ${t0} from generate_series(1, 5000) n`;
+  const mine = await add({ kind: 'customer', objectKey: 'cus_1' });
+  await db.admin`analyze jobs`;
+  // Postgres counts the rows this connection has read, so the claim runs inside a transaction that looks before and after.
+  const rowsRead = await db.sql.begin(async (tx) => {
+    const count = async () => (await tx<{ n: number }[]>`
+      select (seq_tup_read + idx_tup_fetch)::int as n from pg_stat_xact_user_tables where relname = 'jobs'`)[0]!.n;
+    const inside = { begin: (fn: (t: unknown) => unknown) => tx.savepoint(fn as never) } as unknown as Sql;
+    const before = await count();
+    expect((await claim(inside, 'w1', at(1)))?.id).toBe(mine);
+    return (await count()) - before;
+  });
+  expect(rowsRead).toBeGreaterThan(0);
+  expect(rowsRead).toBeLessThan(20);
 });

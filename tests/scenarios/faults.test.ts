@@ -7,7 +7,7 @@ import { createWorld } from '../../src/lab/world.ts';
 import { createTestDb } from '../helpers/db.ts';
 import type { TestDb } from '../helpers/db.ts';
 
-// Emptied after every test: the queue is claimed across tenants, so two worlds must not be there together.
+// One customer at a time. Several side by side: two-visitors.test.ts.
 let db: TestDb;
 beforeAll(async () => { db = await createTestDb(); }, 60_000);
 afterEach(() => db.clear());

@@ -73,7 +73,7 @@ export async function playWorld(sql: Sql, worldSeed: number, createWorld: Create
   const w = await createWorld({ sql, clock, seed: worldSeed });
   try {
     const act = workload(w, int, pick);
-    const live = liveFor(w, clock);
+    const live = liveFor([w], clock);
     const deck = [...FAULTS];
     const episodes: Episode[] = [];
     for (let i = 0; i < FAULTS_PER_WORLD; i++) {
@@ -84,7 +84,7 @@ export async function playWorld(sql: Sql, worldSeed: number, createWorld: Create
     }
     return episodes;
   } finally {
-    // The queue is claimed across tenants, so a world must be gone before the next one starts.
+    // Nothing looks at a world once it has been judged, and a long run would fill the database with them.
     await withSystem(sql, (tx) => tx`delete from tenants where id = ${w.tenantId}`);
   }
 }
@@ -140,17 +140,19 @@ async function playFault(
   };
 }
 
-/** Runs the world the way the demo server does, for this much simulated time. */
-function liveFor(w: World, clock: ManualClock) {
+/** Runs these worlds side by side the way the demo server does (src/demo/loop.ts), for this much simulated time. */
+export function liveFor(worlds: World[], clock: ManualClock) {
   let sinceSweep = 0;
   return async (ms: number) => {
     for (let t = 0; t < ms; t += 1_000) {
-      for (let i = 0; i < 20 && (await w.step()); i++);
+      for (const w of worlds) for (let i = 0; i < 20 && (await w.step()); i++);
       clock.advance(1_000);
       if ((sinceSweep += 1_000) < SWEEP_EVERY_MS) continue;
       sinceSweep = 0;
-      await w.engine.sweep(w.tenantId);
-      await w.engine.tick();
+      for (const w of worlds) {
+        await w.engine.sweep(w.tenantId);
+        await w.engine.tick();
+      }
     }
   };
 }
@@ -253,7 +255,7 @@ export function summarise(seed: number, startedAt: Date, episodes: Episode[]): S
 }
 
 /**
- * Plays enough worlds for `faults` faults, one lane per database (worlds cannot share one: see playWorld).
+ * Plays enough worlds for `faults` faults, one lane per database.
  * The result depends only on the seed, not on how many lanes there are or which finishes first.
  */
 export async function runScore(opts: {
