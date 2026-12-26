@@ -1,5 +1,6 @@
 node_modules/
 .pgdata/
+.pgport
 web/dist/
 .env
 .env.*
