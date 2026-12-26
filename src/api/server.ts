@@ -246,6 +246,9 @@ export function buildServer(opts: ServerOptions) {
     const s = visitor(req);
     const body = (req.body ?? {}) as { name?: unknown; email?: unknown };
     const c = s.world.stripe.admin.createCustomer({ name: text(body.name, 'A name'), email: text(body.email, 'An email address') });
+    // Saved in two steps, as a sign-up form does. "Events out of order" needs two events about one record to have
+    // something to reorder. The tag is not mapped, so HubSpot is the same either way.
+    s.world.stripe.admin.updateCustomer(c.id, { metadata: { signup: 'demo' } });
     say(s, 'action', `Stripe: customer ${c.id} added.`);
     return labState(s);
   });
@@ -268,7 +271,9 @@ export function buildServer(opts: ServerOptions) {
     const { customerId, amount } = (req.body ?? {}) as { customerId?: unknown; amount?: unknown };
     if (!s.world.stripe.admin.snapshot().customers.some((c) => c.id === customerId && !c.deleted)) refuse(404, 'No such customer.');
     if (typeof amount !== 'number' || !Number.isInteger(amount) || amount <= 0 || amount > 100_000_000) refuse(400, 'The amount must be a whole number of cents above zero.');
-    const p = s.world.stripe.admin.createSucceededPayment({ customer: customerId as string, amount, currency: 'eur' });
+    // The description becomes the deal's name in HubSpot. The numbers go on from the company's history.
+    const description = `Order ${1040 + s.world.stripe.admin.snapshot().paymentIntents.length}`;
+    const p = s.world.stripe.admin.createSucceededPayment({ customer: customerId as string, amount, currency: 'eur', description });
     say(s, 'action', `Stripe: payment ${p.id} taken for ${customerId as string}.`);
     return labState(s);
   });
