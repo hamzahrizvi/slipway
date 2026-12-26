@@ -50,7 +50,7 @@ every start gives `slipway_app` that password and leaves `slipway_lab` without o
 | Table | Purpose | Key points |
 |---|---|---|
 | `tenants` | One per customer | `id`, `name`, `created_at`, `expires_at` (set on sandbox tenants only, in the insert that makes one), `live_at` (null until go-live passes) |
-| `connections` | One per tenant and provider | `status` (`active`, `paused_auth`, `paused_outage`, `disconnected`), `not_before` (rate-limit pause), encrypted secrets, `api_base_url` |
+| `connections` | One per tenant and provider | `status` (`active`, `paused_auth`, `paused_outage`, `disconnected`), `not_before` (rate-limit pause), encrypted secrets, `webhook_secret_at` (when the signing secret on file was entered), `api_base_url` |
 | `mappings` | Versioned `MappingDoc` per tenant and flow | unique `(tenant_id, flow, version)`, `active` flag, `flow_paused` |
 | `inbox_events` | Every webhook received | unique `(tenant_id, provider, event_id)`; `disposition` (`accepted`, `duplicate`, `rejected`, `recovered`); raw body |
 | `jobs` | The queue | `kind`, `object_key`, `state` (`ready`, `running`, `done`, `dead`), `run_at`, `attempts`, `locked_by`, `locked_at`, `last_error`, `diagnosed` (a dead job that has raised its incident); unique partial index on `(tenant_id, kind, object_key) where state = 'ready'` |
@@ -102,6 +102,23 @@ expired", whether it failed or read a customer with no rows left. When a server 
 
 - The sweep leaves an event alone for 30 seconds, because its webhook may still be on the way, and never looks
   further back than the moment the customer connected.
+
+## Rejected webhooks
+
+Anyone can post to the webhook address, so a request with a signature that does not match proves nothing by itself. It is
+stored, answered `400`, and raises no incident.
+
+- **A wrong signing secret** is an event that is in Stripe's own log, was in a request we rejected for its signature, and
+  never got in. Only Stripe knows its event ids, so a stranger cannot make this up. The sweep finds it, once the event is
+  30 seconds old, and queues its record; the next tick raises `SIGNATURE_MISMATCH`, which names the records.
+- **It stays open**, and takes in every later record, however quiet it is and also after a replay, until another secret is
+  entered. It then closes 30 seconds later at the earliest, when the sweep has found everything that was rejected before,
+  and only when no job waits. Entering the secret that is already on file changes nothing.
+- It also closes when a webhook for an event newer than all of that passes the check: the secret on file is right.
+- **A new secret that is wrong too** cannot be told from a right one until Stripe sends something: the incident closes, and
+  the next rejected webhook of Stripe's raises a new one.
+- **A missed webhook** is an event in Stripe's log that was in no request rejected for its signature. It is named as
+  `MISSED_WEBHOOK` whatever else is being rejected at the time.
 
 ## Two-way rules
 

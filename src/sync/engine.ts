@@ -104,8 +104,8 @@ export async function provisionTenant(
     ] as const;
     for (const [provider, secrets, url] of conns) {
       await tx`
-        insert into connections (tenant_id, provider, secrets_encrypted, api_base_url, created_at, sweep_checkpoint)
-        values (${t!.id}, ${provider}, ${seal(deps.secretsKey, secrets)}, ${url}, ${now}, ${since})`;
+        insert into connections (tenant_id, provider, secrets_encrypted, api_base_url, created_at, webhook_secret_at, sweep_checkpoint)
+        values (${t!.id}, ${provider}, ${seal(deps.secretsKey, secrets)}, ${url}, ${now}, ${now}, ${since})`;
     }
     for (const doc of Object.values(defaultMappings())) {
       await tx`
@@ -505,9 +505,10 @@ export function createSyncEngine(deps: EngineDeps, tenants: TenantId[]): SyncEng
         let recovered = 0;
         for (const event of settled.reverse()) {
           if ((await tx`select 1 from inbox_events where provider = 'stripe' and event_id = ${event.id}`).length) continue;
-          // A delivery we turned away is the signature problem again, not a webhook that never came.
+          // It did come and we turned it away. Only Stripe knows its event ids, so this is what tells it from a stranger's.
           const rejected = await tx`
-            select 1 from inbox_events where disposition = 'rejected' and position(${event.id}::text in body) > 0 limit 1`;
+            select 1 from inbox_events
+            where disposition = 'rejected' and reason = 'bad_signature' and position(${event.id}::text in body) > 0 limit 1`;
           await storeEvent(tx, tenantId, event, JSON.stringify(event), 'recovered', rejected.length ? 'was_rejected' : null, now);
           recovered++;
         }
@@ -541,6 +542,16 @@ export function createSyncEngine(deps: EngineDeps, tenants: TenantId[]): SyncEng
               duplicate_count - diagnosed_duplicates as dupes
             from inbox_events
             where tenant_id = ${id} and (not diagnosed or duplicate_count > diagnosed_duplicates) for update`;
+          // Stripe's own webhooks that we rejected: the new ones, and all since the secret on file was entered, because that
+          // secret stays wrong however quiet it is. A webhook that passed, for an event newer than the sweep that found
+          // these, was signed after them: then the secret is right after all.
+          // ponytail: reads every such row on each tick. Keep only a count and the records if a secret stays wrong for weeks.
+          const refused = await tx<{ provider: Provider; at: Date; record: string | null }[]>`
+            select e.provider, e.received_at as at, e.object_key as record
+            from inbox_events e join connections c on c.tenant_id = e.tenant_id and c.provider = e.provider
+            where e.tenant_id = ${id} and e.reason = 'was_rejected' and (not e.diagnosed or (e.event_created > c.webhook_secret_at
+              and e.received_at >= coalesce((select max(event_created) from inbox_events
+                where tenant_id = ${id} and provider = 'stripe' and disposition = 'accepted'), '-infinity')))`;
           await tx`
             update inbox_events set diagnosed = true, diagnosed_duplicates = duplicate_count
             where tenant_id = ${id} and (not diagnosed or duplicate_count > diagnosed_duplicates)`;
@@ -554,9 +565,7 @@ export function createSyncEngine(deps: EngineDeps, tenants: TenantId[]): SyncEng
             returning object_key as record, last_error as error, attempts, seq`;
           const evidence: Evidence = {
             attempts,
-            webhookRejections: fresh.filter((r) => r.disposition === 'rejected').map((r) => ({
-              provider: r.provider, reason: (r.reason ?? 'malformed') as Evidence['webhookRejections'][number]['reason'], at: r.received_at,
-            })),
+            webhookRejections: refused.map((r) => ({ ...r, reason: 'bad_signature' })),
             duplicateDeliveries: inbox.flatMap((r) => Array.from({ length: r.dupes }, () => seen(r))),
             outOfOrderEvents: fresh.filter((r) => r.out_of_order).map(seen),
             sweepRecovered: fresh.filter((r) => r.disposition === 'recovered' && !r.reason).map(seen),
@@ -597,14 +606,6 @@ export function createSyncEngine(deps: EngineDeps, tenants: TenantId[]): SyncEng
             where tenant_id = ${id} and state <> 'resolved' and cause in ('AUTH_EXPIRED', 'PROVIDER_OUTAGE', 'RATE_LIMITED')
               and exists (select 1 from connections c
                 where c.tenant_id = i.tenant_id and c.provider = i.provider and (c.status <> 'active' or c.not_before > ${now}))`;
-          // A rejected webhook proves nothing about its content. The sweep's own copy of the event says which record it was,
-          // and by then the incident may have been resolved.
-          const late = fresh.filter((r) => r.reason === 'was_rejected' && r.object_key).map((r) => r.object_key!);
-          if (late.length) {
-            await tx`
-              update incidents set affected = ${merged(tx, late)}
-              where id = (select id from incidents where tenant_id = ${id} and cause = 'SIGNATURE_MISMATCH' order by detected_at desc limit 1)`;
-          }
           // A given-up record's incident closes when a later job for it went through, however busy the queue is.
           await tx`
             update incidents i set state = 'resolved', resolved_at = ${now}, actions = actions || 'Resolved: the record went through.'::text
@@ -613,10 +614,13 @@ export function createSyncEngine(deps: EngineDeps, tenants: TenantId[]): SyncEng
               order by j.seq desc limit 1) = 'done'`;
           const busy = await tx`select 1 from jobs where tenant_id = ${id} and state in ('ready', 'running') limit 1`;
           if (busy.length) continue;
+          // After a new secret the sweep still has to find what was rejected just before it: the same incident, not a second one.
           await tx`
-            update incidents set state = 'resolved', resolved_at = ${now}, actions = actions || 'Resolved: the cause was no longer seen and no job was waiting.'::text
+            update incidents i set state = 'resolved', resolved_at = ${now}, actions = actions || 'Resolved: the cause was no longer seen and no job was waiting.'::text
             where tenant_id = ${id} and state <> 'resolved' and cause <> 'GAVE_UP'
-              and not (cause = any(${findings.map((f) => f.cause)}::text[]))`;
+              and not (cause = any(${findings.map((f) => f.cause)}::text[]))
+              and not (cause = 'SIGNATURE_MISMATCH' and exists (select 1 from connections c where c.tenant_id = i.tenant_id
+                and c.provider = i.provider and c.webhook_secret_at > ${new Date(now.getTime() - SWEEP_GRACE_MS)}))`;
         }
       });
     },
@@ -628,9 +632,11 @@ export function createSyncEngine(deps: EngineDeps, tenants: TenantId[]): SyncEng
         if (!row) throw new Error(`no ${provider} connection`);
         const merged: Secrets = { ...unseal(deps.secretsKey, row.secrets_encrypted) };
         if (secrets.token) merged[provider === 'stripe' ? 'apiKey' : 'token'] = secrets.token;
-        if (secrets.webhookSecret) merged.webhookSecret = secrets.webhookSecret;
+        const newSecret = !!secrets.webhookSecret && secrets.webhookSecret !== merged.webhookSecret;
+        if (newSecret) merged.webhookSecret = secrets.webhookSecret;
         await tx`
           update connections set secrets_encrypted = ${seal(deps.secretsKey, merged)},
+            webhook_secret_at = case when ${newSecret} then ${clock.now()} else webhook_secret_at end,
             status = case when status = 'paused_auth' then 'active' else status end
           where provider = ${provider}`;
         await tx`
