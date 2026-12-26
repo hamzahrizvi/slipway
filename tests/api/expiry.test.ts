@@ -126,16 +126,16 @@ it('a sandbox that fails after its customer was stored is deleted at once', asyn
 });
 
 it('the first start of this version also deletes the demo customers of the versions that did not mark them', async () => {
-  const [demoOne, ...real] = (await db.admin<{ id: string }[]>`
-    insert into tenants (name) values ('Demo sandbox 1a2b3c4d (invented data, simulated accounts)'),
-      ('Demo sandbox Ltd'), ('Not a Demo sandbox 1a2b3c4d (invented data, simulated accounts)'), ('A customer') returning id`).map((r) => r.id);
-  await fillEveryTable(demoOne!);
+  const [demoOne, older, ...real] = (await db.admin<{ id: string }[]>`
+    insert into tenants (name) values ('Demo sandbox 1a2b3c4d (invented data, simulated accounts)'), ('sandbox-1a2b3c4d'),
+      ('sandbox-1a2b3c4d Ltd'), ('my-sandbox-1a2b3c4d'), ('sandbox-toys'), ('Demo sandbox Ltd'), ('Not a Demo sandbox 1a2b3c4d (invented data, simulated accounts)'), ('A customer') returning id`).map((r) => r.id);
+  for (const id of [demoOne!, older!]) await fillEveryTable(id);
   // As the product's own role: the owner of a hosted database is held by row-level security too.
   await db.sql.begin((tx) => tx.unsafe(readFileSync(path.join(MIGRATIONS_DIR, '008_mark_sandboxes.sql'), 'utf8')));
 
   await deleteLeftoverSandboxes(db.sql);
 
-  expect(zero(await rowsOf(demoOne!))).toEqual([]);
+  for (const id of [demoOne!, older!]) expect(zero(await rowsOf(id))).toEqual([]);
   for (const id of real) expect((await rowsOf(id)).tenants).toBe(1);
 });
 
