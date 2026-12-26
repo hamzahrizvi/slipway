@@ -54,9 +54,12 @@ const cases: [string, Partial<Evidence>, Partial<Finding>[]][] = [
     [{ cause: 'MISSED_WEBHOOK', side: 'provider', provider: 'stripe', severity: 'incident', evidenceCount: 1 }],
   ],
   [
-    'precedence: a bad signature explains the events the sweep recovered',
-    { webhookRejections: [badSignature()], sweepRecovered: [event(), event()] },
-    [{ cause: 'SIGNATURE_MISMATCH', provider: 'stripe', evidenceCount: 3 }],
+    'a webhook that never arrived is named next to one we rejected',
+    { webhookRejections: [{ ...badSignature(), record: 'cus_1' }], sweepRecovered: [{ ...event(), record: 'cus_2' }] },
+    [
+      { cause: 'SIGNATURE_MISMATCH', provider: 'stripe', evidenceCount: 1, records: ['cus_1'] },
+      { cause: 'MISSED_WEBHOOK', provider: 'stripe', evidenceCount: 1, records: ['cus_2'] },
+    ],
   ],
   [
     "one provider's bad signature does not explain another provider's missed webhook",

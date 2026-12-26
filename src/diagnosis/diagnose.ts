@@ -62,13 +62,12 @@ export function diagnose(evidence: Evidence): Finding[] {
       `${name} delivered ${n(late.length, 'webhook event')} after a newer event for the same record.`,
       `Nothing to do: the platform reads the current record from ${name} instead of trusting the event, so the late one changed nothing.`);
 
-    // Webhooks we rejected never reached the inbox, so the sweep finding them is the same problem, not a second one.
     const badSignatures = mine(evidence.webhookRejections.filter((r) => r.reason === 'bad_signature'));
     const swept = mine(evidence.sweepRecovered);
-    add('SIGNATURE_MISMATCH', 'customer_config', provider, 'incident', badSignatures.length ? [...badSignatures, ...swept] : [],
+    add('SIGNATURE_MISMATCH', 'customer_config', provider, 'incident', badSignatures,
       `We rejected ${n(badSignatures.length, 'webhook')} from ${name} because the signature did not match the signing secret on file.`,
       `Enter the current ${name} webhook signing secret in the connection settings, and the sweep will fetch the events rejected meanwhile.`);
-    add('MISSED_WEBHOOK', 'provider', provider, 'incident', badSignatures.length ? [] : swept,
+    add('MISSED_WEBHOOK', 'provider', provider, 'incident', swept,
       `${n(swept.length, 'event')} from ${name} never arrived as a webhook.`,
       `Nothing to do: the sweep fetched what was missed from ${name} and processed it.`);
 
