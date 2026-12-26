@@ -19,7 +19,7 @@ export interface ServerOptions {
   maxSandboxes?: number;
   sandboxTtlMs?: number;
   webDir?: string;
-  /** Behind a gateway: take the visitor's address from X-Forwarded-For, so the rate limit is per visitor. */
+  /** Behind a gateway that overwrites X-Visitor-Address with the visitor's address: count the rate limit by that. */
   trustProxy?: boolean;
   /** Log requests and server errors as JSON lines on stdout. Off in tests. */
   logger?: boolean;
@@ -50,7 +50,7 @@ export function buildServer(opts: ServerOptions) {
   const maxSandboxes = opts.maxSandboxes ?? 50;
   const ttlMs = opts.sandboxTtlMs ?? 3_600_000;
   const sandboxes = new Map<string, Sandbox>();
-  const app = Fastify({ bodyLimit: 16 * 1024, trustProxy: opts.trustProxy ?? false, logger: opts.logger ?? false });
+  const app = Fastify({ bodyLimit: 16 * 1024, logger: opts.logger ?? false });
 
   const sign = (id: string) => createHmac('sha256', opts.sessionSecret).update(id).digest('hex');
 
@@ -140,8 +140,9 @@ export function buildServer(opts: ServerOptions) {
     if (req.method === 'GET' || !req.url.startsWith('/api/')) return;
     const now = clock.now().getTime();
     if (now - windowStart >= WINDOW_MS) { writes.clear(); windowStart = now; }
-    const count = (writes.get(req.ip) ?? 0) + 1;
-    writes.set(req.ip, count);
+    const visitorAddress = (opts.trustProxy && String(req.headers['x-visitor-address'] ?? '')) || req.ip;
+    const count = (writes.get(visitorAddress) ?? 0) + 1;
+    writes.set(visitorAddress, count);
     if (count > WRITES_PER_WINDOW) refuse(429, 'Too many changes in a short time. Wait a few seconds and try again.');
   });
 

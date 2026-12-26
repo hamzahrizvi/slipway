@@ -44,6 +44,9 @@ policy `tenant_id = current_setting('app.tenant_id', true)::uuid`, with a second
 context (`current_setting('app.system', true) = 'on'`) see all rows. Row-level security does not narrow
 a worker down to its customers; the claim does (see Queue rules).
 
+Migration 001 gives both roles a fixed password for developer machines. Online `APP_DB_PASSWORD` is set, made by Terraform:
+every start gives `slipway_app` that password and leaves `slipway_lab` without one, so neither fixed password works there.
+
 | Table | Purpose | Key points |
 |---|---|---|
 | `tenants` | One per customer | `id`, `name`, `created_at`, `expires_at` (sandbox tenants), `live_at` (null until go-live passes) |

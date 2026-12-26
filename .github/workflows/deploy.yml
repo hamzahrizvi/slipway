@@ -1,7 +1,8 @@
 name: deploy
 
 # Manual only. Job "plan" builds the image and shows the Terraform plan. Job "apply" runs in the
-# protected "production" environment, so GitHub holds it until a reviewer approves.
+# protected "production" environment, so GitHub holds it until a reviewer approves. That is a setting on
+# GitHub, not in this file, so the first step looks whether it is really there and stops the deploy if not.
 # Setup (roles, variables, the environment) is in infra/README.md.
 on:
   workflow_dispatch:
@@ -15,7 +16,7 @@ concurrency:
 
 env:
   AWS_REGION: eu-west-2
-  TF_VERSION: 1.11.4
+  TF_VERSION: 1.17.3 # the version these files were checked with, here and in ci.yml
   TF_IN_AUTOMATION: "true"
   TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
 
@@ -25,6 +26,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
+      actions: read # lets the first step read the settings of the environment
       contents: read
       id-token: write # lets the job ask GitHub for the OIDC token AWS checks
     env:
@@ -33,6 +35,18 @@ jobs:
       TF_VAR_budget_email: ${{ secrets.BUDGET_EMAIL }}
       TF_VAR_image_tag: ${{ github.sha }}
     steps:
+      # Without a required reviewer (or without the environment) GitHub would run "apply" straight away.
+      - name: Stop unless a person must approve
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          reviewers=$(gh api "repos/$GITHUB_REPOSITORY/environments/production" \
+            --jq '[.protection_rules[]? | select(.type == "required_reviewers") | .reviewers[]?] | length') || reviewers=0
+          if ! [ "$reviewers" -gt 0 ]; then
+            echo "::error::Nobody has to approve this deploy, so it stops here and nothing was changed. On GitHub, open Settings, Environments, production, and add yourself under Required reviewers. See infra/README.md."
+            exit 1
+          fi
+
       - uses: actions/checkout@v4
 
       - uses: aws-actions/configure-aws-credentials@v4
