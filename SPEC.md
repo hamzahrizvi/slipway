@@ -97,7 +97,8 @@ expired", whether it failed or read a customer with no rows left. When a server 
   `closedwon`, then associate the deal to the customer's contact. A refund updates the deal.
 - A deleted Stripe customer marks the contact; it does not delete it.
 - `auth` errors pause the connection and hold its jobs. `rate_limit` sets `not_before`. Repeated `server` or
-  `timeout` errors open the circuit (`paused_outage`) and a single probe job closes it. A `validation` error
+  `timeout` errors open the circuit (`paused_outage`) and a single probe job closes it: a failed probe is let go of and the next one planned in one transaction, and the
+  tick plans one for any paused connection that has none waiting or running. A `validation` error
   naming a property pauses that flow only.
 
 - The sweep leaves an event alone for 30 seconds, because its webhook may still be on the way, and never looks
