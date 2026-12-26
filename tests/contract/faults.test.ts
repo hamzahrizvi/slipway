@@ -160,7 +160,6 @@ describe('stripe webhook faults: what the receiver would see', () => {
     expectDiagnosed('bad_signature', evidence({
       attempts: w.attempts,
       webhookRejections: [{ provider: 'stripe', reason: 'bad_signature', at }],
-      sweepRecovered: [{ provider: 'stripe', eventId: eventId(got[0]!), at }],
     }));
   });
 
