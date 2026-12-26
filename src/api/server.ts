@@ -9,12 +9,13 @@ import fastifyStatic from '@fastify/static';
 import type { Sql } from 'postgres';
 import { FAULT_TRUTH } from '../core/types.ts';
 import type { Clock, FaultId, GateId, World } from '../core/types.ts';
-import { withTenant } from '../db/pool.ts';
+import { withSystem, withTenant } from '../db/pool.ts';
 
 export interface ServerOptions {
   sql: Sql;
   clock: Clock;
-  createWorld: (opts: { sql: Sql; clock: Clock; seed: number; name?: string }) => Promise<World>;
+  /** Must store the customer under `sandbox.id`, with `sandbox.expiresAt` in the same transaction. */
+  createWorld: (opts: { sql: Sql; clock: Clock; seed: number; name: string; sandbox: { id: string; expiresAt: Date } }) => Promise<World>;
   sessionSecret: string;
   maxSandboxes?: number;
   sandboxTtlMs?: number;
@@ -26,9 +27,10 @@ export interface ServerOptions {
 }
 
 interface FeedEntry { id: number; at: string; kind: 'action' | 'fault' | 'effect' | 'recovery'; text: string }
-interface Sandbox { world: World; expiresAt: number; feed: FeedEntry[]; feedSeq: number; live: boolean }
+interface Sandbox { world: World; expiresAt: number; feed: FeedEntry[]; feedSeq: number; live: boolean; expired: boolean }
 
 const COOKIE = 'slipway_session';
+const EXPIRED = 'This sandbox has expired. Start a new one.';
 const WRITES_PER_WINDOW = 30;
 const WINDOW_MS = 10_000;
 const ROOT = path.resolve(import.meta.dirname, '../..');
@@ -54,12 +56,34 @@ export function buildServer(opts: ServerOptions) {
 
   const sign = (id: string) => createHmac('sha256', opts.sessionSecret).update(id).digest('hex');
 
-  // ponytail: an expired sandbox is only forgotten here. Its tenant rows stay in Postgres (tenants.expires_at
-  // is set for a cleaner to use); add the delete when World grows a dispose().
+  // An expired sandbox is forgotten, and its customer deleted: the tenant row takes everything it owns with it
+  // (the audit log has no link to it and stays). A delete that fails is tried again on the next beat.
+  const toDelete = new Set<string>();
+  const deleting = new Map<string, Promise<void>>();
+  const deleteExpired = () => {
+    for (const tenantId of toDelete) {
+      if (deleting.has(tenantId)) continue;
+      deleting.set(tenantId, withSystem(sql, (tx) => tx`delete from tenants where id = ${tenantId}`)
+        .then(() => { toDelete.delete(tenantId); })
+        .catch((err) => app.log.error(err, 'could not delete an expired demo customer; trying again'))
+        .finally(() => { deleting.delete(tenantId); }));
+    }
+  };
+  app.addHook('onClose', async () => { await Promise.all(deleting.values()); });
+
   const dropExpired = () => {
     const now = clock.now().getTime();
-    for (const [id, s] of sandboxes) if (s.expiresAt <= now) sandboxes.delete(id);
+    for (const [id, s] of sandboxes) {
+      if (s.expiresAt > now) continue;
+      sandboxes.delete(id);
+      s.expired = true;
+      if (s.world) toDelete.add(s.world.tenantId);
+    }
+    deleteExpired();
   };
+
+  // Which sandbox a request is using, so an answer made after that sandbox expired can be told apart.
+  const using = new WeakMap<FastifyRequest, Sandbox>();
 
   /** The caller's own sandbox, from the signed cookie. There is no other way to reach a world. */
   const visitor = (req: FastifyRequest): Sandbox => {
@@ -69,7 +93,9 @@ export function buildServer(opts: ServerOptions) {
     const got = Buffer.from(mac);
     if (!id || got.length !== want.length || !timingSafeEqual(got, want)) refuse(401, 'Start a sandbox first.');
     dropExpired();
-    return sandboxes.get(id) ?? refuse(401, 'This sandbox has expired. Start a new one.');
+    const s = sandboxes.get(id) ?? refuse(401, EXPIRED);
+    using.set(req, s);
+    return s;
   };
 
   const say = (s: Sandbox, kind: FeedEntry['kind'], text: string) => {
@@ -147,10 +173,19 @@ export function buildServer(opts: ServerOptions) {
   });
 
   // Our own refusals and Fastify's 4xx answers go out as written. Anything else is a fault of ours: logged, not shown.
+  // A request that was under way when its sandbox expired fails because its customer is gone: that is an expiry, not a fault.
   app.setErrorHandler((err: { statusCode?: number; refusal?: boolean; message: string }, req, reply) => {
+    if (using.get(req)?.expired) return reply.status(401).send({ error: EXPIRED });
     const status = err.statusCode && (err.refusal || (err.statusCode >= 400 && err.statusCode < 500)) ? err.statusCode : 500;
     if (status === 500) req.log.error(err);
     return reply.status(status).send({ error: status === 500 ? 'Something went wrong on the server.' : err.message });
+  });
+
+  // The same goes for one that did not fail: with the rows gone, a read finds an empty customer, which is not true.
+  app.addHook('onSend', async (req, reply, payload) => {
+    if (!using.get(req)?.expired) return payload;
+    reply.code(401).type('application/json; charset=utf-8');
+    return JSON.stringify({ error: EXPIRED });
   });
 
   // ---------- sandbox ----------
@@ -161,12 +196,17 @@ export function buildServer(opts: ServerOptions) {
     const id = randomUUID();
     const expiresAt = clock.now().getTime() + ttlMs;
     // Reserve the place before the slow part, so a burst of visitors cannot pass the cap together.
-    const s: Sandbox = { world: undefined as never, expiresAt, feed: [], feedSeq: 0, live: false };
+    const s: Sandbox = { world: undefined as never, expiresAt, feed: [], feedSeq: 0, live: false, expired: false };
     sandboxes.set(id, s);
     try {
-      s.world = await opts.createWorld({ sql, clock, seed: Math.floor(Math.random() * 2 ** 31), name: `Demo sandbox ${id.slice(0, 8)} (invented data, simulated accounts)` });
+      s.world = await opts.createWorld({
+        sql, clock, seed: Math.floor(Math.random() * 2 ** 31), name: `Demo sandbox ${id.slice(0, 8)} (invented data, simulated accounts)`,
+        sandbox: { id, expiresAt: new Date(expiresAt) },
+      });
     } catch (err) {
       sandboxes.delete(id);
+      toDelete.add(id); // it may have failed after its customer was stored
+      deleteExpired();
       throw err;
     }
     const local = ['localhost', '127.0.0.1', '[::1]', '::1'].includes(req.hostname.replace(/:\d+$/, ''));
