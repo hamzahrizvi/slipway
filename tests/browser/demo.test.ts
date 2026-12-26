@@ -10,13 +10,18 @@ import { type Browser, chromium } from 'playwright-core';
 import { afterAll, beforeAll, expect, onTestFailed, onTestFinished, test } from 'vitest';
 import { GATE_TITLES } from '../../src/core/types.ts';
 import { startDb } from '../../src/db/embedded.ts';
-import { createTestDb } from '../helpers/db.ts';
+import { createTestDb, type TestDb } from '../helpers/db.ts';
 
 const ROOT = path.resolve(import.meta.dirname, '../..');
 
 let address: string;
 let browser: Browser;
 let said = '';
+let admin: TestDb['admin'];
+// HOLD_FIRST_JOB=1 forces the case that otherwise happens now and then, just after go-live: a job for the first customer
+// is still waiting when the login is broken, so the incident lists two records and not one. The job is put back for an
+// hour before the login is broken and made due once it is, so nothing is skipped or slowed: it is a trial, not a pause.
+const holdFirstJob = process.env.HOLD_FIRST_JOB === '1';
 const cleanups: (() => unknown)[] = [];
 
 /** Builds the pages, makes a database, runs src/main.ts on it and opens the browser: all before the walk's limit counts. */
@@ -27,6 +32,7 @@ beforeAll(async () => {
 
   // Making the local database for the first time takes half a minute, once per copy of the code.
   const db = await createTestDb();
+  admin = db.admin;
   cleanups.push(() => db.drop());
   const url = new URL(await startDb());
   url.pathname = `/${db.admin.options.database}`;
@@ -106,14 +112,31 @@ test('a visitor takes the customer live, breaks the connection, puts it right an
   await page.getByText('Pending', { exact: true }).first().waitFor({ state: 'detached' });
 
   // Break the connection: the next change cannot get through.
+  if (holdFirstJob) {
+    const [first] = await admin<{ tenant_id: string; object_key: string }[]>`select tenant_id, object_key from jobs where kind = 'customer' order by seq limit 1`;
+    await admin`
+      insert into jobs (tenant_id, kind, object_key, run_at, created_at) values (${first!.tenant_id}, 'customer', ${first!.object_key}, now() + interval '1 hour', now())
+      on conflict (tenant_id, kind, object_key) where state = 'ready' do update set run_at = excluded.run_at`;
+  }
   await press('Expired login: off');
   await see('Expired login: on');
+  if (holdFirstJob) await admin`update jobs set run_at = now() where state = 'ready' and run_at > now()`;
   await add('Late Example', 'late@example.test');
   await open('Connections');
   const hubspot = page.getByRole('article').filter({ has: page.getByRole('heading', { name: 'HubSpot' }) });
   await hubspot.getByText('Paused: login refused').waitFor();
   await open('Break it');
   await customer('Late Example').getByText('Pending').waitFor();
+  // The incident is read while the connection is still paused, because only then does it take in every record that waits.
+  // Once the connection is back the change goes through within a moment, and an incident that was written just before it
+  // was added would never list it. How many records it lists is not fixed (a job left from go-live may be waiting too):
+  // that the customer added while the login was broken is on the list is.
+  const lateId = ((await (await page.request.get(new URL('/api/lab', address).href)).json()) as { stripe: { customers: { id: string; name: string }[] } })
+    .stripe.customers.find((c) => c.name === 'Late Example')!.id;
+  await open('Incidents');
+  await page.getByRole('link', { name: /^Login expired/ }).click();
+  const incident = page.getByRole('article');
+  await incident.locator('li code', { hasText: lateId }).waitFor();
 
   // Put it right: the change that was held goes through.
   await open('Connections');
@@ -126,11 +149,12 @@ test('a visitor takes the customer live, breaks the connection, puts it right an
   // The incident says what happened, and can be replayed.
   await open('Incidents');
   await page.getByRole('link', { name: /^Login expired/ }).click();
-  const incident = page.getByRole('article');
   // The state mark, not the word: an open incident has a row labelled "Resolved" too, with the value "Not yet".
   await incident.locator('.mark', { hasText: /^Resolved$/ }).waitFor();
   await incident.getByText("The customer's setup (HubSpot)").waitFor();
-  await incident.getByText('Affected records (1)').waitFor();
+  await incident.locator('li code', { hasText: lateId }).waitFor();
+  const listed = Number(/\((\d+)\)/.exec(await incident.locator('h3', { hasText: /^Affected records \(\d+\)$/ }).innerText())![1]);
+  const records = (n: number) => `${n} record${n === 1 ? '' : 's'}`;
   // What a replay does cannot be read on the page (the record is in sync already), but HubSpot hears from it:
   // the Connections card's "last event" is that call, and it moves only if the replay queued something.
   const lastHubspotCall = async () => {
@@ -139,10 +163,10 @@ test('a visitor takes the customer live, breaks the connection, puts it right an
   };
   const before = await lastHubspotCall();
   await press('Replay affected records');
-  await incident.getByText('Replayed: 1 record queued again.').waitFor();
+  await incident.getByText(`Replayed: ${records(listed)} queued again.`).waitFor();
   await expect.poll(lastHubspotCall, { timeout: left(), message: 'the replay queued nothing: HubSpot was not called again' }).not.toBe(before);
   await open('Break it');
-  await see(/Incident replayed: 1 record queued again/);
+  await see(new RegExp(`Incident replayed: ${records(listed)} queued again`));
   await customer('Late Example').getByText('In sync').waitFor();
 
   expect(broken).toEqual([]);
