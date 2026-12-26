@@ -86,8 +86,25 @@ describe('reconcile: nothing remembered yet', () => {
     }
   });
 
-  it('an empty value in Stripe wipes nothing, and nothing is remembered', () => {
+  it('an empty value in Stripe wipes nothing HubSpot has, and nothing is remembered', () => {
     expect(one('both', undefined, '', 'h')).toEqual({ toStripe: {}, toHubspot: {}, remember: {}, ask: [] });
+  });
+
+  it('empty on both sides is remembered as empty, so what is filled in later counts as a change', () => {
+    for (const owner of ['stripe', 'hubspot', 'both'] as const) {
+      const first = one(owner, undefined, '', '', 'ask');
+      expect(first).toEqual({ toStripe: {}, toHubspot: {}, remember: { f: '' }, ask: [] });
+    }
+    // the second sync, with what the first one remembered
+    const base = one('both', undefined, '', '', 'ask').remember.f;
+    expect(one('both', base, '', '111', 'ask').toStripe).toEqual({ f: '111' });
+    expect(one('hubspot', base, '', '111').toStripe).toEqual({ f: '111' });
+    expect(one('both', base, '222', '111', 'ask')).toEqual({
+      toStripe: {},
+      toHubspot: {},
+      remember: { f: '' },
+      ask: [{ field: 'f', stripe: '222', hubspot: '111' }],
+    });
   });
 
   it('nothing is ever written to Stripe', () => {

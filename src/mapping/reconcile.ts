@@ -37,8 +37,8 @@ export function reconcile(
     };
 
     if (b === undefined) {
-      // First sync: Stripe leads. An empty Stripe value wipes nothing and leaves nothing remembered.
-      if (s !== '') settle('stripe');
+      // First sync: Stripe leads. An empty Stripe value wipes nothing: if HubSpot has one, nothing is remembered.
+      if (s !== '' || h === '') settle('stripe');
     } else if (owner !== 'both') {
       settle(owner);
     } else if (s === b || s === h) {

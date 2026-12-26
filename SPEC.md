@@ -105,7 +105,8 @@ policy (`stripe_wins`, `hubspot_wins`, `ask`). `base` is what both sides held at
 | Setting | `base` | Stripe / HubSpot against `base` | Write | Remember |
 |---|---|---|---|---|
 | any | none | Stripe has a value | Stripe's value to HubSpot | Stripe's value |
-| any | none | Stripe is empty | nothing (nothing is ever written to Stripe now) | nothing |
+| any | none | Stripe is empty, HubSpot has a value | nothing (nothing is ever written to Stripe now) | nothing |
+| any | none | both are empty | nothing | the empty value, so a value filled in later counts as a change |
 | `stripe` | set | any | Stripe's value to HubSpot, if HubSpot differs (a change on HubSpot is put back) | Stripe's value |
 | `hubspot` | set | any | HubSpot's value to Stripe, if Stripe differs (a change on Stripe is put back) | HubSpot's value |
 | `both` | set | neither changed | nothing | `base` |
