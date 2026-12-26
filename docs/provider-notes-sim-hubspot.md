@@ -2,7 +2,8 @@
 
 `createHubSpotSim({ clock, seed })` in `src/sim/hubspot.ts`. State is in memory. It follows the wire format
 agreed for this project; where that differs from what the real API is believed to do, the agreed format wins
-and the doubt is listed here. Nothing below was checked against the live API.
+and the doubt is listed here. Nothing below was checked against the live API; the webhooks and the search follow
+HubSpot's public documentation, read on 26 December 2026.
 
 ## What it serves
 
@@ -13,7 +14,7 @@ and the doubt is listed here. Nothing below was checked against the live API.
 | `POST /crm/v3/properties/{type}` | **201** with the property; 409 if the name exists |
 | `POST /crm/v3/objects/{type}/batch/upsert` | 200 `{status: "COMPLETE", results}` each with `new` |
 | `PATCH /crm/v3/objects/{type}/{id}` | 200 with the object; 404 if missing |
-| `POST /crm/v3/objects/{type}/search` | 200 `{total, results}` |
+| `POST /crm/v3/objects/{type}/search` | 200 `{total, results}`, and `paging.next.after` while there are more |
 | `PUT /crm/v4/objects/deals/{dealId}/associations/default/contacts/{contactId}` | 200 `{}`; 404 if either is missing |
 
 Order of checks on every call: token (401), rate limit (429), then the route.
@@ -45,13 +46,87 @@ Order of checks on every call: token (401), rate limit (429), then the route.
 - **Batch upsert keyed on our own property answers 409 with the other contact's id when the email is taken.** Users
   report the same of the real service on HubSpot's forum, though its documentation does not mention it.
 
+## Webhooks
+
+`admin.registerWebhook(url)` gives the app's client secret. From then on `admin.dueDeliveries()` hands out what is due,
+signed, and `admin.reportDelivery(id, status)` says how it was answered, as in the simulated Stripe. Without a listener
+nothing is kept or sent, and a change from before it was registered is never sent. Contacts only, not deals.
+
+Pages this follows:
+
+- Payload, batches, retries: https://developers.hubspot.com/docs/api-reference/legacy/webhooks/guide and its newer copy
+  https://developers.hubspot.com/docs/api-reference/latest/webhooks/guide
+- Signatures: https://developers.hubspot.com/docs/api/webhooks/validating-requests and
+  https://developers.hubspot.com/docs/apps/developer-platform/build-apps/authentication/request-validation
+- Private apps, whose webhooks can only be set up by hand in the app's settings:
+  https://developers.hubspot.com/docs/apps/legacy-apps/private-apps/create-and-edit-webhook-subscriptions-in-private-apps
+- Search: https://developers.hubspot.com/docs/api-reference/search/guide
+- Ids after a merge: https://developers.hubspot.com/changelog/breaking-change-primary-record-id-now-preserved-after-merge
+
+**An event id is not promised to be unique.** Both guides say of `eventId`: "This value is not guaranteed to be unique."
+They also say a notification can arrive twice, and that order is not guaranteed (`occurredAt` gives it). The simulator's own
+ids are unique and in order, so a receiver that relies on that passes here and can lose a change on the real service.
+
+| What | Here |
+|---|---|
+| Kinds | `contact.creation`, `contact.deletion`, `contact.merge`, `contact.propertyChange` |
+| Every event | `objectId`, `subscriptionType`, `changeSource`, `eventId`, `subscriptionId`, `portalId`, `appId`, `occurredAt` (ms), `attemptNumber` (0 at first) |
+| An edit | one event for each changed field, with `propertyName` and `propertyValue`; an emptied field has `''` |
+| A merge | `primaryObjectId` (the one that stays), `mergedObjectIds`, `numberOfPropertiesMoved`; no `newObjectId`, because no new contact is made |
+| One delivery | a JSON array of up to 100 events, of any kinds and contacts |
+| Signature | `x-hubspot-signature-v3`: base64 HMAC-SHA256, keyed with the client secret, of method + decoded address + body + `x-hubspot-request-timestamp` (ms). Also the older `x-hubspot-signature`: hex SHA-256 of secret + body, with `x-hubspot-signature-version: v1` |
+| Not answered with a 2xx | the whole delivery again, same events, `attemptNumber` one higher; ten retries within 24 hours, then given up |
+
+- **Every field of a contact is subscribed to.** On the real service each field is a subscription of its own.
+- **`changeSource` is `INTEGRATION` for any write through the API and `CRM_UI` for a person.** It does not say which app
+  wrote, so another app's edit looks exactly like our own write coming back.
+- **A write of the value that is already there gives no event**, though it does move the time of the last change.
+
+Could not be confirmed in the documentation:
+
+- That an app hears about its own API writes. A HubSpot employee once wrote on the forum that it does not; users there
+  report that it does. The simulator sends them, which is the harder case.
+- That a new contact also gives one `contact.propertyChange` for each field it was made with. Users report it, and the
+  simulator does it.
+- That a write of an unchanged value gives no event, and what `propertyValue` is for an emptied field.
+- The values of `changeSource`: the guide's examples only show `ACADEMY` and `IMPORT`; the two used here come from the forum.
+- The name `subscriptionType`: the table of fields has it, but the guide's example has `eventType` in its place.
+- That v3 is sent with these webhooks. The guide describes only v1 for them; the signature page calls v3 the latest and
+  says requests also carry older versions. A receiver should check v3, since v1 does not cover the time.
+- What `objectId` is in a merge (here the contact that stays), and whether the other contact also gives a
+  `contact.deletion` (here it does not).
+- When the ten retries come (the times here are ours, from 10 seconds to 6 hours, without HubSpot's random spread), and
+  whether a 3xx is retried: the guide names 4xx, 5xx, no connection and no answer in five seconds. Here anything but a 2xx is.
+- A merge keeps the id of the contact that stays. The changelog makes that the rule from 1 March 2027; until then the real
+  service makes a new contact with a new id unless the account has opted in.
+
+## The time of the last change
+
+Every write to a contact, a merge included, moves `updatedAt`. The same time can be read as the property
+`lastmodifieddate`, on a get or a search that names it, and searched on:
+
+    {"filterGroups": [{"filters": [{"propertyName": "lastmodifieddate", "operator": "GTE", "value": "<ms>"}]}],
+     "sorts": [{"propertyName": "lastmodifieddate", "direction": "ASCENDING"}], "limit": 100, "after": "100"}
+
+- 10 results a page unless `limit` says otherwise, at most 200. `paging.next.after` is there only while there are more.
+  Paging stops at 10,000 results with a 400, as documented. A contact that changes between two pages moves to the end,
+  so the others move up one and one of them can be missed.
+- Without `sorts` the order is that of creation, as documented.
+- **A deleted or merged-away contact is in no search**, so polling alone never learns of it.
+- The real search is a few moments behind and takes five calls a second. Here it is up to date at once and only the
+  ordinary limit counts.
+- `lastmodifieddate` is not in the list of properties, so writing it is refused as an unknown property. The real API lists
+  it as read-only. Deals have `hs_lastmodifieddate` on the real service and nothing here.
+
 ## Left out on purpose
 
 - Scopes are returned by token info but not enforced: no 403.
 - Property values are not checked against the property type; everything is stored as a string.
-- Emails are compared exactly; the real API lower-cases them.
-- Objects carry only the properties written to them (no `hs_object_id`, `createdate`, `lastmodifieddate`).
-- Search supports `EQ` only (anything else is a 400), has no paging.
+- Objects carry only the properties written to them (no `hs_object_id`, `createdate`), apart from
+  `lastmodifieddate` as above.
+- Search supports `EQ`, and `GTE` on a contact's `lastmodifieddate`. Any other operator or sort is a 400.
+- Links between deals and contacts give no webhook. A contact that was deleted cannot be restored, and one that was merged
+  away is a 404 (the real API answers with the contact that stays).
 - Archiving a property also drops its values from existing objects. Renaming moves them to the new name.
 - `opts.timeoutMs` is ignored: the simulator always answers. Timeouts belong to the fault layer.
 - The seed only shapes tokens (`pat-sim-<seed>-<n>`), correlation ids and `hubId`. Nothing is random.
