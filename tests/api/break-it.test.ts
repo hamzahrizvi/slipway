@@ -2,7 +2,7 @@
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import { buildServer } from '../../src/api/server.ts';
 import type { FaultId, World } from '../../src/core/types.ts';
-import { FAULT_TRUTH, GATE_TITLES } from '../../src/core/types.ts';
+import { FAULT_TRUTH, FAULTS, GATE_TITLES } from '../../src/core/types.ts';
 import { createManualClock } from '../../src/lab/clock.ts';
 import { createWorld } from '../../src/lab/world.ts';
 import { liveFor } from '../../src/score/run.ts';
@@ -25,7 +25,7 @@ afterAll(() => db?.drop());
 /** A new visitor who has finished the go-live checklist. `wait` is time passing while they watch. */
 async function visitor() {
   const cookie = String((await app.inject({ method: 'POST', url: '/api/sandbox' })).headers['set-cookie']).split(';')[0]!;
-  const call = async (method: 'GET' | 'POST' | 'DELETE', url: string, payload?: object) => {
+  const call = async (method: 'GET' | 'POST' | 'PATCH' | 'DELETE', url: string, payload?: object) => {
     const res = await app.inject({ method, url, headers: { cookie }, payload });
     expect(res.statusCode, `${method} ${url}`).toBe(200);
     return res.json();
@@ -108,3 +108,153 @@ for (const fault of Object.keys(FAULT_TRUTH) as FaultId[]) {
     expect(await v.unsynced()).toEqual([]);
   }, 60_000);
 }
+
+// ---------- Activity ----------
+
+interface Line { id: number; at: string; kind: string; text: string; incidentId: string | null }
+type Visitor = Awaited<ReturnType<typeof visitor>>;
+const feed = async (v: Visitor): Promise<Line[]> => (await v.call('GET', '/api/lab')).feed;
+const firstCustomer = async (v: Visitor) => (await v.call('GET', '/api/lab')).stripe.customers[0].id as string;
+const rename = async (v: Visitor, id: string, name = 'Renamed Customer') => v.call('PATCH', `/api/lab/customers/${id}`, { name });
+
+const CHANGES = {
+  'a customer added': (v: Visitor) => v.addCustomer(),
+  'a customer edited': async (v: Visitor) => rename(v, await firstCustomer(v)),
+  'a payment': async (v: Visitor) => v.pay(await firstCustomer(v)),
+};
+/** The changes that the text under a fault's button says set it off. */
+function setOffBy(fault: FaultId): (keyof typeof CHANGES)[] {
+  const said = FAULTS[fault].simulates;
+  if (said.includes('Any change sets it off.')) return ['a customer added', 'a customer edited', 'a payment'];
+  if (said.includes('A customer added or edited sets it off.')) return ['a customer added', 'a customer edited'];
+  if (said.includes('A payment sets it off')) return ['a payment'];
+  throw new Error(`the text of ${fault} does not name what sets it off`);
+}
+
+for (const fault of Object.keys(FAULT_TRUTH) as FaultId[]) {
+  for (const change of setOffBy(fault)) {
+    it(`Activity, ${fault} set off by ${change}: one line when it is noticed, one when it is resolved, and its text is true`, async () => {
+      const v = await visitor();
+      await v.call('POST', `/api/lab/faults/${fault}`);
+      await CHANGES[change](v);
+      await v.wait(75_000); // a crashed worker is noticed when its minute's lease runs out
+      const { activeFaults } = await v.call('GET', '/api/lab');
+      const stays = /It stays on until you switch it off/.test(FAULTS[fault].simulates);
+      expect(/It ends by itself/.test(FAULTS[fault].simulates)).toBe(!stays);
+      expect(activeFaults).toEqual(stays ? [fault] : []);
+      await v.call('DELETE', `/api/lab/faults/${fault}`);
+      await v.wait(2 * 60_000);
+
+      const lines = await feed(v);
+      const incidents: { id: string; cause: string; state: string }[] = await v.call('GET', '/api/incidents');
+      const noticed = lines.filter((l) => l.text.startsWith('Slipway noticed: '));
+      const resolved = lines.filter((l) => l.text.startsWith('Resolved: '));
+      expect(noticed).toHaveLength(1);
+      if (fault === 'duplicate_webhook' || fault === 'out_of_order') {
+        expect(incidents).toEqual([]);
+        expect(resolved).toEqual([]);
+        expect(noticed[0]).toMatchObject({ kind: 'effect', incidentId: null, text: expect.stringMatching(/othing is needed\.$/) });
+      } else {
+        expect(incidents).toMatchObject([{ cause: FAULT_TRUTH[fault].cause, state: 'resolved' }]);
+        expect(noticed[0]).toMatchObject({ kind: 'effect', incidentId: incidents[0]!.id });
+        expect(resolved).toMatchObject([{ kind: 'recovery', incidentId: incidents[0]!.id }]);
+        expect(lines.indexOf(resolved[0]!)).toBeLessThan(lines.indexOf(noticed[0]!)); // newest first
+      }
+      expect(lines.filter((l) => l.text.startsWith('HubSpot: '))).toHaveLength(1); // the change itself arrived
+      expect(lines.map((l) => l.at)).toEqual(lines.map((l) => l.at).toSorted().reverse());
+      // Faults go by the name on their button.
+      expect(lines.map((l) => l.text)).toContain(`Fault switched on: ${FAULTS[fault].title}.`);
+      for (const code of [...Object.keys(FAULT_TRUTH), ...Object.values(FAULT_TRUTH).map((t) => t.cause)]) {
+        expect(lines.filter((l) => l.text.includes(code)), code).toEqual([]);
+      }
+    }, 60_000);
+  }
+}
+
+it('Activity: a customer added, edited and paid for gets one line each, when HubSpot has it, in two tabs that never stop asking', async () => {
+  const v = await visitor();
+  const watch = async (ms: number) => {
+    for (let t = 0; t < ms; t += 1_000) {
+      await v.wait(1_000);
+      await Promise.all([feed(v), feed(v)]);
+    }
+  };
+  const arrived = async () => (await feed(v)).filter((l) => l.text.startsWith('HubSpot: ')).map((l) => l.text).reverse();
+  await v.call('POST', '/api/lab/faults/auth_expired');
+  const customer = await v.addCustomer();
+  await watch(10_000);
+  expect(await arrived()).toEqual([]); // HubSpot refuses it
+  await v.call('DELETE', '/api/lab/faults/auth_expired');
+  await watch(20_000);
+  const contact = v.world.hubspot.admin.snapshot().contacts.find((c) => c.properties.stripe_customer_id === customer)!;
+  const added = `HubSpot: contact Dara Whitlock (${contact.id}) is up to date with Stripe customer ${customer}.`;
+  expect(await arrived()).toEqual([added]);
+
+  // Nobody looks at the page between these two edits, and each still gets its line.
+  await rename(v, customer, 'Dara First');
+  await v.wait(10_000);
+  await rename(v, customer, 'Dara Second');
+  await v.wait(10_000);
+  const payment = await v.pay(customer);
+  await watch(10_000);
+  const deal = v.world.hubspot.admin.snapshot().deals.find((d) => d.properties.stripe_payment_intent_id === payment.id)!;
+  expect(await arrived()).toEqual([
+    added,
+    added.replace('Dara Whitlock', 'Dara First'),
+    added.replace('Dara Whitlock', 'Dara Second'),
+    `HubSpot: deal ${payment.description} (${deal.id}) is up to date with Stripe payment ${payment.id}.`,
+  ]);
+  const lines = await feed(v);
+  expect(lines.filter((l) => l.incidentId)).toHaveLength(2);
+  expect(new Set(lines.map((l) => l.id)).size).toBe(lines.length);
+}, 60_000);
+
+it('Activity: two tabs that press one fault at the same moment get one line, and a replay links to its incident', async () => {
+  const v = await visitor();
+  await Promise.all([v.call('POST', '/api/lab/faults/rate_limit'), v.call('POST', '/api/lab/faults/rate_limit')]);
+  await v.addCustomer();
+  await v.wait(10_000);
+  await Promise.all([v.call('DELETE', '/api/lab/faults/rate_limit'), v.call('DELETE', '/api/lab/faults/rate_limit')]);
+  const [incident] = await v.call('GET', '/api/incidents');
+  await v.call('POST', `/api/incidents/${incident.id}/replay`);
+  const lines = await feed(v);
+  expect(lines.filter((l) => l.text.startsWith('Fault switched')).map((l) => l.text))
+    .toEqual(['Fault switched off: Rate limit.', 'Fault switched on: Rate limit.']);
+  expect(lines.find((l) => l.text.startsWith('Incident replayed'))).toMatchObject({ incidentId: incident.id });
+}, 60_000);
+
+it('Activity: a fault that raises no incident is said again only when it is switched on again', async () => {
+  const v = await visitor();
+  const noticed = async () => (await feed(v)).filter((l) => l.text.startsWith('Slipway noticed: ')).length;
+  await v.call('POST', '/api/lab/faults/duplicate_webhook');
+  const customer = await v.addCustomer();
+  await v.wait(10_000);
+  await v.pay(customer);
+  await v.wait(10_000);
+  expect(await noticed()).toBe(1);
+  await v.call('DELETE', '/api/lab/faults/duplicate_webhook');
+  await v.call('POST', '/api/lab/faults/duplicate_webhook');
+  await v.wait(10_000);
+  expect(await noticed()).toBe(1);
+  await v.pay(customer);
+  await v.wait(10_000);
+  expect(await noticed()).toBe(2);
+}, 60_000);
+
+it("a renamed customer that shares another one's contact is told its name was not copied, on its row and once in Activity", async () => {
+  const v = await visitor();
+  const row = async (id: string) => (await v.call('GET', '/api/lab')).stripe.customers.find((c: { id: string }) => c.id === id);
+  // The invented company has one person twice: the second one shares the first one's contact.
+  const second = (await v.call('GET', '/api/lab')).stripe.customers.find((c: { sharedContactId: string | null }) => c.sharedContactId);
+  expect(second.note).toBeNull(); // same name: there is nothing to say
+  await rename(v, second.id, 'Someone Else');
+  await v.wait(10_000);
+  const note = "Joren Akintola's details stand: the name Someone Else was not copied.";
+  expect(await row(second.id)).toMatchObject({ sync: 'in_sync', sharedContactId: second.sharedContactId, note });
+  await v.wait(10_000);
+  const about = (await feed(v)).filter((l) => l.text.startsWith('HubSpot: '));
+  expect(about.map((l) => l.text)).toEqual([
+    `HubSpot: Stripe customer ${second.id} shares contact Joren Akintola (${second.sharedContactId}), which has the same email. ${note}`,
+  ]);
+  expect((await row(await firstCustomer(v))).note).toBeNull();
+}, 60_000);
