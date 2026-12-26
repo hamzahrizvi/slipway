@@ -76,3 +76,7 @@ test('the nightly job fails when the score script fails (static check: the workf
 test('adding a customer does not remount the form (static check: no DOM test environment here)', () => {
   expect(read('web/src/App.tsx')).not.toContain('key={customers.length}');
 });
+
+test('the Incidents page says that a change given up on shows there (static check: no DOM test environment here)', () => {
+  expect(read('web/src/App.tsx')).toContain('A change that still fails after five tries is given up on');
+});

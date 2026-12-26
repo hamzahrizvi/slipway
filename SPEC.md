@@ -50,7 +50,7 @@ a worker down to its customers; the claim does (see Queue rules).
 | `connections` | One per tenant and provider | `status` (`active`, `paused_auth`, `paused_outage`, `disconnected`), `not_before` (rate-limit pause), encrypted secrets, `api_base_url` |
 | `mappings` | Versioned `MappingDoc` per tenant and flow | unique `(tenant_id, flow, version)`, `active` flag, `flow_paused` |
 | `inbox_events` | Every webhook received | unique `(tenant_id, provider, event_id)`; `disposition` (`accepted`, `duplicate`, `rejected`, `recovered`); raw body |
-| `jobs` | The queue | `kind`, `object_key`, `state` (`ready`, `running`, `done`, `dead`), `run_at`, `attempts`, `locked_by`, `locked_at`, `last_error`; unique partial index on `(tenant_id, kind, object_key) where state = 'ready'` |
+| `jobs` | The queue | `kind`, `object_key`, `state` (`ready`, `running`, `done`, `dead`), `run_at`, `attempts`, `locked_by`, `locked_at`, `last_error`, `diagnosed` (a dead job that has raised its incident); unique partial index on `(tenant_id, kind, object_key) where state = 'ready'` |
 | `links` | Stripe id to HubSpot id | unique `(tenant_id, stripe_type, stripe_id)`; `synced_hash`, `synced_at` |
 | `attempts` | Every outbound call | the `Attempt` type plus `tenant_id`, `job_id` |
 | `incidents` | Open and past findings | `cause`, `side`, `provider`, `state` (`open`, `recovering`, `resolved`), `detected_at`, `resolved_at`, `summary`, `fix` |
@@ -61,7 +61,8 @@ a worker down to its customers; the claim does (see Queue rules).
 ## Queue rules
 
 - **Coalescing:** at most one `ready` job per object. Enqueueing again for the same object keeps the existing
-  job and takes the earlier `run_at`. Events are hints; the handler reads the truth from the provider.
+  job and takes the earlier `run_at`. A job that has used an attempt and waits for its next one keeps its own `run_at`,
+  so a burst of changes cannot use up the attempts. Events are hints; the handler reads the truth from the provider.
 - **One object at a time:** a `ready` job is not claimable while another job with the same `object_key` is
   `running`.
 - **Who may claim what:** a worker is set up with the customers it serves (`createSyncEngine(deps, tenants)`) and
@@ -73,6 +74,9 @@ a worker down to its customers; the claim does (see Queue rules).
 - **Go-live:** no job of a tenant is claimed, not even a probe, until `tenants.live_at` is set. Webhooks are
   stored and jobs queued meanwhile.
 - **Failure:** backoff with jitter, capped; after the last attempt the job is `dead` with its last error.
+- **Given up:** the next tick turns a dead job into a `GAVE_UP` incident that names the record and the last error in
+  plain words; whose side it is on follows from that error. A record has at most one open: another give-up updates it.
+  It closes when a later job for that record goes through, replayed or not, and never just because the queue is quiet.
 - **Lease:** a `running` job whose `locked_at` is older than the lease goes back to `ready`, put there by a worker that
   serves its customer. Handlers are therefore idempotent.
 - The current time is always passed in from the `Clock`, never `now()` in SQL.

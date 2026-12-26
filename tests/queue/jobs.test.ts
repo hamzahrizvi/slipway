@@ -282,3 +282,15 @@ test('jobs left behind by a customer without a worker are not even read when ano
   expect(rowsRead).toBeGreaterThan(0);
   expect(rowsRead).toBeLessThan(20);
 });
+
+test('a new change to a job waiting for its next try does not bring that try forward', async () => {
+  const id = await add({ kind: 'sync', objectKey: 'customer:cus_1' });
+  await claim(db.sql, 'w1', t0);
+  await fail(db.sql, id, 'w1', 'boom', t0, () => 1); // next try in one second
+  for (let i = 1; i <= MAX_ATTEMPTS; i++) {
+    expect(await add({ kind: 'sync', objectKey: 'customer:cus_1' }, at(i / 10))).toBe(id);
+    expect(await claim(db.sql, 'w1', at(i / 10))).toBeNull(); // was: claimed at once, so a burst used up every try
+  }
+  expect(await row(id)).toMatchObject({ attempts: 1, run_at: at(1) });
+  expect((await claim(db.sql, 'w1', at(1)))?.attempts).toBe(2);
+});

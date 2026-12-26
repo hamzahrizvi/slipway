@@ -280,7 +280,8 @@ export type Cause =
   | 'AMBIGUOUS_TIMEOUT'
   | 'SCHEMA_DRIFT'
   | 'WORKER_CRASH'
-  | 'EMAIL_CONFLICT'; // not one of the lab's faults: two customers' own data collide
+  | 'EMAIL_CONFLICT' // not one of the lab's faults: two customers' own data collide
+  | 'GAVE_UP'; // not a fault either: a job used its last attempt
 
 /** Whose side the problem is on: the customer's setup, the provider, or our own platform. */
 export type Side = 'customer_config' | 'provider' | 'platform';
@@ -297,6 +298,7 @@ export const CAUSE_TITLES: Record<Cause, string> = {
   SCHEMA_DRIFT: 'A mapped field was removed or changed',
   WORKER_CRASH: 'Worker crashed',
   EMAIL_CONFLICT: 'Email already in use',
+  GAVE_UP: 'A change was given up on',
 };
 
 export const SIDE_TITLES: Record<Side, string> = {
@@ -347,6 +349,8 @@ export interface Evidence {
   openCircuits: Provider[];
   /** Customers whose email could not be written, because another HubSpot contact has it. Reported for as long as it is so. */
   emailConflicts: { record: string }[];
+  /** Jobs that used their last attempt, oldest first, with the last error as the queue kept it. */
+  givenUp: { record: string; error: string; attempts: number }[];
 }
 
 export interface Finding {

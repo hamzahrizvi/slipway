@@ -79,7 +79,11 @@ it('a job that was given up on is listed in the runbook until the record goes th
   w.hubspot.handle = async (req, o) => (req.body?.includes(id) ? { status: 400, headers: {}, body: '{"category":"VALIDATION_ERROR"}' } : real(req, o));
   w.stripe.admin.updateCustomer(id, { name: 'Never Arrives' });
   await w.settle();
-  expect(text(await doc('runbook'))).toContain(`Given up after 5 attempts: ${id}`);
+  const given = text(await doc('runbook'));
+  expect(given).toContain(`Given up after 5 attempts: ${id}`);
+  expect(given).toMatch(new RegExp(`Open incident since .*${CAUSE_TITLES.GAVE_UP}\\. Records: ${id}`));
+  expect(given).not.toContain('No incident is raised for that alone');
+  expect(given).toContain('an incident is raised that names the record and the last error');
   w.hubspot.handle = real;
   w.stripe.admin.updateCustomer(id, { name: 'Does Arrive' });
   await w.settle();
