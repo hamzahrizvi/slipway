@@ -20,6 +20,7 @@ function stubWorld(tenantId: string) {
           customers.push(c);
           return c;
         },
+        updateCustomer: () => {},
         snapshot: () => ({ customers, paymentIntents: [], charges: [], events: [] }),
       },
     },
