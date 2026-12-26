@@ -1,15 +1,21 @@
 // Lab code: runs the score from the command line, in a throwaway database.
 //   node src/score/cli.ts [--faults 50] [--seed 7] [--record]   a run; --record keeps it in score/history
 //   node src/score/cli.ts --world 123456                        plays one world again and prints each episode
-// Exits 1 when the run failed.
+//   node src/score/cli.ts --stories 1000 [--seed 7]             plays random stories and prints those that failed
+//   node src/score/cli.ts --story 123456                        plays one story again and prints its steps
+// Exits 1 when the run, or a story, failed.
 import { mkdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { createTestDb } from '../lab/scratch-db.ts';
 import { playWorld, runScore } from './run.ts';
+import { LEFT_OUT, playStory, runStories, told } from './stories.ts';
 
 const { values } = parseArgs({
-  options: { faults: { type: 'string' }, seed: { type: 'string' }, world: { type: 'string' }, record: { type: 'boolean' } },
+  options: {
+    faults: { type: 'string' }, seed: { type: 'string' }, world: { type: 'string' }, record: { type: 'boolean' },
+    stories: { type: 'string' }, story: { type: 'string' },
+  },
 });
 const whole = (name: string, value: string | undefined, fallback: number): number => {
   const n = value === undefined ? fallback : Number(value);
@@ -18,13 +24,30 @@ const whole = (name: string, value: string | undefined, fallback: number): numbe
 };
 
 const LANES = 4;
-const dbs = await Promise.all(Array.from({ length: values.world === undefined ? LANES : 1 }, createTestDb));
+const one = values.world !== undefined || values.story !== undefined;
+const dbs = await Promise.all(Array.from({ length: one ? 1 : LANES }, createTestDb));
+const startedAt = new Date();
+const seed = whole('seed', values.seed, startedAt.getTime() % 2 ** 31);
+const seconds = () => Math.round((Date.now() - startedAt.getTime()) / 1000);
 try {
   if (values.world !== undefined) {
     console.log(JSON.stringify(await playWorld(dbs[0]!.sql, whole('world', values.world, 0)), null, 2));
+  } else if (values.story !== undefined) {
+    const story = await playStory(dbs[0]!.sql, whole('story', values.story, 0));
+    console.log(told(story));
+    console.log(`Left out of the stories: ${LEFT_OUT}.`);
+    if (story.wrong.length) process.exitCode = 1;
+  } else if (values.stories !== undefined) {
+    const stories = await runStories({
+      lanes: dbs.map((d) => d.sql), seed, stories: whole('stories', values.stories, 0),
+      onStory: (played) => { if (played.length % 100 === 0) console.log(`${played.length} stories, ${played.filter((s) => s.wrong.length).length} failed, ${seconds()} s`); },
+    });
+    const failed = stories.filter((s) => s.wrong.length);
+    for (const s of failed) console.log(told(s));
+    console.log(`seed ${seed}: ${failed.length || !stories.length ? 'failed' : 'passed'}. ${stories.length} stories, ${failed.length} failed, ${seconds()} s.`);
+    console.log(`Left out of the stories: ${LEFT_OUT}.`);
+    if (failed.length || !stories.length) process.exitCode = 1;
   } else {
-    const startedAt = new Date();
-    const seed = whole('seed', values.seed, startedAt.getTime() % 2 ** 31);
     const run = await runScore({
       lanes: dbs.map((d) => d.sql), seed, startedAt, faults: whole('faults', values.faults, 50),
       onWorld: (done) => { if (done.length % 50 === 0) console.log(`${done.length} faults, ${done.filter((e) => e.correct).length} named correctly`); },
@@ -35,7 +58,7 @@ try {
         + ` lost ${f.lost.length}, duplicated ${f.duplicated.length}, mismatched ${f.mismatched.join(' ') || 0}, unresolved ${f.unresolved}${f.error ? `, error: ${f.error}` : ''}`);
     }
     if (run.failures.length > 20) console.log(`and ${run.failures.length - 20} more failures`);
-    console.log(`seed ${run.seed}: ${run.status}. ${run.faultsInjected} faults, ${run.recordsLost} lost, ${run.recordsDuplicated} duplicated, ${run.recordsMismatched} mismatched, ${run.causesCorrect} of ${run.causesTotal} causes named correctly, ${Math.round((Date.now() - startedAt.getTime()) / 1000)} s.`);
+    console.log(`seed ${run.seed}: ${run.status}. ${run.faultsInjected} faults, ${run.recordsLost} lost, ${run.recordsDuplicated} duplicated, ${run.recordsMismatched} mismatched, ${run.causesCorrect} of ${run.causesTotal} causes named correctly, ${seconds()} s.`);
     if (values.record) {
       const dir = path.resolve(import.meta.dirname, '../../score/history');
       mkdirSync(dir, { recursive: true });
