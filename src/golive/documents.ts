@@ -72,7 +72,7 @@ function testReport(gates: Gate[], runs: Run[]): string {
 const at = new Date(0);
 const NONE: Evidence = {
   attempts: [], webhookRejections: [], duplicateDeliveries: [], outOfOrderEvents: [], sweepRecovered: [], expiredLeases: [],
-  openCircuits: [], emailConflicts: [],
+  openCircuits: [], emailConflicts: [], givenUp: [],
 };
 const event = { provider: 'stripe', eventId: 'evt', at } as const;
 const failed = (errorClass: Attempt['errorClass'], code: string | null = null): Partial<Evidence> => ({
@@ -87,6 +87,7 @@ const EXAMPLES: Record<Cause, Partial<Evidence>> = {
   SIGNATURE_MISMATCH: { webhookRejections: [{ provider: 'stripe', reason: 'bad_signature', at }] },
   SCHEMA_DRIFT: failed('validation', 'PROPERTY_DOESNT_EXIST'),
   EMAIL_CONFLICT: { emailConflicts: [{ record: '' }] },
+  GAVE_UP: { givenUp: [{ record: 'cus_example', error: 'hubspot validation VALIDATION_ERROR', attempts: MAX_ATTEMPTS }] },
   PROVIDER_OUTAGE: { ...failed('server'), openCircuits: ['hubspot'] },
   RATE_LIMITED: failed('rate_limit'),
   AMBIGUOUS_TIMEOUT: failed('timeout'),
@@ -107,7 +108,8 @@ interface Now {
 function runbook(now: Now): string {
   const causes = (Object.keys(EXAMPLES) as Cause[]).map((cause) => {
     const f = diagnose({ ...NONE, ...EXAMPLES[cause] }).find((x) => x.cause === cause)!;
-    return [CAUSE_TITLES[cause], f.summary, SIDE_TITLES[f.side], f.fix];
+    // Whose side a give-up is on follows from its last error, so the example cannot say.
+    return [CAUSE_TITLES[cause], f.summary, cause === 'GAVE_UP' ? 'Depends on the last error' : SIDE_TITLES[f.side], f.fix];
   });
   const secs = (ms: number) => `${ms / 1000} seconds`;
   return `<h2>The connection</h2>${list([
@@ -124,9 +126,10 @@ function runbook(now: Now): string {
   <h2>How to</h2>
   <h3>Reconnect an account</h3><p>Connections page, Reconnect. Jobs that were held run by themselves afterwards. None of them has used up an attempt.</p>
   <h3>Replay an incident</h3><p>Incidents page, Replay affected records. Each record is read from Stripe as it is at that moment and written to the same HubSpot record as before, so a replay is safe at any time and as often as you like.</p>
-  <h3>Get a change through that was given up on</h3><p>Fix the reason given above, then change the record in Stripe or replay an incident that lists it.</p>
+  <h3>Get a change through that was given up on</h3><p>Its incident names the record and the last error. Put that right, then Incidents page, Replay affected records. The incident closes once the record has gone through.</p>
   <h2>What it does by itself</h2>${list([
-    `A failed job is tried ${MAX_ATTEMPTS} times, with a longer wait each time. After that it is given up and listed above. No incident is raised for that alone, so look here when a record is missing.`,
+    `A failed job is tried ${MAX_ATTEMPTS} times, with a longer wait each time. After that it is given up, listed above, and an incident is raised that names the record and the last error.`,
+    'A new change to a record that is waiting for its next try waits with it, so a burst of changes cannot use up the tries.',
     `A webhook that has not arrived after ${secs(SWEEP_GRACE_MS)} is fetched from Stripe's own event log.`,
     `When a provider is down, calls to it stop and one test call is made every ${secs(PROBE_EVERY_MS)} until it answers.`,
     `A job whose worker has stopped is given to another one after ${secs(LEASE_MS)}.`,

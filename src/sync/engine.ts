@@ -509,6 +509,10 @@ export function createSyncEngine(deps: EngineDeps, tenants: TenantId[]): SyncEng
           const seen = (r: (typeof inbox)[number]) => ({ provider: r.provider, eventId: r.event_id ?? '', at: r.received_at, record: r.object_key });
           const conflicts = await tx<{ record: string }[]>`
             select stripe_id as record from links where tenant_id = ${id} and email_held_by is not null order by stripe_id`;
+          const dead = await tx<(Evidence['givenUp'][number] & { seq: string })[]>`
+            update jobs set diagnosed = true
+            where tenant_id = ${id} and state = 'dead' and not diagnosed and kind in ('customer', 'payment')
+            returning object_key as record, last_error as error, attempts, seq`;
           const evidence: Evidence = {
             attempts,
             webhookRejections: fresh.filter((r) => r.disposition === 'rejected').map((r) => ({
@@ -520,6 +524,7 @@ export function createSyncEngine(deps: EngineDeps, tenants: TenantId[]): SyncEng
             expiredLeases: crashed.filter((j) => j.tenant_id === id).map((j) => ({ jobId: j.id, at: now, record: j.object_key })),
             openCircuits: paused.filter((c) => c.tenant_id === id).map((c) => c.provider),
             emailConflicts: [...conflicts],
+            givenUp: dead.toSorted((a, b) => Number(a.seq) - Number(b.seq)),
           };
           const findings = diagnose(evidence);
           for (const f of findings) {
@@ -531,10 +536,16 @@ export function createSyncEngine(deps: EngineDeps, tenants: TenantId[]): SyncEng
               continue;
             }
             // Still happening: the open incident takes the new records in, and is open again if a replay was under way.
-            const open = await tx`
-              update incidents set affected = ${merged(tx, f.records)}, state = 'open'
-              where tenant_id = ${id} and cause = ${f.cause} and coalesce(provider, '') = ${f.provider ?? ''}
-                and state <> 'resolved' returning id`;
+            // A give-up has an incident per record, which takes the newest error.
+            const open = f.cause === 'GAVE_UP'
+              ? await tx`
+                update incidents set side = ${f.side}, provider = ${f.provider}, summary = ${f.summary}, state = 'open'
+                where tenant_id = ${id} and cause = ${f.cause} and affected = ${f.records}::text[]
+                  and state <> 'resolved' returning id`
+              : await tx`
+                update incidents set affected = ${merged(tx, f.records)}, state = 'open'
+                where tenant_id = ${id} and cause = ${f.cause} and coalesce(provider, '') = ${f.provider ?? ''}
+                  and state <> 'resolved' returning id`;
             if (open.length) continue;
             await tx`
               insert into incidents (tenant_id, cause, side, provider, detected_at, summary, fix, affected)
@@ -555,11 +566,18 @@ export function createSyncEngine(deps: EngineDeps, tenants: TenantId[]): SyncEng
               update incidents set affected = ${merged(tx, late)}
               where id = (select id from incidents where tenant_id = ${id} and cause = 'SIGNATURE_MISMATCH' order by detected_at desc limit 1)`;
           }
+          // A given-up record's incident closes when a later job for it went through, however busy the queue is.
+          await tx`
+            update incidents i set state = 'resolved', resolved_at = ${now}, actions = actions || 'Resolved: the record went through.'::text
+            where tenant_id = ${id} and state <> 'resolved' and cause = 'GAVE_UP' and (
+              select j.state from jobs j where j.tenant_id = ${id} and j.object_key = i.affected[1] and j.state in ('done', 'dead')
+              order by j.seq desc limit 1) = 'done'`;
           const busy = await tx`select 1 from jobs where tenant_id = ${id} and state in ('ready', 'running') limit 1`;
           if (busy.length) continue;
           await tx`
             update incidents set state = 'resolved', resolved_at = ${now}, actions = actions || 'Resolved: the cause was no longer seen and no job was waiting.'::text
-            where tenant_id = ${id} and state <> 'resolved' and not (cause = any(${findings.map((f) => f.cause)}::text[]))`;
+            where tenant_id = ${id} and state <> 'resolved' and cause <> 'GAVE_UP'
+              and not (cause = any(${findings.map((f) => f.cause)}::text[]))`;
         }
       });
     },
