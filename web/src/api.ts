@@ -110,17 +110,26 @@ const send = (method: string, path: string, body?: unknown) =>
 
 // The server keeps each visitor's data in a sandbox named by a cookie, and answers 401 to a call without
 // one. So the first call of a first visit starts a sandbox (POST /api/sandbox) and is sent again, and so is
-// a call that finds its sandbox expired. Calls refused together share one new sandbox.
+// a call that finds its sandbox expired. Calls refused together share one new sandbox, and a call that was sent
+// before the sandbox was made but refused after it is only sent again: a second sandbox would replace the first.
 // ponytail: started on the first 401, not on every page load, so a reload keeps the sandbox the cookie
 // already names and does not use up another of the limited places on the server.
 let starting: Promise<Response> | null = null;
-const startSandbox = () => (starting ??= send('POST', '/sandbox').finally(() => (starting = null)));
+let made = 0;
+const startSandbox = () =>
+  (starting ??= send('POST', '/sandbox')
+    .then((res) => {
+      if (res.ok) made++;
+      return res;
+    })
+    .finally(() => (starting = null)));
 
 async function call<T>(method: string, path: string, body?: unknown): Promise<T> {
+  const madeBefore = made;
   let res = await send(method, path, body);
   if (res.status === 401) {
-    const made = await startSandbox();
-    res = made.ok ? await send(method, path, body) : made.clone();
+    const start = made === madeBefore ? await startSandbox() : null;
+    res = !start || start.ok ? await send(method, path, body) : start.clone();
   }
   if (!res.ok) {
     const problem = (await res.json().catch(() => null)) as { error?: string } | null;

@@ -46,6 +46,22 @@ test('calls refused together share one new sandbox', async () => {
   expect(calls.filter((c) => c === 'POST /api/sandbox')).toHaveLength(1);
 });
 
+test('a call sent before the sandbox was made, and refused after it, does not start a second one', async () => {
+  const calls = server();
+  const fresh = fetch;
+  let refuseLate = () => {};
+  vi.stubGlobal('fetch', (url: string, init: { method: string }) => {
+    if (url !== '/api/incidents' || calls.includes(`GET ${url}`)) return fresh(url, init);
+    calls.push(`GET ${url}`);
+    return new Promise<Response>((done) => { refuseLate = () => done(answer(401, { error: 'Start a sandbox first.' })); });
+  });
+  const slow = realApi.incidents();
+  await realApi.connections();
+  refuseLate();
+  expect(await slow).toEqual([]);
+  expect(calls.filter((c) => c === 'POST /api/sandbox')).toHaveLength(1);
+});
+
 test('when no sandbox can be started the server\'s own sentence is shown', async () => {
   server(503);
   await expect(realApi.lab()).rejects.toThrow('Every demo sandbox is in use.');
