@@ -44,6 +44,7 @@ main { max-width: 1400px; margin: 0 auto; padding: 1.25rem 1rem 3rem; }
 .lead { max-width: 60rem; margin-bottom: 1rem; color: var(--muted); }
 .meta { font-size: 0.85rem; color: var(--muted); }
 .note { padding-left: 0.6rem; border-left: 3px solid var(--ink); }
+.refusal { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.5rem; }
 .problem { padding: 0.5rem 0.75rem; border: 2px solid var(--ink); border-radius: 6px; background: var(--paper); font-weight: 600; }
 
 .card { background: var(--paper); border: 1px solid var(--line); border-radius: 8px; padding: 1rem; }

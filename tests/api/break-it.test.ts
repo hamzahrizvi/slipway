@@ -50,7 +50,7 @@ async function visitor() {
     const { stripe } = await call('GET', '/api/lab');
     return [...stripe.customers, ...stripe.payments].filter((r: { sync: string }) => r.sync !== 'in_sync');
   };
-  return { world, call, wait, addCustomer, pay, dealNames, unsynced };
+  return { world, cookie, call, wait, addCustomer, pay, dealNames, unsynced };
 }
 
 it('a payment taken on the page has a description, and its deal is named after it', async () => {
@@ -63,6 +63,20 @@ it('a payment taken on the page has a description, and its deal is named after i
   await v.wait(10_000);
   expect(v.dealNames(first.id)).toEqual([first.description]);
   expect(v.dealNames(second.id)).toEqual([second.description]);
+}, 60_000);
+
+it('a payment too large is refused with a sentence that names the largest amount allowed', async () => {
+  const v = await visitor();
+  const customerId = (await v.call('GET', '/api/lab')).stripe.customers[0].id;
+  const send = (amount: number) => app.inject({
+    method: 'POST', url: '/api/lab/payments', payload: { customerId, amount },
+    headers: { cookie: v.cookie },
+  });
+  const tooLarge = await send(123_456_789_000); // 1234567890 EUR, as the page sends it
+  expect(tooLarge.statusCode).toBe(400);
+  expect(tooLarge.json().error).toContain('1000000.00 EUR');
+  expect((await send(100_000_000)).statusCode).toBe(200); // the largest itself goes through
+  expect((await send(0)).json().error).toContain('above zero');
 }, 60_000);
 
 it('Field removed: the next payment raises one incident that names it, and switching off delivers the deal and closes it', async () => {

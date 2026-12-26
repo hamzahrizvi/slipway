@@ -11,19 +11,27 @@ const time = (iso: string) => new Date(iso).toLocaleTimeString();
 const when = (iso: string | null) => (iso ? new Date(iso).toLocaleString() : 'Not yet');
 const money = (amount: number, currency = 'eur') => `${(amount / 100).toFixed(2)} ${currency.toUpperCase()}`;
 
-/** Load once, optionally keep polling, and run actions that reload afterwards. */
+/**
+ * Load once, optionally keep polling, and run actions that reload afterwards. Two kinds of message, kept apart:
+ * `error` is the page failing to fetch its data, and goes by itself when a fetch works again. `refusal` is a change
+ * that was refused: it stays through every reload until the next change succeeds or it is closed.
+ */
 function useData<T>(load: () => Promise<T>, pollMs = 0) {
   const [data, setData] = useState<T>();
   const [error, setError] = useState<string | null>(null);
+  const [refusal, setRefusal] = useState<{ text: string; n: number } | null>(null);
   const loadRef = useRef(load);
   loadRef.current = load;
-  const fail = (e: unknown) => setError(e instanceof Error ? e.message : String(e));
+  const say = (e: unknown) => (e instanceof Error ? e.message : String(e));
   const reload = useCallback(
     () =>
-      loadRef.current().then((d) => {
-        setData(d);
-        setError(null);
-      }, fail),
+      loadRef.current().then(
+        (d) => {
+          setData(d);
+          setError(null);
+        },
+        (e) => setError(say(e)),
+      ),
     [],
   );
   useEffect(() => {
@@ -32,8 +40,15 @@ function useData<T>(load: () => Promise<T>, pollMs = 0) {
     const timer = setInterval(reload, pollMs);
     return () => clearInterval(timer);
   }, [reload, pollMs]);
-  const act = (p: Promise<unknown>) => void p.then(reload, fail);
-  return { data, error, act };
+  const act = (p: Promise<unknown>) =>
+    void p.then(
+      () => {
+        setRefusal(null);
+        return reload();
+      },
+      (e) => setRefusal((old) => ({ text: say(e), n: (old?.n ?? 0) + 1 })),
+    );
+  return { data, error, refusal, close: () => setRefusal(null), act };
 }
 
 /** A status word in a pill. The word carries the meaning; the outline style only backs it up. */
@@ -41,12 +56,34 @@ function Mark({ tone, children }: { tone: 'ok' | 'wait' | 'bad'; children: React
   return <span className={`mark mark-${tone}`}>{children}</span>;
 }
 
-function Problem({ error }: { error: string | null }) {
-  return error ? (
-    <p className="problem" role="alert">
-      Problem: {error}
-    </p>
-  ) : null;
+type Refusal = ReturnType<typeof useData>['refusal'];
+
+/**
+ * The page's messages. A refusal is a new alert each time (the key), so a screen reader is told once per refusal and
+ * not at every reload; it is scrolled into view because the button that caused it can be a screen away from here.
+ */
+function Problem({ error, refusal, close }: { error: string | null; refusal?: Refusal; close?: () => void }) {
+  const shown = useRef<HTMLParagraphElement>(null);
+  useEffect(() => {
+    shown.current?.scrollIntoView({ block: 'center' });
+  }, [refusal?.n]);
+  return (
+    <>
+      {error && (
+        <p className="problem" role="alert">
+          Problem: {error}
+        </p>
+      )}
+      {refusal && (
+        <p className="problem refusal" role="alert" key={refusal.n} ref={shown}>
+          <span>{refusal.text}</span>
+          <button type="button" className="quiet" aria-label="Close the message" onClick={close}>
+            Close
+          </button>
+        </p>
+      )}
+    </>
+  );
 }
 
 // ---------- 1. Connections ----------
@@ -59,12 +96,12 @@ const CONNECTION_STATUS = {
 } as const;
 
 function Connections() {
-  const { data, error, act } = useData(api.connections, 2000);
+  const { data, error, refusal, close, act } = useData(api.connections, 2000);
   return (
     <section>
       <h1>Connections</h1>
       <p className="lead">The two accounts Slipway reads from and writes to.</p>
-      <Problem error={error} />
+      <Problem error={error} refusal={refusal} close={close} />
       <div className="cards">
         {data?.map((c) => {
           const [tone, label] = CONNECTION_STATUS[c.status];
@@ -95,7 +132,7 @@ function Connections() {
 // ---------- 2. Go-live ----------
 
 function GoLive() {
-  const { data, error, act } = useData(api.gates);
+  const { data, error, refusal, close, act } = useData(api.gates);
   const next = data?.findIndex((g) => g.status !== 'passed') ?? -1;
   const failed = data?.find((g) => g.status === 'failed');
   const [checking, setChecking] = useState(false);
@@ -133,7 +170,7 @@ function GoLive() {
           <a href="/api/golive/documents/runbook" target="_blank">runbook</a>. Each opens in a new tab, ready to print or save.
         </p>
       )}
-      <Problem error={error} />
+      <Problem error={error} refusal={refusal} close={close} />
       {checksLeft && (
         <p>
           <button type="button" disabled={checking} onClick={() => run(runAll())}>
@@ -199,7 +236,7 @@ const NEW_PEOPLE = ['Dara Whitlock', 'Teun Okonjo', 'Marit Solheimer', 'Aske Vel
 const FEED_KIND: Record<FeedEntry['kind'], string> = { action: 'Action', fault: 'Fault', effect: 'Effect', recovery: 'Recovery' };
 
 function BreakIt() {
-  const { data, error, act } = useData(api.lab, 500);
+  const { data, error, refusal, close, act } = useData(api.lab, 500);
   // The form stays in the page when a customer is added, so keyboard focus stays where it was. Only the
   // suggested name and email move on to the next person.
   const addForm = useRef<HTMLFormElement>(null);
@@ -236,7 +273,7 @@ function BreakIt() {
         Change something in Stripe on the left and watch it arrive in HubSpot on the right. Then switch on a fault and see how Slipway
         notices and recovers.
       </p>
-      <Problem error={error} />
+      <Problem error={error} refusal={refusal} close={close} />
       {!data.live && (
         <p className="note">
           This customer is not live yet, so changes are stored but not synced. Finish the <a href="#/go-live">go-live checklist</a> first.
@@ -407,7 +444,7 @@ function BreakIt() {
 const STATES = { open: ['bad', 'Open'], recovering: ['wait', 'Recovering'], resolved: ['ok', 'Resolved'] } as const;
 
 function Incidents({ id }: { id: string | undefined }) {
-  const { data, error, act } = useData(api.incidents, 2000);
+  const { data, error, refusal, close, act } = useData(api.incidents, 2000);
   const shown = data?.find((i) => i.id === id) ?? data?.[0];
   return (
     <section>
@@ -416,7 +453,7 @@ function Incidents({ id }: { id: string | undefined }) {
         What went wrong, whose side it was on, and what was done about it. A change that still fails after five tries is given up on
         and gets an incident of its own, with the record and the last error: put that right, then replay it.
       </p>
-      <Problem error={error} />
+      <Problem error={error} refusal={refusal} close={close} />
       {data?.length === 0 && <p>No incidents so far.</p>}
       <div className="split">
         <ul className="list">

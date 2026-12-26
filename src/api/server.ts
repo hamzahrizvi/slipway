@@ -11,6 +11,9 @@ import { CAUSE_TITLES, FAULTS } from '../core/types.ts';
 import type { Cause, Clock, FaultId, GateId, Provider, World } from '../core/types.ts';
 import { withSystem, withTenant } from '../db/pool.ts';
 
+/** The largest payment a visitor can take, in cents. */
+const MAX_PAYMENT = 100_000_000;
+
 export interface ServerOptions {
   sql: Sql;
   clock: Clock;
@@ -408,7 +411,8 @@ export function buildServer(opts: ServerOptions) {
     const s = visitor(req);
     const { customerId, amount } = (req.body ?? {}) as { customerId?: unknown; amount?: unknown };
     if (!s.world.stripe.admin.snapshot().customers.some((c) => c.id === customerId && !c.deleted)) refuse(404, 'No such customer.');
-    if (typeof amount !== 'number' || !Number.isInteger(amount) || amount <= 0 || amount > 100_000_000) refuse(400, 'The amount must be a whole number of cents above zero.');
+    if (typeof amount !== 'number' || !Number.isInteger(amount) || amount <= 0) refuse(400, 'The amount must be a whole number of cents above zero.');
+    if (amount > MAX_PAYMENT) refuse(400, `A payment can be at most ${(MAX_PAYMENT / 100).toFixed(2)} EUR.`);
     // The description becomes the deal's name in HubSpot. The numbers go on from the company's history.
     const description = `Order ${1040 + s.world.stripe.admin.snapshot().paymentIntents.length}`;
     const p = s.world.stripe.admin.createSucceededPayment({ customer: customerId as string, amount, currency: 'eur', description });
