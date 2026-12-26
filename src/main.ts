@@ -3,10 +3,12 @@
 //   DATABASE_URL_ADMIN  superuser connection, used for migrations. Absent: the local dev Postgres is started.
 //   DATABASE_URL        the product's connection (role slipway_app). Absent: the admin URL with that role and
 //                       APP_DB_PASSWORD, or the dev password that migration 001 gives the role.
+//   APP_DB_PASSWORD     set it online. Every start gives slipway_app this password and takes slipway_lab's away.
+//                       Not on a developer machine: the roles are shared by every database there, the tests' included.
 //   SESSION_SECRET      signs the sandbox cookie. Absent: a random one for this process. Sandboxes live in
 //                       this process's memory, so a cookie could not outlive a restart anyway.
-//   TRUST_PROXY=1       read the visitor's address from X-Forwarded-For. Set it behind a gateway, or the
-//                       rate limit counts every visitor as one address.
+//   TRUST_PROXY=1       read the visitor's address from X-Visitor-Address, which the gateway must overwrite on every
+//                       request (infra/service.tf). Without it the rate limit counts every visitor as one address.
 //   PORT (8080), HOST (0.0.0.0), MAX_SANDBOXES (50), SANDBOX_TTL_MS (3600000)
 import { randomBytes } from 'node:crypto';
 import postgres from 'postgres';
@@ -15,6 +17,7 @@ import type { Clock } from './core/types.ts';
 import { migrate } from './db/migrate.ts';
 import { startLoop } from './demo/loop.ts';
 import { createWorld } from './lab/world.ts';
+import { setRolePasswords } from './db/passwords.ts';
 
 const env = process.env;
 const number = (name: string): number | undefined => (env[name] ? Number(env[name]) : undefined);
@@ -32,6 +35,7 @@ if (!adminUrl) {
 }
 const admin = postgres(adminUrl, { max: 1, ...quiet });
 console.log('migrations applied:', await migrate(admin));
+if (env.APP_DB_PASSWORD) await setRolePasswords(admin, env.APP_DB_PASSWORD);
 await admin.end();
 
 const appUrl = new URL(adminUrl);

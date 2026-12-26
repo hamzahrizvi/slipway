@@ -43,7 +43,7 @@ variable "db_engine_version" {
 }
 
 variable "db_password_version" {
-  description = "Raise by one to set a new database password. Must also be raised whenever the database is replaced."
+  description = "Raise by one to set new database passwords (the admin's and the product's). Must also be raised whenever the database is replaced."
   type        = number
   default     = 1
 }
