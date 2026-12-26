@@ -1,14 +1,16 @@
 // Local Postgres for dev and tests. `node src/db/embedded.ts start|stop`.
 // With DATABASE_URL_ADMIN set (CI service container) nothing is started or stopped.
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import postgres from 'postgres';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 export const DATA_DIR = path.join(ROOT, '.pgdata');
-export const PORT = 54329;
+// Several checkouts on one PC can each run their own server: a git-ignored `.pgport` file holds that checkout's port.
+const PORT_FILE = path.join(ROOT, '.pgport');
+export const PORT = existsSync(PORT_FILE) ? Number(readFileSync(PORT_FILE, 'utf8')) : 54329;
 const LOCAL_URL = `postgres://postgres:postgres@127.0.0.1:${PORT}/postgres`;
 
 // "Answers" means it runs a query: a port that is open while the server is still starting does not count.
