@@ -30,6 +30,7 @@ What was found out while building `src/db` and `src/queue`, so nobody has to fin
 
 - `enqueue(tx, ...)` runs in the caller's transaction, so it commits with the inbox row. `claim`, `complete`,
   `fail` and `reapExpired` take the pool and open their own system transaction.
+- `claim` and `reapExpired` take the list of tenants the worker serves. An empty list claims nothing.
 - Attempts are counted at claim. A held job is never claimed, so it uses none.
 - A hold is per tenant: any connection of the tenant that is not `active`, or whose `not_before` is ahead,
   holds all of that tenant's jobs. A job enqueued with `bypassHold: true` (the outage probe) is exempt.
