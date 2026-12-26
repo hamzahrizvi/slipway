@@ -166,7 +166,8 @@ export interface StripeClient {
   getCustomer(id: string): Promise<StripeCustomer>;
   getPaymentIntent(id: string): Promise<StripePaymentIntent>;
   getCharge(id: string): Promise<StripeCharge>;
-  listCustomers(params?: { startingAfter?: string; limit?: number }): Promise<StripeList<StripeCustomer>>;
+  /** Newest first, without deleted ones. `email` keeps only customers with exactly that email, upper and lower case as typed. */
+  listCustomers(params?: { email?: string; startingAfter?: string; limit?: number }): Promise<StripeList<StripeCustomer>>;
   /** Newest first, as Stripe returns them. Used by the sweep to find events whose webhook never arrived. */
   listEvents(params?: { createdGte?: number; startingAfter?: string; limit?: number; types?: string[] }): Promise<StripeList<StripeEvent>>;
   createWebhookEndpoint(url: string, enabledEvents: string[]): Promise<{ id: string; secret: string }>;

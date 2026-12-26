@@ -107,6 +107,23 @@ it('test run: a value that HubSpot stored differently is caught by reading it ba
   expect(g.details).toEqual([expect.stringContaining('city should be "Bergen" and is "Berg"')]);
 });
 
+it('test run: a new customer with the email that an older one, no longer in the sample, just changed to', async () => {
+  await upTo('test_run');
+  const old = w.stripe.admin.snapshot().customers.find((c) => c.name === 'Maren Oduya')!;
+  w.stripe.admin.updateCustomer(old.id, { email: 'moved@example.test' });
+  for (let i = 0; i < 12; i++) w.stripe.admin.createCustomer({ name: `New Person${i}`, email: i === 8 ? 'moved@example.test' : `new${i}@example.test` });
+  while (await w.step());
+  clock.advance(15_000);
+  expect(await upTo('test_run')).toMatchObject({ status: 'passed', details: [] });
+  await check('sign_off', 'Ada Example');
+  expect(gate(await check('live'), 'live').status).toBe('passed');
+  await w.settle();
+  const moved = w.hubspot.admin.snapshot().contacts.filter((c) => c.properties.email === 'moved@example.test');
+  expect(moved.map((c) => c.properties.stripe_customer_id)).toEqual([old.id]);
+  expect(checkWorld(w)).toEqual({ lost: [], duplicated: [], mismatched: [] });
+  expect(await db.admin`select 1 from incidents where cause = 'EMAIL_CONFLICT'`).toHaveLength(0);
+}, 60_000);
+
 it('a check run again makes everything after it, the sign-off included, count for nothing', async () => {
   await upTo('test_run');
   await check('sign_off', 'Ada Example');

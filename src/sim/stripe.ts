@@ -255,7 +255,8 @@ export function createStripeSim(opts: { clock: Clock; seed: number; retrySchedul
     if (route === 'GET account' && !id) return json(200, { id: accountId, object: 'account' });
 
     if (route === 'GET customers') {
-      if (!id) return page(customers.filter((c) => !c.deleted).reverse(), query, 'customer');
+      const email = query.get('email');
+      if (!id) return page(customers.filter((c) => !c.deleted && (email === null || c.email === email)).reverse(), query, 'customer');
       const customer = customers.find((c) => c.id === id);
       if (!customer) return missing('customer', id);
       return json(200, customer.deleted ? { id, object: 'customer', deleted: true } : customer);
