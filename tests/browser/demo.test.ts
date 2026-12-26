@@ -120,7 +120,7 @@ test('a visitor takes the customer live, breaks the connection, puts it right an
   }
   await press('Expired login: off');
   await see('Expired login: on');
-  await admin`update jobs set run_at = now() where state = 'ready' and run_at > now()`;
+  if (holdFirstJob) await admin`update jobs set run_at = now() where state = 'ready' and run_at > now()`;
   await add('Late Example', 'late@example.test');
   await open('Connections');
   const hubspot = page.getByRole('article').filter({ has: page.getByRole('heading', { name: 'HubSpot' }) });
