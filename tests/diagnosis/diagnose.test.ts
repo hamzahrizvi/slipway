@@ -13,6 +13,7 @@ const evidence = (part: Partial<Evidence>): Evidence => ({
   expiredLeases: [],
   openCircuits: [],
   emailConflicts: [],
+  givenUp: [],
   ...part,
 });
 
@@ -161,6 +162,27 @@ describe('diagnose', () => {
       // One plain sentence each: ends with a full stop and has no second one.
       for (const text of [f.summary, f.fix]) expect(text).toMatch(/^[A-Z0-9][^.]*\.$/);
     }
+  });
+
+  it.each([
+    ['hubspot server', 'provider', 'hubspot', 'HubSpot answered with a server error'],
+    ['stripe connection', 'provider', 'stripe', 'Stripe could not be reached'],
+    ['hubspot not_found', 'customer_config', 'hubspot', 'HubSpot said that something the change needs does not exist'],
+    ['no active mapping for payment_to_deal', 'platform', null, 'Slipway itself failed: no active mapping for payment_to_deal'],
+  ])('a give-up after "%s" says so in plain words, on the right side', (error, side, provider, why) => {
+    expect(diagnose(evidence({ givenUp: [{ record: 'cus_1', error, attempts: 5 }] }))).toMatchObject([{
+      cause: 'GAVE_UP', side, provider, records: ['cus_1'],
+      summary: `Slipway gave up on cus_1 after 5 tries; the last error was that ${why}.`,
+    }]);
+  });
+
+  it('gives one give-up finding per record, with its newest error', () => {
+    const gave = (record: string, error: string) => ({ record, error, attempts: 5 });
+    const findings = diagnose(evidence({ givenUp: [gave('cus_1', 'hubspot server'), gave('pi_2', 'hubspot server'), gave('cus_1', 'hubspot timeout')] }));
+    expect(findings.map((f) => [f.records[0], f.summary.split('was that ')[1]])).toEqual([
+      ['cus_1', 'HubSpot did not answer in time.'],
+      ['pi_2', 'HubSpot answered with a server error.'],
+    ]);
   });
 
   it('says a timed-out write may have gone through and that the retry is safe', () => {
