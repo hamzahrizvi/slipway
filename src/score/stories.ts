@@ -6,7 +6,7 @@ import { withSystem, withTenant } from '../db/pool.ts';
 import type { Sql } from '../db/pool.ts';
 import { createManualClock } from '../lab/clock.ts';
 import { checkWorld } from '../lab/oracle.ts';
-import { createWorld as realWorld } from '../lab/world.ts';
+import { createWorld as realWorld, stopAnywhere } from '../lab/world.ts';
 import { dice, inLanes, liveFor, workload } from './run.ts';
 import type { CreateWorld } from './run.ts';
 
@@ -25,7 +25,7 @@ export interface Story {
 export async function playStory(sql: Sql, seed: number, createWorld: CreateWorld = realWorld): Promise<Story> {
   const { int, pick } = dice(seed);
   const clock = createManualClock();
-  const w = await createWorld({ sql, clock, seed });
+  const w = await createWorld({ sql, clock, seed, stopHere: stopAnywhere(seed) });
   const steps: string[] = [];
   const wrong: string[] = [];
   try {

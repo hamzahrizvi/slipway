@@ -194,9 +194,10 @@ plays one world again. `npm run score:nightly` injects 500 and records the run i
 What it does not cover: two faults at once on one customer (the stories do), values cleared in Stripe, and an email changed
 to one that another contact already has. Several customers side by side are covered by `tests/scenarios/two-visitors.test.ts`.
 
-A stopped worker (`worker_crash`) stops during the next job it gets, before any one of its provider calls or database
-transactions, chosen from the seed. Nothing it would have done after that happens. Where it stops, the job stays `running`
-until its lease ends, except for a probe that was already let go of. `createWorld({ stopHere })` picks the point in a test.
+A stopped worker (`worker_crash`) stops during the next job it gets. In the score and the stories that is before any one of
+the job's provider calls or database transactions, chosen from the seed; in the demo it is before the first of them. Nothing
+it would have done after that happens. Where it stops, the job stays `running` until its lease ends, except for a probe that
+was already let go of. `createWorld({ stopHere })` picks the point.
 
 ## Random stories
 

@@ -8,7 +8,7 @@ import { seeded } from '../faults/layer.ts';
 import { createManualClock } from '../lab/clock.ts';
 import type { ManualClock } from '../lab/clock.ts';
 import { checkWorld } from '../lab/oracle.ts';
-import { createWorld as realWorld } from '../lab/world.ts';
+import { createWorld as realWorld, stopAnywhere } from '../lab/world.ts';
 
 export const FAULTS_PER_WORLD = 5;
 const FAULTS = Object.keys(FAULT_TRUTH) as FaultId[];
@@ -75,7 +75,7 @@ export function dice(seed: number) {
 export async function playWorld(sql: Sql, worldSeed: number, createWorld: CreateWorld = realWorld): Promise<Episode[]> {
   const { int, pick } = dice(worldSeed);
   const clock = createManualClock();
-  const w = await createWorld({ sql, clock, seed: worldSeed });
+  const w = await createWorld({ sql, clock, seed: worldSeed, stopHere: stopAnywhere(worldSeed) });
   try {
     const act = workload(w, int, pick);
     const live = liveFor([w], clock);

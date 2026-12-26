@@ -4,6 +4,7 @@ import { afterAll, afterEach, beforeAll, expect, it } from 'vitest';
 import { createManualClock } from '../../src/lab/clock.ts';
 import { checkWorld } from '../../src/lab/oracle.ts';
 import { createWorld } from '../../src/lab/world.ts';
+import { liveFor } from '../../src/score/run.ts';
 import { createTestDb } from '../helpers/db.ts';
 import type { TestDb } from '../helpers/db.ts';
 
@@ -67,4 +68,28 @@ it('a customer and its payment come through a stop at every single point of thei
     }
   }
   expect(seen.size).toBeGreaterThan(15); // twenty when this was written
+}, 120_000);
+
+// What a visitor of the demo can do. Where a worker stops there is up to nobody, so a few customers have to come through.
+it('Worker crash during an outage, unless a stop is asked for elsewhere: once HubSpot answers again, everything arrives', async () => {
+  for (let seed = 1; seed <= 20; seed++) {
+    const clock = createManualClock();
+    const w = await createWorld({ sql: db.sql, clock, seed });
+    const wait = liveFor([w], clock);
+    const hubspot = async () => (await db.admin`select status from connections where provider = 'hubspot'`)[0]!.status;
+    w.faults.inject('provider_down');
+    w.stripe.admin.createCustomer({ name: 'Noor Halvorsen', email: 'noor@example.test' });
+    await wait(12_000);
+    expect(await hubspot()).toBe('paused_outage');
+    w.faults.inject('worker_crash'); // from here on only the probe runs
+    await wait(30_000);
+    await w.cure('provider_down');
+    await wait(100_000);
+    expect(await hubspot(), `seed ${seed}`).toBe('active');
+    expect(w.faults.truth()[1]!.endedAt).not.toBeNull();
+    expect(checkWorld(w)).toEqual(CLEAN);
+    expect(await db.admin`select 1 from jobs where state <> 'done'`).toHaveLength(0);
+    expect(await db.admin`select cause from incidents where state <> 'resolved'`).toHaveLength(0);
+    await db.clear();
+  }
 }, 120_000);
