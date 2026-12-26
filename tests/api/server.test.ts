@@ -1,8 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
-import type { Sql } from 'postgres';
 import { buildServer } from '../../src/api/server.ts';
 import type { Clock, GroundTruth, StripeCustomer, World } from '../../src/core/types.ts';
 import { FAULT_TRUTH } from '../../src/core/types.ts';
+import { fakeSql } from '../helpers/fake-sql.ts';
 
 /** Just enough of a World for the routes that never touch the database. */
 function stubWorld(tenantId: string) {
@@ -35,7 +35,7 @@ function setup(opts: { maxSandboxes?: number; sandboxTtlMs?: number } = {}) {
   const clock: Clock = { now: () => new Date(now), sleep: async () => {} };
   const made: ReturnType<typeof stubWorld>[] = [];
   const app = buildServer({
-    sql: null as unknown as Sql,
+    sql: fakeSql(),
     clock,
     sessionSecret: 'test-secret',
     webDir: 'no-such-folder',
@@ -155,7 +155,7 @@ describe('routes', () => {
 
   it('answers a failure with one sentence and no stack trace, and refuses an oversized body', async () => {
     const app = buildServer({
-      sql: null as unknown as Sql, clock: { now: () => new Date(), sleep: async () => {} }, sessionSecret: 's', webDir: 'no-such-folder',
+      sql: fakeSql(), clock: { now: () => new Date(), sleep: async () => {} }, sessionSecret: 's', webDir: 'no-such-folder',
       createWorld: async () => { throw new Error('secret detail at C:/somewhere/file.ts'); },
     });
     const res = await app.inject({ method: 'POST', url: '/api/sandbox' });

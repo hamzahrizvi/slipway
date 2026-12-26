@@ -1,0 +1,140 @@
+// An expired demo customer is deleted for real: its rows, not only the server's memory of it.
+import { afterAll, beforeAll, expect, it, vi } from 'vitest';
+import { buildServer } from '../../src/api/server.ts';
+import type { World } from '../../src/core/types.ts';
+import { GATE_TITLES } from '../../src/core/types.ts';
+import { deleteLeftoverSandboxes } from '../../src/demo/cleanup.ts';
+import { startLoop } from '../../src/demo/loop.ts';
+import { createManualClock } from '../../src/lab/clock.ts';
+import { createWorld } from '../../src/lab/world.ts';
+import { createTestDb } from '../helpers/db.ts';
+import type { TestDb } from '../helpers/db.ts';
+
+let db: TestDb;
+let tables: string[]; // every table with a tenant_id, found in the catalog so a new table is covered at once
+beforeAll(async () => {
+  db = await createTestDb();
+  tables = (await db.admin<{ table_name: string }[]>`
+    select table_name from information_schema.columns where table_schema = 'public' and column_name = 'tenant_id'`).map((r) => r.table_name);
+}, 120_000);
+afterAll(() => db?.drop());
+
+/** How many rows of this customer each table holds. */
+async function rowsOf(tenantId: string): Promise<Record<string, number>> {
+  const counts: Record<string, number> = {};
+  for (const t of tables) counts[t] = (await db.admin.unsafe<{ n: number }[]>(`select count(*)::int as n from ${t} where tenant_id = $1`, [tenantId]))[0]!.n;
+  counts.tenants = (await db.admin<{ n: number }[]>`select count(*)::int as n from tenants where id = ${tenantId}`)[0]!.n;
+  return counts;
+}
+
+/** Gives a customer at least one row in every table, with plain inserts for what its own activity did not reach. */
+async function fillEveryTable(tenantId: string) {
+  const at = new Date();
+  const has = async (t: string) => (await rowsOf(tenantId))[t]! > 0;
+  if (!(await has('connections'))) await db.admin`insert into connections (tenant_id, provider, api_base_url) values (${tenantId}, 'stripe', 'https://api.stripe.com')`;
+  if (!(await has('mappings'))) await db.admin`insert into mappings (tenant_id, flow, version, doc) values (${tenantId}, 'customer_to_contact', 1, '{}')`;
+  if (!(await has('incidents'))) await db.admin`insert into incidents (tenant_id, cause, side, detected_at, summary, fix) values (${tenantId}, 'AUTH_EXPIRED', 'customer_config', ${at}, 's', 'f')`;
+  if (!(await has('attempts'))) await db.admin`insert into attempts (tenant_id, provider, route, latency_ms, at) values (${tenantId}, 'stripe', '/v1/x', 1, ${at})`;
+  if (!(await has('inbox_events'))) await db.admin`insert into inbox_events (tenant_id, provider, disposition, body, received_at) values (${tenantId}, 'stripe', 'accepted', '{}', ${at})`;
+  if (!(await has('jobs'))) await db.admin`insert into jobs (tenant_id, kind, object_key, run_at, created_at) values (${tenantId}, 'k', 'o', ${at}, ${at})`;
+  if (!(await has('links'))) await db.admin`insert into links (tenant_id, stripe_type, stripe_id, hubspot_type, hubspot_id) values (${tenantId}, 'customer', 'cus_1', 'contact', '1')`;
+  if (!(await has('gate_results'))) await db.admin`insert into gate_results (tenant_id, gate, passed, checked_at) values (${tenantId}, 'g', true, ${at})`;
+  await db.admin`insert into audit_log (tenant_id, actor, action, at) values (${tenantId}, 'test', 'seen', ${at})`;
+}
+
+function demo(ttl = 60_000) {
+  const clock = createManualClock();
+  let w!: World;
+  const app = buildServer({
+    sql: db.sql, clock, sessionSecret: 's', webDir: 'no-such-folder', sandboxTtlMs: ttl,
+    createWorld: async (o) => (w = await createWorld({ ...o, live: false, company: true })),
+  });
+  const enter = async () => String((await app.inject({ method: 'POST', url: '/api/sandbox' })).headers['set-cookie']).split(';')[0]!;
+  return { app, clock, enter, world: () => w };
+}
+
+it('an expired sandbox leaves no row in any table but the audit log, and one that is still live is untouched', async () => {
+  const { app, clock, enter, world } = demo();
+  const cookie = await enter();
+  const mine = world();
+  for (const g of Object.keys(GATE_TITLES)) await app.inject({ method: 'POST', url: `/api/golive/${g}/check`, headers: { cookie }, payload: { signedOffBy: 'Ada Example' } });
+  await mine.settle();
+  await fillEveryTable(mine.tenantId);
+  const other = demo();
+  await other.enter();
+  const bystander = other.world();
+  await bystander.settle();
+  const before = await rowsOf(mine.tenantId);
+  for (const t of [...tables, 'tenants']) expect(before[t], `${t} holds rows before expiry`).toBeGreaterThan(0);
+  const bystanderBefore = await rowsOf(bystander.tenantId);
+
+  clock.advance(60_001); // the loop calls worlds() on every beat; that is what notices the expiry
+  expect(app.worlds()).toHaveLength(0);
+  await vi.waitFor(async () => {
+    const after = await rowsOf(mine.tenantId);
+    expect(after).toEqual({ ...Object.fromEntries(Object.keys(after).map((t) => [t, 0])), audit_log: before.audit_log });
+  }, { timeout: 10_000 });
+  expect(before.audit_log).toBeGreaterThan(0);
+  expect(await rowsOf(bystander.tenantId)).toEqual(bystanderBefore);
+  await app.close();
+  await other.app.close();
+}, 120_000);
+
+it('marks the sandbox customer with the time it expires', async () => {
+  const { app, clock, enter, world } = demo(90_000);
+  await enter();
+  const [t] = await db.admin<{ expires_at: Date }[]>`select expires_at from tenants where id = ${world().tenantId}`;
+  expect(t!.expires_at.getTime()).toBe(clock.now().getTime() + 90_000);
+  await app.close();
+});
+
+it('a start deletes the demo customers an earlier server left behind, and never one that is not a sandbox', async () => {
+  const [gone, soon, real] = (await db.admin<{ id: string }[]>`
+    insert into tenants (name, expires_at) values ('Left behind', ${new Date('2030-01-01T00:00:00Z')}), ('Not yet expired', ${new Date('2099-01-01T00:00:00Z')}), ('A real customer', null) returning id`).map((r) => r.id);
+  for (const id of [gone!, soon!, real!]) await fillEveryTable(id);
+  const auditBefore = (await rowsOf(gone!)).audit_log;
+
+  await deleteLeftoverSandboxes(db.sql);
+
+  const zero = (r: Record<string, number>) => Object.entries(r).filter(([t, n]) => t !== 'audit_log' && n > 0);
+  expect(zero(await rowsOf(gone!))).toEqual([]);
+  expect(zero(await rowsOf(soon!))).toEqual([]);
+  expect((await rowsOf(gone!)).audit_log).toBe(auditBefore);
+  const kept = await rowsOf(real!);
+  for (const t of [...tables, 'tenants']) expect(kept[t], `${t} of the real customer`).toBeGreaterThan(0);
+});
+
+it('expiry in the middle of a request answers "has expired", not an error', async () => {
+  const { app, clock, enter, world } = demo();
+  const cookie = await enter();
+  const w = world();
+  const check = w.golive.check;
+  // The sandbox runs out while this call is already being served, and its rows are deleted before it reaches them.
+  w.golive.check = async (...args) => {
+    clock.advance(60_001);
+    app.worlds();
+    await vi.waitFor(async () => expect((await rowsOf(w.tenantId)).tenants).toBe(0), { timeout: 10_000 });
+    return check(...args);
+  };
+  const res = await app.inject({ method: 'POST', url: '/api/golive/credentials/check', headers: { cookie }, payload: {} });
+  expect(res.statusCode).toBe(401);
+  expect(res.json()).toEqual({ error: 'This sandbox has expired. Start a new one.' });
+  await app.close();
+}, 60_000);
+
+it('the loop does not report the failure of a world that expired while it was being stepped', async () => {
+  vi.useFakeTimers();
+  let expired = false;
+  const world = {
+    tenantId: 't1',
+    step: vi.fn(async () => { expired = true; throw new Error('foreign key violation'); }),
+    engine: { sweep: vi.fn(async () => 0), tick: vi.fn(async () => {}) },
+  } as unknown as World;
+  const onError = vi.fn();
+  const stop = startLoop(() => (expired ? [] : [world]), { stepMs: 100, sweepMs: 10_000, onError });
+  await vi.advanceTimersByTimeAsync(100);
+  expect(world.step).toHaveBeenCalledTimes(1);
+  expect(onError).not.toHaveBeenCalled();
+  stop();
+  vi.useRealTimers();
+});

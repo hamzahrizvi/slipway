@@ -11,7 +11,8 @@ export function startLoop(worlds: () => World[], opts: { stepMs?: number; sweepM
     return async () => {
       if (busy) return;
       busy = true;
-      for (const w of worlds()) await fn(w).catch(onError);
+      // A world that expired while it was being stepped has lost its customer: its failure is not news.
+      for (const w of worlds()) await fn(w).catch((err) => { if (worlds().includes(w)) onError(err); });
       busy = false;
     };
   };
