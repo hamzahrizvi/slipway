@@ -46,7 +46,7 @@ a worker down to its customers; the claim does (see Queue rules).
 
 | Table | Purpose | Key points |
 |---|---|---|
-| `tenants` | One per customer | `id`, `name`, `created_at`, `expires_at` (set on sandbox tenants only, when the server makes one), `live_at` (null until go-live passes) |
+| `tenants` | One per customer | `id`, `name`, `created_at`, `expires_at` (set on sandbox tenants only, in the insert that makes one), `live_at` (null until go-live passes) |
 | `connections` | One per tenant and provider | `status` (`active`, `paused_auth`, `paused_outage`, `disconnected`), `not_before` (rate-limit pause), encrypted secrets, `api_base_url` |
 | `mappings` | Versioned `MappingDoc` per tenant and flow | unique `(tenant_id, flow, version)`, `active` flag, `flow_paused` |
 | `inbox_events` | Every webhook received | unique `(tenant_id, provider, event_id)`; `disposition` (`accepted`, `duplicate`, `rejected`, `recovered`); raw body |
@@ -60,8 +60,8 @@ a worker down to its customers; the claim does (see Queue rules).
 
 A demo sandbox is deleted when it expires: the server deletes its `tenants` row, which takes every row that hangs off it
 (`audit_log`, linked to nothing, keeps its rows). A request that was under way at that moment is answered `401` "has
-expired", not as a fault. When a server starts it deletes every tenant that has `expires_at`, since the sandboxes of a
-server that stopped have no visitor left; a tenant without it is never touched.
+expired", whether it failed or read a customer with no rows left. When a server starts it deletes every tenant that has
+`expires_at`, since the sandboxes of a server that stopped have no visitor left; a tenant without it is never touched.
 
 ## Queue rules
 

@@ -1,8 +1,11 @@
 // An expired demo customer is deleted for real: its rows, not only the server's memory of it.
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
 import { afterAll, beforeAll, expect, it, vi } from 'vitest';
 import { buildServer } from '../../src/api/server.ts';
 import type { World } from '../../src/core/types.ts';
 import { GATE_TITLES } from '../../src/core/types.ts';
+import { MIGRATIONS_DIR } from '../../src/db/migrate.ts';
 import { deleteLeftoverSandboxes } from '../../src/demo/cleanup.ts';
 import { startLoop } from '../../src/demo/loop.ts';
 import { createManualClock } from '../../src/lab/clock.ts';
@@ -45,13 +48,31 @@ async function fillEveryTable(tenantId: string) {
 function demo(ttl = 60_000) {
   const clock = createManualClock();
   let w!: World;
+  let once: (() => Promise<void>) | undefined;
+  /** Runs fn just before the next transaction starts: the moment between accepting a call and reading its rows. */
+  const beforeNextRead = (fn: () => Promise<void>) => { once = fn; };
+  const sql = new Proxy(db.sql, {
+    get: (target, key) => key !== 'begin' ? Reflect.get(target, key) : async (fn: never) => {
+      const first = once;
+      once = undefined;
+      await first?.();
+      return target.begin(fn);
+    },
+  });
   const app = buildServer({
-    sql: db.sql, clock, sessionSecret: 's', webDir: 'no-such-folder', sandboxTtlMs: ttl,
+    sql, clock, sessionSecret: 's', webDir: 'no-such-folder', sandboxTtlMs: ttl,
     createWorld: async (o) => (w = await createWorld({ ...o, live: false, company: true })),
   });
   const enter = async () => String((await app.inject({ method: 'POST', url: '/api/sandbox' })).headers['set-cookie']).split(';')[0]!;
-  return { app, clock, enter, world: () => w };
+  /** The sandbox runs out and its rows are deleted, now. */
+  const expire = async () => {
+    clock.advance(ttl + 1);
+    app.worlds();
+    await vi.waitFor(async () => expect((await rowsOf(w.tenantId)).tenants).toBe(0), { timeout: 10_000 });
+  };
+  return { app, clock, enter, expire, beforeNextRead, world: () => w };
 }
+const zero = (r: Record<string, number>) => Object.entries(r).filter(([t, n]) => t !== 'audit_log' && n > 0);
 
 it('an expired sandbox leaves no row in any table but the audit log, and one that is still live is untouched', async () => {
   const { app, clock, enter, world } = demo();
@@ -80,12 +101,42 @@ it('an expired sandbox leaves no row in any table but the audit log, and one tha
   await other.app.close();
 }, 120_000);
 
-it('marks the sandbox customer with the time it expires', async () => {
+it('a sandbox customer is stored with the time it expires, never without it for a moment', async () => {
   const { app, clock, enter, world } = demo(90_000);
-  await enter();
+  // A server can die between any two statements, so a customer stored first and marked later is refused here.
+  await db.admin`alter table tenants add constraint always_marked check (expires_at is not null) not valid`;
+  await enter().finally(() => db.admin`alter table tenants drop constraint always_marked`);
   const [t] = await db.admin<{ expires_at: Date }[]>`select expires_at from tenants where id = ${world().tenantId}`;
   expect(t!.expires_at.getTime()).toBe(clock.now().getTime() + 90_000);
   await app.close();
+});
+
+it('a sandbox that fails after its customer was stored is deleted at once', async () => {
+  let tenantId = '';
+  const app = buildServer({
+    sql: db.sql, clock: createManualClock(), sessionSecret: 's', webDir: 'no-such-folder',
+    createWorld: async (o) => {
+      tenantId = (await createWorld({ ...o, live: false, company: true })).tenantId;
+      throw new Error('failed half-way');
+    },
+  });
+  expect((await app.inject({ method: 'POST', url: '/api/sandbox' })).statusCode).toBe(500);
+  await app.close(); // waits for the delete
+  expect(zero(await rowsOf(tenantId))).toEqual([]);
+});
+
+it('the first start of this version also deletes the demo customers of the versions that did not mark them', async () => {
+  const [demoOne, ...real] = (await db.admin<{ id: string }[]>`
+    insert into tenants (name) values ('Demo sandbox 1a2b3c4d (invented data, simulated accounts)'),
+      ('Demo sandbox Ltd'), ('Not a Demo sandbox 1a2b3c4d (invented data, simulated accounts)'), ('A customer') returning id`).map((r) => r.id);
+  await fillEveryTable(demoOne!);
+  // As the product's own role: the owner of a hosted database is held by row-level security too.
+  await db.sql.begin((tx) => tx.unsafe(readFileSync(path.join(MIGRATIONS_DIR, '008_mark_sandboxes.sql'), 'utf8')));
+
+  await deleteLeftoverSandboxes(db.sql);
+
+  expect(zero(await rowsOf(demoOne!))).toEqual([]);
+  for (const id of real) expect((await rowsOf(id)).tenants).toBe(1);
 });
 
 it('a start deletes the demo customers an earlier server left behind, and never one that is not a sandbox', async () => {
@@ -96,7 +147,6 @@ it('a start deletes the demo customers an earlier server left behind, and never 
 
   await deleteLeftoverSandboxes(db.sql);
 
-  const zero = (r: Record<string, number>) => Object.entries(r).filter(([t, n]) => t !== 'audit_log' && n > 0);
   expect(zero(await rowsOf(gone!))).toEqual([]);
   expect(zero(await rowsOf(soon!))).toEqual([]);
   expect((await rowsOf(gone!)).audit_log).toBe(auditBefore);
@@ -105,15 +155,13 @@ it('a start deletes the demo customers an earlier server left behind, and never 
 });
 
 it('expiry in the middle of a request answers "has expired", not an error', async () => {
-  const { app, clock, enter, world } = demo();
+  const { app, enter, expire, world } = demo();
   const cookie = await enter();
   const w = world();
   const check = w.golive.check;
   // The sandbox runs out while this call is already being served, and its rows are deleted before it reaches them.
   w.golive.check = async (...args) => {
-    clock.advance(60_001);
-    app.worlds();
-    await vi.waitFor(async () => expect((await rowsOf(w.tenantId)).tenants).toBe(0), { timeout: 10_000 });
+    await expire();
     return check(...args);
   };
   const res = await app.inject({ method: 'POST', url: '/api/golive/credentials/check', headers: { cookie }, payload: {} });
@@ -121,6 +169,19 @@ it('expiry in the middle of a request answers "has expired", not an error', asyn
   expect(res.json()).toEqual({ error: 'This sandbox has expired. Start a new one.' });
   await app.close();
 }, 60_000);
+
+it.each(['/api/golive', '/api/connections', '/api/incidents', '/api/golive/documents/runbook'])(
+  'a read that finds the rows gone answers "has expired", not an empty customer: %s', async (url) => {
+    const { app, enter, expire, beforeNextRead } = demo();
+    const cookie = await enter();
+    expect((await app.inject({ url, headers: { cookie } })).statusCode).toBe(200);
+    beforeNextRead(expire);
+    const res = await app.inject({ url, headers: { cookie } });
+    expect(res.statusCode).toBe(401);
+    expect(res.headers['content-type']).toMatch(/^application\/json/);
+    expect(res.json()).toEqual({ error: 'This sandbox has expired. Start a new one.' });
+    await app.close();
+  }, 60_000);
 
 it('the loop does not report the failure of a world that expired while it was being stepped', async () => {
   vi.useFakeTimers();

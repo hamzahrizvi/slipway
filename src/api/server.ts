@@ -14,7 +14,8 @@ import { withSystem, withTenant } from '../db/pool.ts';
 export interface ServerOptions {
   sql: Sql;
   clock: Clock;
-  createWorld: (opts: { sql: Sql; clock: Clock; seed: number; name?: string }) => Promise<World>;
+  /** Must store the customer under `sandbox.id`, with `sandbox.expiresAt` in the same transaction. */
+  createWorld: (opts: { sql: Sql; clock: Clock; seed: number; name: string; sandbox: { id: string; expiresAt: Date } }) => Promise<World>;
   sessionSecret: string;
   maxSandboxes?: number;
   sandboxTtlMs?: number;
@@ -81,7 +82,7 @@ export function buildServer(opts: ServerOptions) {
     deleteExpired();
   };
 
-  // Which sandbox a request is using, so a failure after that sandbox expired can be told apart.
+  // Which sandbox a request is using, so an answer made after that sandbox expired can be told apart.
   const using = new WeakMap<FastifyRequest, Sandbox>();
 
   /** The caller's own sandbox, from the signed cookie. There is no other way to reach a world. */
@@ -179,6 +180,13 @@ export function buildServer(opts: ServerOptions) {
     return reply.status(status).send({ error: status === 500 ? 'Something went wrong on the server.' : err.message });
   });
 
+  // The same goes for one that did not fail: with the rows gone, a read finds an empty customer, which is not true.
+  app.addHook('onSend', async (req, reply, payload) => {
+    if (!using.get(req)?.expired) return payload;
+    reply.code(401).type('application/json; charset=utf-8');
+    return JSON.stringify({ error: EXPIRED });
+  });
+
   // ---------- sandbox ----------
 
   app.post('/api/sandbox', async (req, reply) => {
@@ -190,12 +198,14 @@ export function buildServer(opts: ServerOptions) {
     const s: Sandbox = { world: undefined as never, expiresAt, feed: [], feedSeq: 0, live: false, expired: false };
     sandboxes.set(id, s);
     try {
-      s.world = await opts.createWorld({ sql, clock, seed: Math.floor(Math.random() * 2 ** 31), name: `Demo sandbox ${id.slice(0, 8)} (invented data, simulated accounts)` });
-      // expires_at is what tells a sandbox from a real customer, to the delete above and to the next start.
-      await withSystem(sql, (tx) => tx`update tenants set expires_at = ${new Date(expiresAt)} where id = ${s.world.tenantId}`);
+      s.world = await opts.createWorld({
+        sql, clock, seed: Math.floor(Math.random() * 2 ** 31), name: `Demo sandbox ${id.slice(0, 8)} (invented data, simulated accounts)`,
+        sandbox: { id, expiresAt: new Date(expiresAt) },
+      });
     } catch (err) {
       sandboxes.delete(id);
-      if (s.world) { toDelete.add(s.world.tenantId); deleteExpired(); }
+      toDelete.add(id); // it may have failed after its customer was stored
+      deleteExpired();
       throw err;
     }
     const local = ['localhost', '127.0.0.1', '[::1]', '::1'].includes(req.hostname.replace(/:\d+$/, ''));

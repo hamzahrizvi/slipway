@@ -1,7 +1,7 @@
 import { expect, test } from 'vitest';
+import type { Sql } from 'postgres';
 import { buildServer } from '../../src/api/server.ts';
 import type { World } from '../../src/core/types.ts';
-import { fakeSql } from '../helpers/fake-sql.ts';
 
 test('a Stripe record is in sync only when the HubSpot copy matches it', async () => {
   const hub = (id: string, properties: Record<string, string>) => ({ id, properties, createdAt: '', updatedAt: '', archived: false });
@@ -31,7 +31,7 @@ test('a Stripe record is in sync only when the HubSpot copy matches it', async (
     }) } },
     faults: { truth: () => [] },
   } as unknown as World;
-  const app = buildServer({ sql: fakeSql(), clock: { now: () => new Date(), sleep: async () => {} }, sessionSecret: 's', webDir: 'no-such-folder', createWorld: async () => world });
+  const app = buildServer({ sql: null as unknown as Sql, clock: { now: () => new Date(), sleep: async () => {} }, sessionSecret: 's', webDir: 'no-such-folder', createWorld: async () => world });
   const cookie = String((await app.inject({ method: 'POST', url: '/api/sandbox' })).headers['set-cookie']).split(';')[0]!;
   const lab = (await app.inject({ url: '/api/lab', headers: { cookie } })).json();
   expect(lab.stripe.customers.map((c: { id: string; sync: string }) => [c.id, c.sync])).toEqual([['cus_1', 'in_sync'], ['cus_2', 'pending'], ['cus_3', 'pending']]);

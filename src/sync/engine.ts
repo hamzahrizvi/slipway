@@ -1,5 +1,5 @@
 // The sync engine: receiver, job handlers, sweep, connection health and the incident book-keeping.
-import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
+import { createCipheriv, createDecipheriv, randomBytes, randomUUID } from 'node:crypto';
 import { ProviderError } from '../core/types.ts';
 import type {
   Attempt, Clock, Evidence, Flow, HubSpotClient, HubSpotObject, HttpResponse, MappingDoc, Provider, StripeClient, StripeEvent,
@@ -84,17 +84,20 @@ export const OUR_PROPERTIES = [
 
 /**
  * Creates a tenant with both connections and the default mappings, and makes sure our HubSpot properties exist.
- * It is not live yet: the go-live checklist (src/golive) is what opens it.
+ * It is not live yet: the go-live checklist (src/golive) is what opens it. A demo sandbox brings its own id and the
+ * time it expires, stored with it: a customer without that time is a real one, and is never cleaned up.
  */
 export async function provisionTenant(
   deps: EngineDeps,
-  input: { name: string; stripe: { apiKey: string; webhookSecret: string }; hubspot: { token: string } },
+  input: { name: string; sandbox?: { id: TenantId; expiresAt: Date }; stripe: { apiKey: string; webhookSecret: string }; hubspot: { token: string } },
 ): Promise<TenantId> {
   const now = deps.clock.now();
   // Nothing from before we connected can count as a webhook that never came.
   const since = Math.floor(now.getTime() / 1000);
   const tenantId = await withSystem(deps.sql, async (tx) => {
-    const [t] = await tx<{ id: string }[]>`insert into tenants (name, created_at) values (${input.name}, ${now}) returning id`;
+    const [t] = await tx<{ id: string }[]>`
+      insert into tenants (id, name, created_at, expires_at)
+      values (${input.sandbox?.id ?? randomUUID()}, ${input.name}, ${now}, ${input.sandbox?.expiresAt ?? null}) returning id`;
     const conns = [
       ['stripe', input.stripe, 'https://api.stripe.com'],
       ['hubspot', input.hubspot, 'https://api.hubapi.com'],
