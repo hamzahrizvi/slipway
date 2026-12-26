@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { FormEvent, ReactNode } from 'react';
-import { CAUSE_TITLES, GATE_TITLES, SIDE_TITLES } from '../../src/core/types.ts';
-import { api, DEMO, FAULTS } from './api.ts';
+import { CAUSE_TITLES, FAULTS, GATE_TITLES, SIDE_TITLES } from '../../src/core/types.ts';
+import { api, DEMO } from './api.ts';
 import type { FaultId, FeedEntry, Provider } from './api.ts';
 
 // ---------- small shared pieces ----------
@@ -314,6 +314,7 @@ function BreakIt() {
                         <span>{h.email}</span>
                         <code>contact {h.id}</code>
                         {c.sharedContactId && <span>shared with {nameOf(h.stripeCustomerId)}: same email</span>}
+                        {c.note && <span>{c.note}</span>}
                       </>
                     ) : (
                       <span>No contact yet</span>
@@ -361,7 +362,7 @@ function BreakIt() {
           <h2>Faults</h2>
           <p className="meta">Switch one on, then make a change above.</p>
           <ul className="faults">
-            {(Object.keys(FAULTS) as FaultId[]).map((id) => {
+            {(Object.keys(FAULTS) as FaultId[]).map((id, n) => {
               const on = data.activeFaults.includes(id);
               return (
                 <li key={id}>
@@ -369,12 +370,12 @@ function BreakIt() {
                     type="button"
                     className={on ? 'on' : 'quiet'}
                     aria-pressed={on}
-                    aria-describedby={`fault-${id}`}
+                    aria-describedby={`fault-${n}`}
                     onClick={() => act(on ? api.clearFault(id) : api.injectFault(id))}
                   >
                     {FAULTS[id].title}: {on ? 'on' : 'off'}
                   </button>
-                  <p id={`fault-${id}`}>{FAULTS[id].simulates}</p>
+                  <p id={`fault-${n}`}>{FAULTS[id].simulates}</p>
                 </li>
               );
             })}
@@ -391,7 +392,7 @@ function BreakIt() {
                 <span className="meta">
                   {time(f.at)} <b>{FEED_KIND[f.kind]}</b>
                 </span>
-                {f.text}
+                {f.incidentId ? <a href={`#/incidents/${f.incidentId}`}>{f.text}</a> : f.text}
               </li>
             ))}
           </ol>
