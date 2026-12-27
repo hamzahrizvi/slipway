@@ -1,4 +1,6 @@
-import type { HubSpotProperty, MappingDoc, MappingProblem, Transform } from '../core/types.ts';
+import type { HubSpotProperty, MappingDoc, MappingProblem, StripeCustomer, StripeCustomerChange, Transform } from '../core/types.ts';
+import { same } from './reconcile.ts';
+import type { Owner } from './reconcile.ts';
 
 /** Reads a dot path. undefined when any step is missing. */
 function read(source: unknown, path: string): unknown {
@@ -63,9 +65,66 @@ export function applyMapping(doc: MappingDoc, source: unknown): Record<string, s
   return { ...out, ...doc.constants };
 }
 
+/** What Slipway can change in Stripe: these fields of a customer, and nothing of a payment. */
+const CHANGEABLE = ['name', 'email', 'phone', 'address.city', 'address.country'];
+const changeable = (doc: MappingDoc) => (doc.flow === 'customer_to_contact' ? CHANGEABLE : []);
+
+/**
+ * The other way round: what to change on `customer` so that the mapping gives the values of its contact. `contact` holds
+ * all of them or only the changed ones; a field that is not in it stays as it is. A value that the mapping gives already is
+ * no change. First and last name are joined into one. What cannot be turned back is left out: `validateMapping` reports it.
+ */
+export function turnBack(doc: MappingDoc, contact: Record<string, string>, customer: StripeCustomer): StripeCustomerChange {
+  const change: StripeCustomerChange = {};
+  const mapped = applyMapping(doc, customer);
+  const now = (name: string) => (Object.hasOwn(mapped, name) ? mapped[name]! : '');
+  const wanted = (name: string) => (Object.hasOwn(contact, name) ? contact[name]! : now(name));
+  for (const path of changeable(doc)) {
+    const fields = doc.fields.filter((f) => f.from === path);
+    const changed = fields.filter((f) => !same(f.to, wanted(f.to), now(f.to)));
+    const whole = changed.find((f) => (f.transform ?? 'identity') === 'identity');
+    const first = fields.find((f) => f.transform === 'first_name');
+    const last = fields.find((f) => f.transform === 'last_name');
+    const held = String(read(customer, path) ?? '');
+    let value: string;
+    if (whole) value = wanted(whole.to);
+    else if (first && last && (changed.includes(first) || changed.includes(last))) {
+      value = [first, last].map((f) => wanted(f.to).trim()).filter(Boolean).join(' ');
+      // The mapping takes the second word of a first name for the last name. Without this, "Mary Ann" would be added again
+      // at every sync, and the name would never stop growing.
+      if (!changed.includes(last) && `${held.trim()} `.startsWith(`${wanted(first.to).trim().toWellFormed()} `)) continue;
+    } else continue;
+    value = value.toWellFormed(); // half an emoji cannot be sent
+    if (value === held) continue;
+    const part = path.split('.')[1] as 'city' | 'country' | undefined;
+    if (part) change.address = { ...change.address, [part]: value };
+    else change[path as 'name' | 'email' | 'phone'] = value;
+  }
+  return change;
+}
+
+/** Why a field that HubSpot may change cannot be turned back into its Stripe field, or null when it can. */
+function cannotTurnBack(doc: MappingDoc, name: string, settings: Record<string, Owner>): string | null {
+  const field = doc.fields.find((f) => f.to === name);
+  if (!field) return `"${name}" cannot be turned back: no Stripe field is mapped to it`;
+  if (!changeable(doc).includes(field.from)) return `"${name}" cannot be turned back: Slipway does not change "${field.from}" in Stripe`;
+  // The fields that flow back into the same Stripe field: one unchanged value, or the two halves of a name.
+  const owner = (to: string) => (Object.hasOwn(settings, to) ? settings[to] : 'stripe');
+  const into = doc.fields.filter((f) => f.from === field.from && owner(f.to) !== 'stripe');
+  const how = into.map((f) => f.transform ?? 'identity').sort().join();
+  if (how === 'identity' || (how === 'first_name,last_name' && into.every((f) => owner(f.to) === owner(name)))) return null;
+  return `"${name}" cannot be turned back into "${field.from}": that takes one field with the value as it is, or a first and a last name with the same setting`;
+}
+
 const TEXT_ONLY: Transform[] = ['first_name', 'last_name', 'upper', 'lower'];
 
-export function validateMapping(doc: MappingDoc, properties: HubSpotProperty[], samples: unknown[]): MappingProblem[] {
+/** `settings` says who may change each HubSpot field, as in `reconcile`; a field without one is Stripe's. */
+export function validateMapping(
+  doc: MappingDoc,
+  properties: HubSpotProperty[],
+  samples: unknown[],
+  settings: Record<string, Owner> = {},
+): MappingProblem[] {
   const problems: MappingProblem[] = [];
   const byName = new Map(properties.map((p) => [p.name, p]));
   const written = new Set<string>();
@@ -106,6 +165,10 @@ export function validateMapping(doc: MappingDoc, properties: HubSpotProperty[], 
     }
   }
   for (const name of Object.keys(doc.constants ?? {})) target(name);
+  for (const [name, owner] of Object.entries(settings)) {
+    const problem = owner === 'stripe' ? null : cannotTurnBack(doc, name, settings);
+    if (problem) problems.push({ field: name, problem });
+  }
   return problems;
 }
 
