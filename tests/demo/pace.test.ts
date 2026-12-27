@@ -38,9 +38,9 @@ function demo({ everyBeat = false, sandboxTtlMs = 60 * MINUTE } = {}) {
   const beats = createBeats(app.worlds, { visits: everyBeat ? undefined : { clock, of: app.visit }, onError: (e) => errors.push(e) });
   let beat = 0;
   /** Time passes, with the loop's two beats in it. Stops early once `until` holds, and resolves how long that took. */
-  const pass = async (ms: number, until?: () => boolean): Promise<number> => {
+  const pass = async (ms: number, until?: () => boolean | Promise<boolean>): Promise<number> => {
     const from = at();
-    while (at() - from < ms && !until?.()) {
+    while (at() - from < ms && !(await until?.())) {
       clock.advance(250);
       if (++beat % 20 === 0) await beats.sweep();
       await beats.step();
@@ -63,25 +63,78 @@ function demo({ everyBeat = false, sandboxTtlMs = 60 * MINUTE } = {}) {
       await call('POST', '/api/lab/payments', { customerId: customer, amount: 4_900 });
       return w.stripe.admin.snapshot().paymentIntents.at(-1)!.id;
     };
-    return { call, pay, customer };
+    /** New customers with a payment each: the longest jobs there are, because a payment then has to find its contact first. */
+    const payNew = async (n: number) => {
+      for (let i = 0; i < n; i++) {
+        await call('POST', '/api/lab/customers', { name: `New Customer ${i}`, email: `new${i}@example.test` });
+        await call('POST', '/api/lab/payments', { customerId: w.stripe.admin.snapshot().customers.at(-1)!.id, amount: 4_900 });
+      }
+    };
+    return { call, pay, payNew, customer };
+  };
+  /** Every payment has its deal, linked to a contact, and no job is left. */
+  const allArrived = async () => {
+    const { deals, associations } = w.hubspot.admin.snapshot();
+    const linked = new Set(deals.filter((l) => associations.some((a) => a.dealId === l.id)).map((l) => l.properties.stripe_payment_intent_id));
+    if (!w.stripe.admin.snapshot().paymentIntents.every((p) => linked.has(p.id))) return false;
+    return !(await db.admin`select 1 from jobs where tenant_id = ${w.tenantId} and state in ('ready', 'running') limit 1`).length;
   };
   const hasDeal = (payment: string) => () => w.hubspot.admin.snapshot().deals.some((d) => d.properties.stripe_payment_intent_id === payment);
-  return { app, clock, at, transactions, pass, enter, hasDeal, world: () => w };
+  return { app, clock, at, transactions, pass, enter, hasDeal, allArrived, world: () => w };
 }
 
 /** The most transactions in any one minute. */
 const busiestMinute = (times: number[]) => Math.max(0, ...times.map((from, i) => times.slice(i).filter((t) => t < from + MINUTE).length));
 
-it.each([null, ...FAULTS])('a visitor who left with this fault on costs at most 30 transactions in any minute: %s', async (fault) => {
+it.each([null, ...FAULTS])('a visitor who left with this fault on costs at most 30 transactions in any minute, once what can arrive has: %s', async (fault) => {
   const d = demo();
-  const { call, pay } = await d.enter();
+  const { call, pay, payNew } = await d.enter();
   if (fault) await call('POST', `/api/lab/faults/${fault}`);
-  await call('POST', '/api/lab/customers', { name: 'Dara Whitlock', email: 'dara.whitlock@example.test' });
-  for (let i = 0; i < 12; i++) await pay();
+  await payNew(3);
+  for (let i = 0; i < 9; i++) await pay();
   await d.pass(MINUTE);
+  // The one fault with work left by now that can arrive: every write fails once and then goes through. The next test has it.
+  if (fault === 'timeout_after_success') await d.pass(10 * MINUTE, d.allArrived);
   const left = d.transactions.length;
-  await d.pass(5 * MINUTE);
+  await d.pass(6 * MINUTE);
   expect(busiestMinute(d.transactions.slice(left))).toBeLessThanOrEqual(30);
+}, 120_000);
+
+type Visitor = Awaited<ReturnType<ReturnType<typeof demo>['enter']>>;
+const waiting: [string, (v: Visitor, d: ReturnType<typeof demo>) => Promise<void>][] = [
+  ['three new customers with a payment each, timeouts on', async ({ call, payNew }) => {
+    await call('POST', '/api/lab/faults/timeout_after_success');
+    await payNew(3);
+  }],
+  ['twelve payments, timeouts on', async ({ call, pay }) => {
+    await call('POST', '/api/lab/faults/timeout_after_success');
+    for (let i = 0; i < 12; i++) await pay();
+  }],
+  ['six payments that wait a minute for a field put back, duplicate webhooks on', async ({ call, pay }, d) => {
+    await call('POST', '/api/lab/faults/schema_drift');
+    for (let i = 0; i < 6; i++) await pay();
+    await d.pass(3_000);
+    await call('DELETE', '/api/lab/faults/schema_drift');
+    await call('POST', '/api/lab/faults/duplicate_webhook');
+  }],
+];
+it.each(waiting)('with nobody there, all of several waiting jobs arrive within a minute of when the loop that never rests has them there: %s', async (_, leave) => {
+  const took = async (everyBeat: boolean) => {
+    const d = demo({ everyBeat });
+    await leave(await d.enter(), d);
+    const ms = await d.pass(10 * MINUTE, d.allArrived);
+    expect(await d.allArrived()).toBe(true);
+    if (!everyBeat) {
+      await d.pass(MINUTE / 2); // one more look, to see that there is nothing left
+      const after = d.transactions.length;
+      await d.pass(3 * MINUTE);
+      expect(busiestMinute(d.transactions.slice(after))).toBeLessThanOrEqual(30);
+    }
+    return ms;
+  };
+  const rested = await took(false);
+  expect(rested).toBeGreaterThan(MINUTE); // or nothing was waiting when the visitor counted as gone
+  expect(rested - await took(true)).toBeLessThanOrEqual(MINUTE);
 }, 120_000);
 
 it('a server without visitors makes no transactions, before the first one and after the last one has expired', async () => {

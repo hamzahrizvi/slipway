@@ -208,11 +208,26 @@ It runs on a free plan (512 MB, a tenth of a processor, a database that must not
 - **At rest**, two minutes after the last change or job, or **away**, a minute after the visitor's last request: one tick and
   one look at the queue every 30 seconds. What comes due meanwhile goes out within a minute, and at once when the
   visitor comes back or changes anything.
-- **Away with a fault left on**, one job at most in each of those rounds: nobody but the visitor ends a fault, so the same jobs
-  fail again. That keeps a visitor who left under 30 transactions a minute. If the fault is one that lets jobs through
-  after all (`timeout_after_success`) and many records were still waiting, they go one per round until the visitor is back.
+- **Away, and jobs were tried that will get in**: one look at the queue every five seconds until none has run for 20 seconds,
+  because the rest wait for a retry or for an outage's test call.
+- **Away with a fault on that no job gets past** (expired login, rate limit, outage, field removed), one job at most in
+  each round: nobody but the visitor ends a fault, so the same jobs fail again, for as long as an hour.
+  With a removed field a customer's job that came back late takes its turn among the payments that fail.
 - `GET /api/lab` answers from memory until the loop or a change has done something.
 - **Without visitors** there is no transaction at all.
+
+So a visitor who left costs at most 30 transactions a minute, with one exception: records that were still waiting and can
+arrive. They do not wait for a cheaper moment, and a minute in which they arrive costs more, about 14 transactions for a
+payment. It ends when the last one is in; after that it is under 30 again. Two ways to it are known: leaving within a
+minute of putting a removed field back, and leaving with `timeout_after_success` on, where every write fails once first and
+three failures in a row pause HubSpot for 15 seconds. Counted from the visitor's last request:
+
+| Left with | Last record in HubSpot | Before the loop rested | Busiest minute, transactions |
+|---|---|---|---|
+| Timeouts on, 3 new customers with a payment each | 110 s | 85 s | 175 |
+| The same with 12 | 305 s | 275 s | 550 |
+| Timeouts on, 12 payments of a known customer | 150 s | 125 s | 323 |
+| A removed field just put back, 12 payments | 90 s | 65 s | 166 |
 
 At most 30 visitors at once (`MAX_SANDBOXES`); each keeps the place for its hour.
 
