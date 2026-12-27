@@ -10,6 +10,7 @@ import type { Sql } from 'postgres';
 import { CAUSE_TITLES, FAULTS, TransportError } from '../core/types.ts';
 import type { Cause, Clock, FaultId, GateId, Provider, World } from '../core/types.ts';
 import { withSystem, withTenant } from '../db/pool.ts';
+import { describeRecords, HISTORY } from '../golive/records.ts';
 
 /** The largest payment a visitor can take, in cents. */
 const MAX_PAYMENT = 100_000_000;
@@ -334,7 +335,8 @@ export function buildServer(opts: ServerOptions) {
     const { tenantId } = s.world;
     return withTenant(sql, tenantId, async (tx) => {
       const rows = await tx`select provider, status, api_base_url from connections order by provider desc`;
-      const [event] = await tx`select event_type, received_at from inbox_events where disposition <> 'rejected' order by received_at desc limit 1`;
+      const [event] = await tx`select event_type, received_at from inbox_events
+        where disposition <> 'rejected' and reason is distinct from ${HISTORY} order by received_at desc limit 1`;
       const [call] = await tx`select route, at from attempts where provider = 'hubspot' order by at desc limit 1`;
       return rows.map((r) => {
         const last = r.provider === 'stripe'
@@ -490,11 +492,15 @@ export function buildServer(opts: ServerOptions) {
   // ---------- incidents ----------
 
   const incidents = async (s: Sandbox) => {
-    const rows = await withTenant(sql, s.world.tenantId, (tx) => tx`select * from incidents order by detected_at desc`);
+    const { rows, about } = await withTenant(sql, s.world.tenantId, async (tx) => {
+      const rows = await tx`select * from incidents order by detected_at desc`;
+      return { rows, about: await describeRecords(tx, [...new Set(rows.flatMap((r) => r.affected as string[]))]) };
+    });
     return rows.map((r) => ({
       id: r.id, cause: r.cause, side: r.side, provider: r.provider, state: r.state,
       detectedAt: (r.detected_at as Date).toISOString(), resolvedAt: (r.resolved_at as Date | null)?.toISOString() ?? null,
-      summary: r.summary, fix: r.fix, affected: r.affected as string[], actions: r.actions as string[],
+      summary: r.summary, fix: r.fix, affected: r.affected as string[],
+      about: Object.fromEntries((r.affected as string[]).flatMap((id) => (about[id] ? [[id, about[id]]] : []))), actions: r.actions as string[],
     }));
   };
 
