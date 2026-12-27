@@ -61,11 +61,11 @@ function toError(provider: Provider, res: HttpResponse, secret: string): Provide
     if (existingId) detail = { existingId };
   }
 
-  // Wait: retry-after (seconds), else HubSpot's interval header, else 10 s. The last two only on a 429.
+  // Wait: retry-after (seconds, at least one), else HubSpot's interval header, else 10 s. The last two only on a 429.
   const retryAfter = res.headers['retry-after'];
   const interval = Number(res.headers['x-hubspot-ratelimit-interval-milliseconds']);
   let retryAfterMs: number | null = null;
-  if (retryAfter && Number.isFinite(Number(retryAfter))) retryAfterMs = Number(retryAfter) * 1000;
+  if (retryAfter && Number.isFinite(Number(retryAfter))) retryAfterMs = Math.max(1, Number(retryAfter)) * 1000;
   else if (res.status === 429) retryAfterMs = interval > 0 ? interval : 10_000;
 
   return new ProviderError({ provider, status: res.status, errorClass: classify(res.status), code, retryAfterMs, detail });
@@ -84,6 +84,8 @@ export async function call<T>(
     query?: string;
     body?: string;
     contentType?: string;
+    /** Stripe only: a repeat with the same key is answered and not carried out again. */
+    idempotencyKey?: string;
     /** True for a 2xx answer that is not a success (HubSpot's 207 with no result). */
     rejects?: (data: unknown) => boolean;
   } = {},
@@ -105,6 +107,7 @@ export async function call<T>(
     req.headers['content-type'] = o.contentType ?? 'application/json';
     req.body = o.body;
   }
+  if (o.idempotencyKey !== undefined) req.headers['idempotency-key'] = o.idempotencyKey;
 
   const at = api.clock.now();
   let status: number | null = null;
@@ -124,7 +127,8 @@ export async function call<T>(
   } catch (e) {
     // No response (status null), or a 2xx whose body is not JSON (status set, class unknown).
     err = new ProviderError({ provider: api.provider, status, errorClass: e instanceof TransportError ? e.kind : 'unknown' });
-    if (!(e instanceof TransportError)) err.cause = e;
+    // Not the second one's: the message of JSON.parse quotes the body, which may echo the credential.
+    if (status === null && !(e instanceof TransportError)) err.cause = e;
   }
   await api.onAttempt({
     provider: api.provider,

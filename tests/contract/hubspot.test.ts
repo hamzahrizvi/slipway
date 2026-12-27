@@ -1,16 +1,19 @@
-// The real HubSpot client against the simulated HubSpot: do the two halves of the wire format fit?
+// The real HubSpot client against the simulated HubSpot, over the network of this PC: do the two halves of the wire format fit?
 import { describe, expect, it } from 'vitest';
+import { fetchTransport } from '../../src/providers/fetch.ts';
 import { createHubSpotClient } from '../../src/providers/hubspot.ts';
 import { createHubSpotSim } from '../../src/sim/hubspot.ts';
 import type { Attempt } from '../../src/core/types.ts';
-import { makeClock, providerError } from './world.ts';
+import { makeClock, providerError, simServer } from './world.ts';
+
+const serve = simServer();
 
 function setup() {
   const clock = makeClock();
   const sim = createHubSpotSim({ clock, seed: 7 });
   const token = sim.admin.issueToken(['crm.objects.contacts.write', 'crm.objects.deals.write']);
   const attempts: Attempt[] = [];
-  const client = createHubSpotClient({ transport: sim.handle, token, clock, onAttempt: (a) => void attempts.push(a) });
+  const client = createHubSpotClient({ transport: fetchTransport, baseUrl: serve(sim.handle), token, clock, onAttempt: (a) => void attempts.push(a) });
   return { clock, sim, token, client, attempts };
 }
 
@@ -228,7 +231,7 @@ describe('hubspot client against the simulated HubSpot: other drift', () => {
   it('a token read through a function is picked up after a reconnect', async () => {
     const { clock, sim } = setup();
     let current = sim.admin.issueToken();
-    const client = createHubSpotClient({ transport: sim.handle, token: () => current, clock, onAttempt: () => {} });
+    const client = createHubSpotClient({ transport: fetchTransport, baseUrl: serve(sim.handle), token: () => current, clock, onAttempt: () => {} });
     sim.admin.revokeToken(current);
     expect(await providerError(client.listProperties('contacts'))).toMatchObject({ errorClass: 'auth' });
     current = sim.admin.issueToken();

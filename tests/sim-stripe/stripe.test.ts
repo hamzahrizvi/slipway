@@ -79,6 +79,16 @@ describe('customers', () => {
     });
   });
 
+  it('refuses a form field it does not know, changes nothing and leaves the idempotency key free', async () => {
+    const { admin, call } = setup();
+    const { id } = admin.createCustomer({ email: 'ada@example.test', name: 'Ada Vale' });
+    const headers = { authorization: `Bearer ${admin.apiKey()}`, 'idempotency-key': 'k1' };
+    const refused = await call('POST', `/v1/customers/${id}`, headers, 'name=Bo&city=Ghent');
+    expect(refused).toMatchObject({ status: 400, body: { error: { type: 'invalid_request_error', code: 'parameter_unknown' } } });
+    expect(admin.snapshot()).toMatchObject({ customers: [{ name: 'Ada Vale' }], events: [{ type: 'customer.created' }] });
+    expect(await call('POST', `/v1/customers/${id}`, headers, 'name=Bo')).toMatchObject({ status: 200, body: { name: 'Bo' } });
+  });
+
   it('returns a deleted customer as 200 with only id, object and deleted', async () => {
     const { admin, get } = setup();
     const { id } = admin.createCustomer({ email: 'gone@example.test' });
