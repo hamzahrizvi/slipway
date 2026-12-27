@@ -30,7 +30,8 @@ export async function dropListed(): Promise<string[]> {
   const mine = `${DONE_LIST}.${process.pid}`;
   try { renameSync(DONE_LIST, mine); } catch { return []; } // nothing to drop, or another run is at it
   const names = readFileSync(mine, 'utf8').trim().split('\n');
-  const root = postgres(await startDb(), { max: 8, onnotice: () => {} });
+  // All at once: the server then forgets their pages before the first of them makes it write those out. 44 take 3 seconds, eight at a time 23.
+  const root = postgres(await startDb(), { max: 100, onnotice: () => {} });
   try {
     await Promise.all(names.map((name) => root.unsafe(`drop database if exists ${name} with (force)`)));
   } finally {
