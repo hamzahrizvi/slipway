@@ -32,6 +32,11 @@ it('25 random stories: nothing lost, duplicated or mismatched, and no job left',
   }
 }, 180_000);
 
+// In each of these HubSpot stored a contact that Slipway never noted, and then the customer changed email or was deleted.
+it.each([598570299, 370095871, 2074332848])('story %i, which once left a contact behind, passes', async (seed) => {
+  expect((await playStory(dbs[0]!.sql, seed)).wrong).toEqual([]);
+}, 60_000);
+
 it('the same seed plays the same story, in any database', async () => {
   const [a, b] = await Promise.all(dbs.map((d) => playStory(d.sql, 77)));
   expect(b).toEqual(a);

@@ -13,6 +13,8 @@ is not checked, only the path.
 | `GET /v1/account` | `{id: "acct_..", object: "account"}` |
 | `GET /v1/customers/:id` | the customer; a deleted one is 200 `{id, object: "customer", deleted: true}`; unknown is 404 `resource_missing` |
 | `GET /v1/customers?email=&limit=&starting_after=` | list, newest first, deleted customers left out; `email` matches exactly, upper and lower case included, as Stripe documents it |
+| `POST /v1/customers/:id` (form body) | the changed customer, and one `customer.updated` event. Takes `name`, `email`, `phone` and `address[line1, line2, city, state, postal_code, country]`; empty means `null`; any other field is 400 `parameter_unknown`. A deleted or unknown customer is 404 `resource_missing` |
+| `GET /v1/payment_intents?limit=&starting_after=` | list, newest first |
 | `GET /v1/payment_intents/:id`, `GET /v1/charges/:id` | the object, or 404 `resource_missing` |
 | `GET /v1/events?limit=&starting_after=&created[gte]=&types[]=` | list, newest first |
 | `POST /v1/webhook_endpoints` (form body) | the endpoint with its `secret` |
@@ -20,6 +22,38 @@ is not checked, only the path.
 
 `limit` defaults to 10 and is held between 1 and 100. Repeated keys are read as `types[]=a` and as
 `types[0]=a` (same for `enabled_events`).
+
+Every POST takes an `idempotency-key`. The same request with a key that was used less than 24 hours ago gets the first
+answer again, with the header `idempotent-replayed: true`, and nothing else happens. Another path or body under that key is
+400 with type `idempotency_error` and no `code`. Only a 200 is remembered.
+
+## Changing a customer and listing payments: the pages followed
+
+Read on 27 December 2026. Nothing was tried on a real account.
+
+| Page | What it settles |
+|---|---|
+| https://docs.stripe.com/api/customers/update | the call and its fields; "Any parameters not provided are left unchanged" |
+| https://stripe.dev/stripe-java/com/stripe/param/CustomerUpdateParams.Address.Builder.html | each part of the address can be sent empty by itself (`EmptyParam`) |
+| https://docs.stripe.com/api/customers/delete | a deleted customer can still be read; no further operations on it |
+| https://docs.stripe.com/api/idempotent_requests and https://docs.stripe.com/error-low-level | the header, 24 hours, the saved answer, `Idempotent-Replayed`, a key reused with other parameters is an error, refused input is not saved |
+| https://docs.stripe.com/api/errors | `idempotency_error` |
+| https://docs.stripe.com/api/payment_intents/list and https://docs.stripe.com/api/pagination | `limit` 1 to 100, default 10; `starting_after`; newest first |
+
+Not confirmed, to be tried on a real test account before anything writes to one:
+
+- **Whether the unnamed parts of an address keep their value.** The client sends only `address[city]` or
+  `address[country]`. "Not provided are left unchanged" and the separate `EmptyParam` for each part say they are kept, but no
+  page says it of the parts of an address. If Stripe replaces the whole address, a new city would wipe the street.
+- That a field sent empty comes back as `null`. The page says so for `metadata` only.
+- The status and `code` for changing a deleted customer (404 `resource_missing` here).
+- The status of an `idempotency_error` (400 without a `code` here), and whether a 404 is remembered under its key.
+- Whether a change that changes nothing makes an event. It does here.
+- Two requests with one key at the same moment: real Stripe answers 409 `idempotency_key_in_use`. The sim answers one
+  request at a time, so this never happens here.
+
+Not simulated: Stripe's limits on length (name 256, email 512, phone 20 characters) and its check that an email is valid.
+Real lists also hold payments that did not succeed; the sim only makes succeeded ones.
 
 ## Choices the brief left open
 

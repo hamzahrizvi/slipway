@@ -1,17 +1,21 @@
-// The real Stripe client against the simulated Stripe: do the two halves of the wire format fit?
+// The real Stripe client against the simulated Stripe, over the network of this PC: do the two halves of the wire format fit?
 import { describe, expect, it } from 'vitest';
+import { fetchTransport } from '../../src/providers/fetch.ts';
 import { createStripeClient } from '../../src/providers/stripe.ts';
 import { verifyStripeSignature } from '../../src/providers/webhook.ts';
 import { createStripeSim } from '../../src/sim/stripe.ts';
 import type { Attempt, StripeCustomer } from '../../src/core/types.ts';
-import { makeClock, providerError } from './world.ts';
+import { makeClock, providerError, simServer } from './world.ts';
+
+const serve = simServer();
 
 function setup() {
   const clock = makeClock();
   const sim = createStripeSim({ clock, seed: 3 });
   const attempts: Attempt[] = [];
   const client = createStripeClient({
-    transport: sim.handle,
+    transport: fetchTransport,
+    baseUrl: serve(sim.handle),
     apiKey: sim.admin.apiKey(),
     clock,
     onAttempt: (a) => void attempts.push(a),
@@ -28,7 +32,7 @@ describe('stripe client against the simulated Stripe: reads', () => {
 
   it('a wrong key is auth with no code', async () => {
     const { clock, sim, attempts } = setup();
-    const client = createStripeClient({ transport: sim.handle, apiKey: 'sk_test_wrong', clock, onAttempt: (a) => void attempts.push(a) });
+    const client = createStripeClient({ transport: fetchTransport, baseUrl: serve(sim.handle), apiKey: 'sk_test_wrong', clock, onAttempt: (a) => void attempts.push(a) });
     const e = await providerError(client.getAccount());
     expect(e).toMatchObject({ provider: 'stripe', status: 401, errorClass: 'auth', code: null });
     expect(JSON.stringify(e.detail ?? null)).not.toContain('sk_test_wrong');
@@ -261,5 +265,139 @@ describe('stripe client against the simulated Stripe: the sweep and the edges', 
     expect(again).toHaveLength(1);
     expect(again[0]!.request.body).toBe(first.request.body);
     expect(verifyStripeSignature(again[0]!.request.body!, again[0]!.request.headers['stripe-signature'], endpoint.secret, clock.now())).toEqual({ ok: true });
+  });
+});
+
+describe('stripe client against the simulated Stripe: changing a customer', () => {
+  const address = { line1: 'Kade 4', line2: null, city: 'Utrecht', state: 'UT', postal_code: '3511 AB', country: 'NL' };
+  const start = { name: 'Ada Quill', email: 'ada@quillfern.test', phone: '555-0101', address, metadata: { plan: 'pro' } };
+  const updates = (sim: ReturnType<typeof setup>['sim']) => sim.admin.snapshot().events.filter((e) => e.type === 'customer.updated');
+
+  it.each([
+    ['name', { name: 'Åse & Søn + 100%' }, { name: 'Åse & Søn + 100%' }],
+    ['email', { email: 'ada+new@quillfern.test' }, { email: 'ada+new@quillfern.test' }],
+    ['phone', { phone: '+31 555 0102' }, { phone: '+31 555 0102' }],
+    ['city', { address: { city: 'Breda' } }, { address: { ...address, city: 'Breda' } }],
+    ['country', { address: { country: 'BE' } }, { address: { ...address, country: 'BE' } }],
+  ])('changes the %s and nothing else', async (_, change, want) => {
+    const { sim, client, attempts } = setup();
+    const made = sim.admin.createCustomer(start);
+    expect(await client.updateCustomer(made.id, change, 'key-1')).toEqual({ ...made, ...want });
+    expect(await client.getCustomer(made.id)).toEqual({ ...made, ...want });
+    expect(updates(sim).map((e) => e.data.object)).toEqual([{ ...made, ...want }]);
+    expect(attempts[0]).toMatchObject({ route: 'POST /v1/customers/:id', status: 200, errorClass: null });
+  });
+
+  it.each([
+    ['name', { name: '' }, { name: null }],
+    ['email', { email: '' }, { email: null }],
+    ['phone', { phone: null }, { phone: null }],
+    ['city', { address: { city: '' } }, { address: { ...address, city: null } }],
+    ['country', { address: { country: null } }, { address: { ...address, country: null } }],
+  ])('empties the %s and nothing else', async (_, change, want) => {
+    const { sim, client } = setup();
+    const made = sim.admin.createCustomer(start);
+    await client.updateCustomer(made.id, change, 'key-1');
+    expect(await client.getCustomer(made.id)).toEqual({ ...made, ...want });
+  });
+
+  it('changes all five at once, and gives an address to a customer without one', async () => {
+    const { sim, client } = setup();
+    const made = sim.admin.createCustomer({ email: 'old@quillfern.test' });
+    const all = { name: 'Bo', email: 'bo@quillfern.test', phone: '555-0103', address: { city: 'Ghent', country: 'BE' } };
+    expect(await client.updateCustomer(made.id, all, 'key-1')).toEqual({
+      ...made, ...all, address: { line1: null, line2: null, city: 'Ghent', state: null, postal_code: null, country: 'BE' },
+    });
+  });
+
+  it('makes a change sent twice with one key once, with one event, and answers it the same', async () => {
+    const { sim, client } = setup();
+    const made = sim.admin.createCustomer(start);
+    const first = await client.updateCustomer(made.id, { name: 'Ada Vale' }, 'key-1');
+    sim.admin.updateCustomer(made.id, { name: 'Changed since' });
+    expect(await client.updateCustomer(made.id, { name: 'Ada Vale' }, 'key-1')).toEqual(first);
+    expect((await client.getCustomer(made.id)).name).toBe('Changed since'); // the repeat did not write it again
+    expect(updates(sim)).toHaveLength(2); // ours once, and the one made in between
+  });
+
+  it('refuses the same key with another change, or for another customer', async () => {
+    const { sim, client, attempts } = setup();
+    const [a, b] = [sim.admin.createCustomer(start), sim.admin.createCustomer(start)];
+    await client.updateCustomer(a.id, { name: 'Ada Vale' }, 'key-1');
+    for (const again of [client.updateCustomer(a.id, { name: 'Ada Moss' }, 'key-1'), client.updateCustomer(b.id, { name: 'Ada Vale' }, 'key-1')]) {
+      const e = await providerError(again);
+      expect(e).toMatchObject({ status: 400, errorClass: 'validation', code: null, detail: { error: { type: 'idempotency_error' } } });
+    }
+    expect(attempts.at(-1)).toMatchObject({ route: 'POST /v1/customers/:id', status: 400, errorClass: 'validation' });
+    expect((await client.getCustomer(a.id)).name).toBe('Ada Vale');
+    expect(await client.getCustomer(b.id)).toEqual(b);
+    expect((await client.updateCustomer(a.id, { name: 'Ada Moss' }, 'key-2')).name).toBe('Ada Moss');
+  });
+
+  it('forgets a key after 24 hours, so a repeat that late is a new change', async () => {
+    const { clock, sim, client } = setup();
+    const made = sim.admin.createCustomer(start);
+    await client.updateCustomer(made.id, { name: 'Ada Vale' }, 'key-1');
+    clock.advance(24 * 3_600_000 - 1);
+    await client.updateCustomer(made.id, { name: 'Ada Vale' }, 'key-1');
+    expect(updates(sim)).toHaveLength(1);
+    clock.advance(1);
+    await client.updateCustomer(made.id, { name: 'Ada Vale' }, 'key-1');
+    expect(updates(sim)).toHaveLength(2);
+  });
+
+  it('a deleted or unknown customer is not_found, and its id stays out of the attempt', async () => {
+    const { sim, client, attempts } = setup();
+    const gone = sim.admin.createCustomer(start);
+    sim.admin.deleteCustomer(gone.id);
+    for (const id of [gone.id, 'cus_nope']) {
+      expect(await providerError(client.updateCustomer(id, { name: 'X' }, `key-${id}`))).toMatchObject({
+        status: 404, errorClass: 'not_found', code: 'resource_missing',
+      });
+      expect(attempts.at(-1)).toMatchObject({ route: 'POST /v1/customers/:id', status: 404, errorClass: 'not_found', code: 'resource_missing' });
+      expect(JSON.stringify(attempts)).not.toContain(id);
+    }
+    expect(updates(sim)).toEqual([]);
+  });
+
+  it('sends nothing without a key', async () => {
+    const { sim, client, attempts } = setup();
+    const made = sim.admin.createCustomer(start);
+    await expect(client.updateCustomer(made.id, { name: 'X' }, '')).rejects.toThrow('missing idempotency key');
+    expect(attempts).toEqual([]);
+  });
+});
+
+describe('stripe client against the simulated Stripe: listing payments', () => {
+  it('lists 250 payments newest first, page by page, each once, while new ones come in', async () => {
+    const { clock, sim, client, attempts } = setup();
+    const cus = sim.admin.createCustomer({ email: 'many@quillfern.test' });
+    const pay = (n: number) => sim.admin.createSucceededPayment({ customer: cus.id, amount: 100 + n, currency: 'eur' });
+    const made = Array.from({ length: 250 }, (_, n) => {
+      if (n % 2) clock.advance(1000); // two in every second
+      return pay(n);
+    });
+    const got = [];
+    const pages = [];
+    let startingAfter: string | undefined;
+    do {
+      const list = await client.listPaymentIntents({ limit: 100, startingAfter });
+      got.push(...list.data);
+      pages.push(list.data.length);
+      startingAfter = list.has_more ? list.data.at(-1)!.id : undefined;
+      pay(1000 + pages.length);
+    } while (startingAfter);
+    expect(got).toEqual(made.toReversed());
+    expect(pages).toEqual([100, 100, 50]);
+    expect(attempts.map((a) => a.route)).toEqual(Array(3).fill('GET /v1/payment_intents'));
+  });
+
+  it('gives ten without a limit, and an empty list when there are none', async () => {
+    const { sim, client } = setup();
+    expect(await client.listPaymentIntents()).toMatchObject({ object: 'list', data: [], has_more: false });
+    for (let n = 1; n <= 11; n++) sim.admin.createSucceededPayment({ customer: null, amount: n, currency: 'usd' });
+    const list = await client.listPaymentIntents();
+    expect(list.data.map((p) => p.amount)).toEqual([11, 10, 9, 8, 7, 6, 5, 4, 3, 2]);
+    expect(list.has_more).toBe(true);
   });
 });

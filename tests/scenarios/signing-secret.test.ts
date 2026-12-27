@@ -147,3 +147,30 @@ it('a later webhook that passes the check shows the secret on file is right, and
   await live(15_000);
   expect(await incidents()).toMatchObject([{ cause: 'SIGNATURE_MISMATCH', state: 'resolved' }]);
 }, 60_000);
+
+it('in a flood of large made-up requests a changed secret and a lost webhook are each named, with their own records', async () => {
+  const { w, live, add, post, incidents } = await setup(37);
+  let sent = 0;
+  const flood = async (seconds: number) => {
+    for (let t = 0; t < seconds; t++) {
+      for (let i = 0; i < 10; i++) await post(JSON.stringify({ id: `evt_flood${++sent}`, type: 'customer.updated', junk: 'x'.repeat(100_000) }));
+      await live(1_000);
+    }
+  };
+  await flood(5);
+  w.faults.inject('dropped_webhook');
+  const lost = add();
+  await flood(2);
+  await w.cure('dropped_webhook');
+  w.faults.inject('bad_signature');
+  const refused = [add(), add()];
+  await flood(60);
+  const named = async () => (await incidents()).map((i) => [i.cause, i.affected]).sort();
+  const both = [['MISSED_WEBHOOK', [lost]], ['SIGNATURE_MISMATCH', refused.toSorted()]];
+  expect(await named()).toEqual(both);
+  await w.cure('bad_signature');
+  await flood(60);
+  expect(await named()).toEqual(both);
+  expect((await incidents()).map((i) => i.state)).toEqual(['resolved', 'resolved']);
+  expect(checkWorld(w)).toEqual(CLEAN);
+}, 60_000);

@@ -1,16 +1,19 @@
-// The real HubSpot client against the simulated HubSpot: do the two halves of the wire format fit?
+// The real HubSpot client against the simulated HubSpot, over the network of this PC: do the two halves of the wire format fit?
 import { describe, expect, it } from 'vitest';
+import { fetchTransport } from '../../src/providers/fetch.ts';
 import { createHubSpotClient } from '../../src/providers/hubspot.ts';
 import { createHubSpotSim } from '../../src/sim/hubspot.ts';
 import type { Attempt } from '../../src/core/types.ts';
-import { makeClock, providerError } from './world.ts';
+import { makeClock, providerError, simServer } from './world.ts';
+
+const serve = simServer();
 
 function setup() {
   const clock = makeClock();
   const sim = createHubSpotSim({ clock, seed: 7 });
   const token = sim.admin.issueToken(['crm.objects.contacts.write', 'crm.objects.deals.write']);
   const attempts: Attempt[] = [];
-  const client = createHubSpotClient({ transport: sim.handle, token, clock, onAttempt: (a) => void attempts.push(a) });
+  const client = createHubSpotClient({ transport: fetchTransport, baseUrl: serve(sim.handle), token, clock, onAttempt: (a) => void attempts.push(a) });
   return { clock, sim, token, client, attempts };
 }
 
@@ -57,6 +60,15 @@ describe('hubspot client against the simulated HubSpot: every method', () => {
     expect(got).toMatchObject({ id, properties: { firstname: 'One', email: 'one@quillfern.test' } });
     expect(got.properties).not.toHaveProperty('city');
     expect((await providerError(client.get('contacts', '999999', ['email']))).errorClass).toBe('not_found');
+  });
+
+  it('get finds an object by a unique property of ours, and refuses one that is not unique', async () => {
+    const { client } = setup();
+    await client.createProperty('contacts', { name: 'shop_id', label: 'Shop', type: 'string', fieldType: 'text', groupName: 'contactinformation', hasUniqueValue: true });
+    const { id } = await client.upsert('contacts', 'shop_id', 'shop/1 a', { firstname: 'One' });
+    expect(await client.get('contacts', 'shop/1 a', ['firstname'], 'shop_id')).toMatchObject({ id, properties: { firstname: 'One' } });
+    expect((await providerError(client.get('contacts', id, ['firstname'], 'shop_id'))).errorClass).toBe('not_found');
+    expect((await providerError(client.get('contacts', 'One', ['firstname'], 'firstname'))).errorClass).toBe('validation');
   });
 
   it('upsert twice leaves one object', async () => {
@@ -172,6 +184,8 @@ describe('hubspot client against the simulated HubSpot: how failures surface', (
     sim.admin.archiveProperty('deals', PI_PROP.name);
     const e = await providerError(client.upsert('deals', PI_PROP.name, 'pi_1', { dealname: 'Order 1' }));
     expect(e).toMatchObject({ status: 400, errorClass: 'validation', code: 'PROPERTY_DOESNT_EXIST', detail: { property: PI_PROP.name } });
+    const onGet = await providerError(client.get('deals', 'pi_1', ['dealname'], PI_PROP.name));
+    expect(onGet).toMatchObject({ status: 400, errorClass: 'validation', code: 'PROPERTY_DOESNT_EXIST', detail: { property: PI_PROP.name } });
   });
 
   it('an email conflict is conflict with the existing id', async () => {
@@ -217,7 +231,7 @@ describe('hubspot client against the simulated HubSpot: other drift', () => {
   it('a token read through a function is picked up after a reconnect', async () => {
     const { clock, sim } = setup();
     let current = sim.admin.issueToken();
-    const client = createHubSpotClient({ transport: sim.handle, token: () => current, clock, onAttempt: () => {} });
+    const client = createHubSpotClient({ transport: fetchTransport, baseUrl: serve(sim.handle), token: () => current, clock, onAttempt: () => {} });
     sim.admin.revokeToken(current);
     expect(await providerError(client.listProperties('contacts'))).toMatchObject({ errorClass: 'auth' });
     current = sim.admin.issueToken();

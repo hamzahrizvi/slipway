@@ -45,7 +45,7 @@ export type ErrorClass =
   | 'rate_limit' // 429
   | 'server' // 5xx
   | 'timeout' // no response in time; the call may still have succeeded
-  | 'connection' // could not connect
+  | 'connection' // could not connect, or the connection broke; the call may still have succeeded
   | 'validation' // 400 or 422: our request is wrong for this account, e.g. a property no longer exists
   | 'not_found' // 404
   | 'conflict' // 409
@@ -160,14 +160,26 @@ export interface StripeList<T> {
   has_more: boolean;
 }
 
+/** Only the fields named here change. null or '' empties one. */
+export type StripeCustomerChange = Partial<Pick<StripeCustomer, 'name' | 'email' | 'phone'>> & {
+  address?: Partial<Pick<StripeAddress, 'city' | 'country'>>;
+};
+
 export interface StripeClient {
   getAccount(): Promise<{ id: string }>;
   /** A deleted customer comes back with `deleted: true`, not as an error. */
   getCustomer(id: string): Promise<StripeCustomer>;
+  /**
+   * Safe to repeat for 24 hours with the same `idempotencyKey`: the change is made once. The same key with another change
+   * is refused (`validation`). A deleted customer is `not_found`.
+   */
+  updateCustomer(id: string, change: StripeCustomerChange, idempotencyKey: string): Promise<StripeCustomer>;
   getPaymentIntent(id: string): Promise<StripePaymentIntent>;
   getCharge(id: string): Promise<StripeCharge>;
   /** Newest first, without deleted ones. `email` keeps only customers with exactly that email, upper and lower case as typed. */
   listCustomers(params?: { email?: string; startingAfter?: string; limit?: number }): Promise<StripeList<StripeCustomer>>;
+  /** Newest first, whatever their status. At most 100 a page; the next page starts after the last id of this one. */
+  listPaymentIntents(params?: { startingAfter?: string; limit?: number }): Promise<StripeList<StripePaymentIntent>>;
   /** Newest first, as Stripe returns them. Used by the sweep to find events whose webhook never arrived. */
   listEvents(params?: { createdGte?: number; startingAfter?: string; limit?: number; types?: string[] }): Promise<StripeList<StripeEvent>>;
   createWebhookEndpoint(url: string, enabledEvents: string[]): Promise<{ id: string; secret: string }>;
@@ -212,8 +224,8 @@ export interface HubSpotClient {
   update(objectType: HubSpotObjectType, id: string, properties: Record<string, string>): Promise<HubSpotObject>;
   /** Only a few default properties come back unless the others are named. */
   search(objectType: HubSpotObjectType, propertyName: string, value: string, properties?: string[]): Promise<HubSpotObject[]>;
-  /** One record by its HubSpot id, with the named properties. */
-  get(objectType: HubSpotObjectType, id: string, properties: string[]): Promise<HubSpotObject>;
+  /** One record by its HubSpot id, or by its value of the unique `idProperty`, with the named properties. */
+  get(objectType: HubSpotObjectType, id: string, properties: string[], idProperty?: string): Promise<HubSpotObject>;
   /** Idempotent. */
   associateDealToContact(dealId: string, contactId: string): Promise<void>;
   /** Idempotent. */
