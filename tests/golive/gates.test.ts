@@ -138,6 +138,47 @@ it('test run: the contact of a customer that was synced before was deleted in Hu
   }
 }, 60_000);
 
+it('test run: a change from just before the connection, whose webhook comes only after go-live, is still synced', async () => {
+  const { admin } = w.stripe;
+  const quiet = admin.createCustomer({ name: 'Old Name', email: 'old@example.test' });
+  const payment = admin.createSucceededPayment({ customer: null, amount: 700, currency: 'eur' });
+  clock.advance(5_000);
+  for (let i = 0; i < 12; i++) { // these push both out of the sample
+    admin.createCustomer({ name: `New Person${i}`, email: `new${i}@example.test` });
+    admin.createSucceededPayment({ customer: null, amount: 4_900, currency: 'eur' });
+  }
+  for (const name of ['Between Name', 'New Name']) { admin.updateCustomer(quiet.id, { name }); clock.advance(5_000); }
+  const failed = admin.dueDeliveries(); // nobody is listening yet, and Stripe tries each again after go-live
+  await db.admin`update connections set created_at = ${clock.now()}, sweep_checkpoint = ${Math.floor(clock.now().getTime() / 1000)}`; // connected only now
+  await upTo('test_run');
+  await check('test_run');
+  const history = await db.admin`select body from inbox_events where reason = 'before_connecting'`;
+  expect(history.filter((e) => e.body.includes('"New Name"'))).toHaveLength(1); // a repeated test run does not pile it up
+  await check('sign_off', 'Ada Example');
+  expect(gate(await check('live'), 'live').status).toBe('passed');
+  const inHubSpot = () => {
+    const { contacts, deals } = w.hubspot.admin.snapshot();
+    return [contacts.some((c) => c.properties.firstname === 'New' && c.properties.lastname === 'Name'), deals.some((d) => d.properties.stripe_payment_intent_id === payment.id)];
+  };
+  await w.settle();
+  expect(inHubSpot()).toEqual([false, false]);
+
+  for (const d of failed) admin.reportDelivery(d.deliveryId, 404);
+  clock.advance(5_000);
+  const answers: string[] = [];
+  for (const d of admin.dueDeliveries()) {
+    const res = await w.engine.receiveWebhook(w.tenantId, 'stripe', d.request);
+    admin.reportDelivery(d.deliveryId, res.status);
+    answers.push(res.body);
+  }
+  expect(new Set(answers)).toEqual(new Set(['accepted']));
+  await w.settle();
+  expect(inHubSpot()).toEqual([true, true]);
+  // Neither repeats nor out of order: the notes would say so.
+  expect(await db.admin`select detail from audit_log where action = 'diagnosis.note'`).toHaveLength(0);
+  expect(checkWorld(w)).toMatchObject({ duplicated: [], mismatched: [] });
+}, 60_000);
+
 it('a check run again makes everything after it, the sign-off included, count for nothing', async () => {
   await upTo('test_run');
   await check('sign_off', 'Ada Example');

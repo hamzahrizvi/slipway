@@ -1,8 +1,8 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { Fragment, useCallback, useEffect, useRef, useState } from 'react';
 import type { FormEvent, MouseEvent, ReactNode } from 'react';
 import { CAUSE_TITLES, FAULTS, GATE_TITLES, SIDE_TITLES } from '../../src/core/types.ts';
-import { api, DEMO } from './api.ts';
-import type { FaultId, FeedEntry, Provider } from './api.ts';
+import { api, DEMO, whenDemoEnds } from './api.ts';
+import type { FaultId, FeedEntry, LabCustomer, LabPayment, LabState, Provider } from './api.ts';
 
 // ---------- small shared pieces ----------
 
@@ -14,41 +14,82 @@ const money = (amount: number, currency = 'eur') => `${(amount / 100).toFixed(2)
 /** A change that was refused. `n` counts them. `button` is what was pressed, and `buttonId` the id it had then: the page can give the same button to another record. */
 interface Refusal { text: string; n: number; button: HTMLElement; buttonId: string }
 type Press = MouseEvent<HTMLButtonElement> | FormEvent<HTMLFormElement>;
+/** The button that was pressed, or the one that sent the form. */
+const buttonOf = (press: Press) => ((press.nativeEvent as SubmitEvent).submitter ?? press.currentTarget) as HTMLElement;
+
+const WAKING = 'No answer yet. The demo may be waking up, which takes about a minute.';
+const CHECKING = 'This check is still running.';
 
 /**
- * Load once, optionally keep polling, and run actions that reload afterwards. Two kinds of message, kept apart:
+ * Load once, optionally keep polling, and run actions that reload afterwards. Three kinds of message, kept apart:
  * `error` is the page failing to fetch its data, and goes by itself when a fetch works again. `refusals` are changes
  * that were refused: each stays through every reload until it is closed or a change pressed after it is answered.
+ * `late` has a line for each answer that is waited for longer than five seconds.
+ * A page whose tab is not looked at asks for nothing, so a forgotten one lets the server sleep. It loads when it is looked at.
  */
 function useData<T>(load: () => Promise<T>, pollMs = 0) {
   const [data, setData] = useState<T>();
   const [error, setError] = useState<string | null>(null);
   const [refusals, setRefusals] = useState<Refusal[]>([]);
+  const [late, setLate] = useState<string[]>([]);
   const count = useRef(0);
   const loadRef = useRef(load);
   loadRef.current = load;
   const say = (e: unknown) => (e instanceof Error ? e.message : String(e));
-  const reload = useCallback(
-    () =>
-      loadRef.current().then(
-        (d) => {
-          setData(d);
-          setError(null);
-        },
-        (e) => setError(say(e)),
-      ),
-    [],
-  );
-  useEffect(() => void reload(), [reload]);
-  // A page that loads only once keeps trying while it cannot, or its message would never go.
-  const every = pollMs || (error ? 2000 : 0);
+  // An answer that comes after the answer to a later question is old: it would take back what the page already shows.
+  const asked = useRef(0);
+  const answeredLast = useRef(0);
+  const watch = useCallback(<R,>(answer: Promise<R>, line: string) => {
+    let isLate = false;
+    const timer = setTimeout(() => {
+      isLate = true;
+      setLate((all) => [...all, line]);
+    }, 5000);
+    return answer.finally(() => {
+      clearTimeout(timer);
+      if (isLate) setLate((all) => all.toSpliced(all.indexOf(line), 1));
+    });
+  }, []);
+  const waiting = useRef(0);
+  const get = useCallback(<R,>(answer: Promise<R>) => {
+    waiting.current++;
+    return watch(answer, WAKING).finally(() => waiting.current--);
+  }, [watch]);
+  const reload = useCallback(() => {
+    if (document.hidden) return;
+    const n = ++asked.current;
+    const unlessOld = (show: () => void) => {
+      if (n < answeredLast.current) return;
+      answeredLast.current = n;
+      show();
+    };
+    return get(loadRef.current()).then(
+      (d) => unlessOld(() => {
+        setData(d);
+        setError(null);
+      }),
+      (e) => unlessOld(() => setError(say(e))),
+    );
+  }, [get]);
   useEffect(() => {
-    if (!every) return;
-    const timer = setInterval(reload, every);
+    const look = () => void reload();
+    look();
+    document.addEventListener('visibilitychange', look);
+    return () => document.removeEventListener('visibilitychange', look);
+  }, [reload]);
+  useEffect(() => {
+    const ask = () => {
+      // Two at most wait for an answer: the browser has few connections, and what is pressed needs one.
+      if (document.hidden || waiting.current > 1) return;
+      if (error || pollMs) return void reload();
+      // A page that loads only once asks for something that costs the server nothing, to know whether the demo is still there.
+      get(api.runs()).catch((e) => setError(say(e)));
+    };
+    const timer = setInterval(ask, error ? 2000 : pollMs || 10_000);
     return () => clearInterval(timer);
-  }, [reload, every]);
-  const act = (p: Promise<unknown>, press: Press) => {
-    const button = ((press.nativeEvent as SubmitEvent).submitter ?? press.currentTarget) as HTMLElement;
+  }, [reload, get, error, pollMs]);
+  const act = (p: Promise<unknown>, press: Press, line = WAKING) => {
+    const button = buttonOf(press);
     const buttonId = button.id;
     // An answer clears the refusals that were there when its button was pressed. One that came since is about a later press.
     const seen = count.current;
@@ -56,9 +97,10 @@ function useData<T>(load: () => Promise<T>, pollMs = 0) {
       setRefusals((old) => [...old.filter((r) => r.n > seen && r.text !== refused?.text), ...(refused ? [refused] : [])]);
       return reload();
     };
-    void p.then(() => answered(), (e) => answered({ text: say(e), n: ++count.current, button, buttonId }));
+    void watch(p, line).then(() => answered(), (e) => answered({ text: say(e), n: ++count.current, button, buttonId }));
   };
-  return { data, error, refusals, close: (n: number) => setRefusals((old) => old.filter((r) => r.n !== n)), act };
+  const close = (n: number) => setRefusals((old) => old.filter((r) => r.n !== n));
+  return { data, act, messages: { error, late, refusals, close } };
 }
 
 /** A status word in a pill. The word carries the meaning; the outline style only backs it up. */
@@ -66,24 +108,16 @@ function Mark({ tone, children }: { tone: 'ok' | 'wait' | 'bad'; children: React
   return <span className={`mark mark-${tone}`}>{children}</span>;
 }
 
-/** Scrolled into view when it comes, because the button that caused it can be a screen away from here. */
-function Refused({ refusal, close }: { refusal: Refusal; close: (n: number) => void }) {
+/** A message that stays until it is closed. Scrolled into view when it comes, because the button that caused it can be a screen away from here. */
+function Closable({ text, onClose }: { text: string; onClose: (e: MouseEvent) => void }) {
   const shown = useRef<HTMLParagraphElement>(null);
   useEffect(() => {
     // Not returned: in newer browsers it is a promise, which React would call as the effect's clean-up.
     void shown.current?.scrollIntoView({ block: 'center' });
   }, []);
-  /** Focus goes back to the button, or to the page's heading when that is gone, disabled or about another record now. */
-  const onClose = (e: MouseEvent) => {
-    const { button, buttonId, n } = refusal;
-    const preventScroll = e.detail > 0; // a mouse or a finger: the visitor is looking here
-    if (button.id === buttonId) button.focus({ preventScroll });
-    if (button.id !== buttonId || document.activeElement !== button) document.querySelector('h1')?.focus({ preventScroll });
-    close(n);
-  };
   return (
     <p className="problem refusal" role="alert" ref={shown}>
-      <span>{refusal.text}</span>
+      <span>{text}</span>
       <button type="button" className="quiet" aria-label="Close the message" onClick={onClose}>
         Close
       </button>
@@ -91,16 +125,37 @@ function Refused({ refusal, close }: { refusal: Refusal; close: (n: number) => v
   );
 }
 
+/** Focus after a message is closed. After a click the page does not move: the visitor is looking here. */
+const focusHeading = (e: MouseEvent) => document.querySelector('h1')?.focus({ preventScroll: e.detail > 0 });
+
+function Refused({ refusal, close }: { refusal: Refusal; close: (n: number) => void }) {
+  /** Focus goes back to the button, or to the page's heading when that is gone, disabled or about another record now. */
+  const onClose = (e: MouseEvent) => {
+    const { button, buttonId, n } = refusal;
+    if (button.id === buttonId) button.focus({ preventScroll: e.detail > 0 });
+    if (button.id !== buttonId || document.activeElement !== button) focusHeading(e);
+    close(n);
+  };
+  return <Closable text={refusal.text} onClose={onClose} />;
+}
+
+interface Messages { error: string | null; late: string[]; refusals: Refusal[]; close: (n: number) => void }
 /** The page's messages. A refusal is a new alert each time (the key), so a screen reader is told once per refusal and not at every reload. */
-function Problem({ error, refusals, close }: { error: string | null; refusals?: Refusal[]; close?: (n: number) => void }) {
+function Problem({ error, late, refusals, close }: Messages) {
   return (
     <>
-      {error && (
-        <p className="problem" role="alert">
-          Problem: {error}
-        </p>
-      )}
-      {close && refusals?.map((r) => <Refused key={r.n} refusal={r} close={close} />)}
+      <div className="now">
+        {error && (
+          <p className="problem" role="alert">
+            Problem: {error}
+          </p>
+        )}
+        {/* Always there, so a screen reader hears what comes into it. */}
+        <div role="status">{late.length > 0 && <p className="problem">{late.includes(CHECKING) ? CHECKING : WAKING}</p>}</div>
+      </div>
+      {refusals.map((r) => (
+        <Refused key={r.n} refusal={r} close={close} />
+      ))}
     </>
   );
 }
@@ -115,12 +170,12 @@ const CONNECTION_STATUS = {
 } as const;
 
 function Connections() {
-  const { data, error, refusals, close, act } = useData(api.connections, 2000);
+  const { data, act, messages } = useData(api.connections, 2000);
   return (
     <section>
       <h1 tabIndex={-1}>Connections</h1>
       <p className="lead">The two accounts Slipway reads from and writes to.</p>
-      <Problem error={error} refusals={refusals} close={close} />
+      <Problem {...messages} />
       <div className="cards">
         {data?.map((c) => {
           const [tone, label] = CONNECTION_STATUS[c.status];
@@ -156,13 +211,13 @@ function Connections() {
 // ---------- 2. Go-live ----------
 
 function GoLive() {
-  const { data, error, refusals, close, act } = useData(api.gates);
+  const { data, act, messages } = useData(api.gates);
   const next = data?.findIndex((g) => g.status !== 'passed') ?? -1;
   const failed = data?.find((g) => g.status === 'failed');
   const [checking, setChecking] = useState(false);
   const run = (p: Promise<unknown>, press: Press) => {
     setChecking(true);
-    act(p.finally(() => setChecking(false)), press);
+    act(p.finally(() => setChecking(false)), press, CHECKING);
   };
   /** One check after another, stopping at the first that fails and before the two steps that are a person's to take. */
   const runAll = async () => {
@@ -194,7 +249,7 @@ function GoLive() {
           <a href="/api/golive/documents/runbook" target="_blank">runbook</a>. Each opens in a new tab, ready to print or save.
         </p>
       )}
-      <Problem error={error} refusals={refusals} close={close} />
+      <Problem {...messages} />
       {checksLeft && (
         <p>
           <button type="button" disabled={checking} onClick={(e) => run(runAll(), e)}>
@@ -260,21 +315,49 @@ const NEW_PEOPLE = ['Dara Whitlock', 'Teun Okonjo', 'Marit Solheimer', 'Aske Vel
 const FEED_KIND: Record<FeedEntry['kind'], string> = { action: 'Action', fault: 'Fault', effect: 'Effect', recovery: 'Recovery' };
 
 function BreakIt() {
-  const { data, error, refusals, close, act } = useData(api.lab, 500);
+  const { data, act, messages } = useData(api.lab, 500);
   // The form stays in the page when a customer is added, so keyboard focus stays where it was. Only the
   // suggested name and email move on to the next person.
   const addForm = useRef<HTMLFormElement>(null);
   const customerCount = data?.stripe.customers.length;
   useEffect(() => addForm.current?.reset(), [customerCount]);
-  if (!data) return <Problem error={error} />;
+  // The server's answer to the visitor's last change, until the page shows it, and the button when that changed a record.
+  const answered = useRef<{ state: LabState; button?: HTMLElement } | null>(null);
+  const feed = useRef<HTMLOListElement>(null);
+  const firstRow = useRef<HTMLTableRowElement>(null);
+  useEffect(() => {
+    const { state, button } = answered.current ?? {};
+    if (!state || !data?.feed.some((f) => f.id === state.feed[0]?.id)) return;
+    answered.current = null;
+    if (feed.current) feed.current.scrollTop = 0; // the newest line, also when older ones were being read
+    if (!button || !firstRow.current) return;
+    // The record is on top of the table, under the forms. It is brought in only when the button can stay in view too:
+    // on a phone it often cannot, and there Activity says what happened.
+    const room = innerHeight - (parseFloat(getComputedStyle(document.documentElement).scrollPaddingBottom) || 0);
+    if (firstRow.current.getBoundingClientRect().bottom - button.getBoundingClientRect().top < room) firstRow.current.scrollIntoView({ block: 'nearest' });
+  }, [data]);
+  const top = (
+    <>
+      <h1 tabIndex={-1}>Break it</h1>
+      <p className="lead">
+        Change something in Stripe on the left and watch it arrive in HubSpot on the right. Then switch on a fault and see how Slipway
+        notices and recovers.
+      </p>
+      <Problem {...messages} />
+    </>
+  );
+  if (!data) return <section>{top}</section>;
   const { customers, payments } = data.stripe;
   const { contacts, deals } = data.hubspot;
+  const { changed } = data;
   const person = NEW_PEOPLE[customers.length % NEW_PEOPLE.length]!;
   const nameOf = (id: string) => customers.find((c) => c.id === id)?.name ?? id;
 
-  const submit = (run: (f: FormData) => Promise<unknown>) => (e: FormEvent<HTMLFormElement>) => {
+  const change = (p: Promise<LabState>, press: Press, button?: HTMLElement) =>
+    act(p.then((state) => void (answered.current = { state, button })), press);
+  const submit = (run: (f: FormData) => Promise<LabState>) => (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
-    act(run(new FormData(e.currentTarget)), e);
+    change(run(new FormData(e.currentTarget)), e, buttonOf(e));
   };
   const picker = (
     <label>
@@ -289,15 +372,64 @@ function BreakIt() {
     </label>
   );
   const sync = (mark: 'in_sync' | 'pending') => (mark === 'in_sync' ? <Mark tone="ok">In sync</Mark> : <Mark tone="wait">Pending</Mark>);
+  const customerRow = (c: LabCustomer) => {
+    const h = contacts.find((x) => (c.sharedContactId ? x.id === c.sharedContactId : x.stripeCustomerId === c.id));
+    // Which of two customers with one email gets the contact is known only when they arrive, so both rows have room from the
+    // start for what the row of the other one will say.
+    const twin = customers.find((x) => x.id !== c.id && c.email && x.email.toLowerCase() === c.email.toLowerCase());
+    const room = twin && `${c.email}\ncontact\nshared with ${twin.name}: same email${twin.name === c.name ? '' : `\n${twin.name}'s details stand: the name ${c.name} was not copied.`}`;
+    return (
+      <tr key={c.id} ref={c.id === changed[0] ? firstRow : undefined}>
+        <td>
+          <strong>{c.name}</strong>
+          <span>{c.email}</span>
+          <code>{c.id}</code>
+        </td>
+        <td data-name={twin?.name} data-room={room}>
+          {h ? (
+            <div className="copy">
+              <strong>{h.name}</strong>
+              <span>{h.email}</span>
+              <code>contact {h.id}</code>
+              {c.sharedContactId && <span>shared with {nameOf(h.stripeCustomerId)}: same email</span>}
+              {c.note && <span>{c.note}</span>}
+            </div>
+          ) : (
+            <span className="copy">No contact yet</span>
+          )}
+          {sync(c.sync)}
+        </td>
+      </tr>
+    );
+  };
+  const paymentRow = (p: LabPayment) => {
+    const d = deals.find((x) => x.stripePaymentId === p.id);
+    return (
+      <tr key={p.id} ref={p.id === changed[0] ? firstRow : undefined}>
+        <td>
+          <strong>{money(p.amount, p.currency)}</strong>
+          <span>from {nameOf(p.customerId)}</span>
+          <code>{p.id}</code>
+        </td>
+        <td>
+          {d ? (
+            <div className="copy">
+              <strong>{money(d.amount, p.currency)}</strong>
+              <span>{d.contactId ? `linked to contact ${d.contactId}` : 'not linked to a contact'}</span>
+              <code>deal {d.id}</code>
+            </div>
+          ) : (
+            <span className="copy">No deal yet</span>
+          )}
+          {sync(p.sync)}
+        </td>
+      </tr>
+    );
+  };
 
   return (
     <section>
-      <h1 tabIndex={-1}>Break it</h1>
-      <p className="lead">
-        Change something in Stripe on the left and watch it arrive in HubSpot on the right. Then switch on a fault and see how Slipway
-        notices and recovers.
-      </p>
-      <Problem error={error} refusals={refusals} close={close} />
+      {top}
       {!data.live && (
         <p className="note">
           This customer is not live yet, so changes are stored but not synced. Finish the <a href="#/go-live">go-live checklist</a> first.
@@ -353,38 +485,27 @@ function BreakIt() {
               <th scope="col">HubSpot (simulated)</th>
             </tr>
           </thead>
+          {changed.length > 0 && (
+            <tbody>
+              <tr>
+                <th colSpan={2} scope="rowgroup" className="group">
+                  What you changed, newest first
+                </th>
+              </tr>
+              {changed.map((id) => {
+                const c = customers.find((x) => x.id === id);
+                const p = payments.find((x) => x.id === id);
+                return c ? customerRow(c) : p && paymentRow(p);
+              })}
+            </tbody>
+          )}
           <tbody>
             <tr>
               <th colSpan={2} scope="rowgroup" className="group">
                 Customers and their contacts
               </th>
             </tr>
-            {customers.map((c) => {
-              const h = contacts.find((x) => (c.sharedContactId ? x.id === c.sharedContactId : x.stripeCustomerId === c.id));
-              return (
-                <tr key={c.id}>
-                  <td>
-                    <strong>{c.name}</strong>
-                    <span>{c.email}</span>
-                    <code>{c.id}</code>
-                  </td>
-                  <td>
-                    {h ? (
-                      <>
-                        <strong>{h.name}</strong>
-                        <span>{h.email}</span>
-                        <code>contact {h.id}</code>
-                        {c.sharedContactId && <span>shared with {nameOf(h.stripeCustomerId)}: same email</span>}
-                        {c.note && <span>{c.note}</span>}
-                      </>
-                    ) : (
-                      <span>No contact yet</span>
-                    )}
-                    {sync(c.sync)}
-                  </td>
-                </tr>
-              );
-            })}
+            {customers.filter((c) => !changed.includes(c.id)).map(customerRow)}
           </tbody>
           <tbody>
             <tr>
@@ -392,30 +513,7 @@ function BreakIt() {
                 Payments and their deals
               </th>
             </tr>
-            {payments.map((p) => {
-              const d = deals.find((x) => x.stripePaymentId === p.id);
-              return (
-                <tr key={p.id}>
-                  <td>
-                    <strong>{money(p.amount, p.currency)}</strong>
-                    <span>from {nameOf(p.customerId)}</span>
-                    <code>{p.id}</code>
-                  </td>
-                  <td>
-                    {d ? (
-                      <>
-                        <strong>{money(d.amount, p.currency)}</strong>
-                        <span>{d.contactId ? `linked to contact ${d.contactId}` : 'not linked to a contact'}</span>
-                        <code>deal {d.id}</code>
-                      </>
-                    ) : (
-                      <span>No deal yet</span>
-                    )}
-                    {sync(p.sync)}
-                  </td>
-                </tr>
-              );
-            })}
+            {payments.filter((p) => !changed.includes(p.id)).map(paymentRow)}
           </tbody>
         </table>
 
@@ -432,7 +530,7 @@ function BreakIt() {
                     className={on ? 'on' : 'quiet'}
                     aria-pressed={on}
                     aria-describedby={`fault-${n}`}
-                    onClick={(e) => act(on ? api.clearFault(id) : api.injectFault(id), e)}
+                    onClick={(e) => change(on ? api.clearFault(id) : api.injectFault(id), e)}
                   >
                     {FAULTS[id].title}: {on ? 'on' : 'off'}
                   </button>
@@ -443,10 +541,10 @@ function BreakIt() {
           </ul>
         </div>
 
-        <div>
+        <div className="activity">
           <h2>Activity</h2>
           <p className="meta">Newest first. Every cause is followed by its effect.</p>
-          <ol className="feed" aria-live="polite">
+          <ol className="feed" aria-live="polite" ref={feed}>
             {data.feed.length === 0 && <li>Nothing has happened yet. Add a customer to start.</li>}
             {data.feed.map((f) => (
               <li key={f.id} className={`feed-${f.kind}`}>
@@ -468,8 +566,23 @@ function BreakIt() {
 const STATES = { open: ['bad', 'Open'], recovering: ['wait', 'Recovering'], resolved: ['ok', 'Resolved'] } as const;
 
 function Incidents({ id }: { id: string | undefined }) {
-  const { data, error, refusals, close, act } = useData(api.incidents, 2000);
-  const shown = data?.find((i) => i.id === id) ?? data?.[0];
+  const { data, act, messages } = useData(api.incidents, 2000);
+  // The one that is open, else the one that was on the screen already: a new incident does not take its place.
+  const kept = useRef<string>(undefined);
+  const shown = data?.find((i) => i.id === id) ?? data?.find((i) => i.id === kept.current) ?? data?.[0];
+  kept.current = shown?.id;
+  const details = useRef<HTMLElement>(null);
+  /** Focus goes to the heading. The page moves only when the details start below the middle of the screen or above it, as on a phone. */
+  const goToDetails = () => {
+    const heading = details.current?.querySelector('h2');
+    heading?.focus({ preventScroll: true });
+    const box = heading?.parentElement?.getBoundingClientRect();
+    if (box && (box.top < 0 || box.bottom > innerHeight / 2)) details.current?.scrollIntoView({ block: 'start' });
+  };
+  const opened = shown?.id === id ? id : undefined;
+  useEffect(() => {
+    if (opened) goToDetails();
+  }, [opened]);
   return (
     <section>
       <h1 tabIndex={-1}>Incidents</h1>
@@ -477,13 +590,14 @@ function Incidents({ id }: { id: string | undefined }) {
         What went wrong, whose side it was on, and what was done about it. A change that still fails after five tries is given up on
         and gets an incident of its own, with the record and the last error: put that right, then replay it.
       </p>
-      <Problem error={error} refusals={refusals} close={close} />
+      <Problem {...messages} />
       {data?.length === 0 && <p>No incidents so far.</p>}
       <div className="split">
         <ul className="list">
           {data?.map((i) => (
             <li key={i.id}>
-              <a href={`#/incidents/${i.id}`} aria-current={i === shown ? 'true' : undefined}>
+              {/* The address does not change when the open one is pressed again, so that is answered here. */}
+              <a href={`#/incidents/${i.id}`} aria-current={i === shown ? 'true' : undefined} onClick={() => i.id === opened && goToDetails()}>
                 <strong>{CAUSE_TITLES[i.cause]}</strong>
                 <span className="meta">
                   {i.id}, {when(i.detectedAt)}
@@ -494,9 +608,12 @@ function Incidents({ id }: { id: string | undefined }) {
           ))}
         </ul>
         {shown && (
-          <article className="card">
+          <article className="card" ref={details}>
+            <button type="button" className="quiet back" onClick={() => document.querySelector<HTMLElement>('.list [aria-current]')?.focus()}>
+              Back to the list
+            </button>
             <div className="row">
-              <h2>{shown.summary}</h2>
+              <h2 tabIndex={-1}>{shown.summary}</h2>
               <Mark tone={STATES[shown.state][0]}>{STATES[shown.state][1]}</Mark>
             </div>
             <dl>
@@ -521,7 +638,7 @@ function Incidents({ id }: { id: string | undefined }) {
             <ul className="plain">
               {shown.affected.map((r) => (
                 <li key={r}>
-                  <code>{r}</code>
+                  <code>{r}</code> {shown.about[r]}
                 </li>
               ))}
             </ul>
@@ -551,17 +668,17 @@ function Incidents({ id }: { id: string | undefined }) {
 // ---------- 5. Score ----------
 
 function Score() {
-  const { data, error } = useData(api.runs);
+  const { data, messages } = useData(api.runs);
   return (
     <section>
-      <h1>Score</h1>
+      <h1 tabIndex={-1}>Score</h1>
       <p className="lead">
         Every nightly run, including the ones that failed. Nightly runs use simulated Stripe and HubSpot, not the real services, and
         inject one fault at a time.
       </p>
-      <Problem error={error} />
+      <Problem {...messages} />
       {data?.length === 0 && <p>No nightly run has been recorded yet.</p>}
-      <div className="scroll" hidden={!data?.length}>
+      <div hidden={!data?.length}>
         <table className="runs">
           <thead>
             <tr>
@@ -580,14 +697,14 @@ function Score() {
                 <th scope="row">
                   {new Date(r.startedAt).toLocaleDateString()} <span className="meta">seed {r.seed}</span>
                 </th>
-                <td>{r.status === 'passed' ? <Mark tone="ok">Passed</Mark> : <Mark tone="bad">Failed</Mark>}</td>
-                <td>{r.faultsInjected}</td>
-                <td>{r.recordsLost}</td>
-                <td>{r.recordsDuplicated}</td>
-                <td>
+                <td data-label="Result">{r.status === 'passed' ? <Mark tone="ok">Passed</Mark> : <Mark tone="bad">Failed</Mark>}</td>
+                <td data-label="Faults injected">{r.faultsInjected}</td>
+                <td data-label="Records lost">{r.recordsLost}</td>
+                <td data-label="Records duplicated">{r.recordsDuplicated}</td>
+                <td data-label="Causes identified">
                   {r.causesCorrect} of {r.causesTotal}
                 </td>
-                <td>{r.note ?? ''}</td>
+                <td data-label="Note">{r.note ?? ''}</td>
               </tr>
             ))}
           </tbody>
@@ -617,8 +734,14 @@ function useRoute(): string[] {
   return hash.replace(/^#\/?/, '').split('/');
 }
 
+const ENDED = 'This demo has ended and its customers were deleted. A new one has started, and nothing you did before is in it.';
+
 export function App() {
   const [first, arg] = useRoute();
+  // How many demos have ended under this page, and how many of those the visitor has closed the message about.
+  const [ended, setEnded] = useState(0);
+  const [closed, setClosed] = useState(0);
+  useEffect(() => whenDemoEnds(() => setEnded((n) => n + 1)), []);
   const page = PAGES.some(([p]) => p === first) ? first : 'break-it';
   return (
     <>
@@ -638,11 +761,24 @@ export function App() {
         <p className="demo">Demo mode: everything here is invented data held in this browser tab. No real Stripe or HubSpot account is involved.</p>
       )}
       <main>
-        {page === 'connections' && <Connections />}
-        {page === 'go-live' && <GoLive />}
-        {page === 'break-it' && <BreakIt />}
-        {page === 'incidents' && <Incidents id={arg} />}
-        {page === 'score' && <Score />}
+        {ended > closed && (
+          <Closable
+            key={`ended ${ended}`}
+            text={ENDED}
+            onClose={(e) => {
+              focusHeading(e);
+              setClosed(ended);
+            }}
+          />
+        )}
+        {/* The key makes the page start anew with the new demo: nothing of the old one stays on it. */}
+        <Fragment key={ended}>
+          {page === 'connections' && <Connections />}
+          {page === 'go-live' && <GoLive />}
+          {page === 'break-it' && <BreakIt />}
+          {page === 'incidents' && <Incidents id={arg} />}
+          {page === 'score' && <Score />}
+        </Fragment>
       </main>
     </>
   );

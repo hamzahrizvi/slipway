@@ -1,0 +1,21 @@
+# The demo online: one web service on Render's free plan. The database is at Neon, whose address is asked for once and
+# never written here. How to put it online, take it down and put it back: infra/render-and-neon.md.
+# tests/infra/render.test.ts holds this file to its rules, tests/db/hosted.test.ts starts the server with it.
+services:
+  - type: web
+    name: slipway
+    runtime: image # made by ci.yml from each commit on main whose checks passed, so Render builds nothing
+    image:
+      url: ghcr.io/hamzahrizvi/slipway:main
+    plan: free # must be said: a new service without a plan gets a paid one
+    region: frankfurt
+    healthCheckPath: / # the first page, a file: Render asks for it every few seconds, and the database must be able to sleep
+    envVars:
+      - key: DATABASE_URL_ADMIN # Neon's direct address with the owner role: only for the migrations at start
+        sync: false # Render asks for it
+      - key: APP_DB_PASSWORD # the password of slipway_app, the role the server works as
+        generateValue: true # Render makes it
+      - key: VISITOR_ADDRESS_HEADER # Cloudflare, which stands before every service on Render, writes the visitor's address here
+        value: cf-connecting-ip
+      - key: MAX_SANDBOXES # visitors at once: measured to fit 512 MB and a tenth of a processor, see SPEC.md
+        value: 30

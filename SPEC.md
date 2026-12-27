@@ -20,7 +20,7 @@ events whose webhook never arrived.
 | `src/db` | product | Postgres start-up for dev and tests, migrations runner, tenant-scoped transactions |
 | `src/queue` | product | Job table access: enqueue (coalescing), claim, complete, fail with backoff, lease reaper |
 | `src/providers` | product | Stripe and HubSpot clients over a `Transport`, the `Transport` over the network (`fetchTransport`; nothing uses it yet), webhook signature checks, error classification |
-| `src/mapping` | product | Apply and validate a `MappingDoc`; `reconcile`, the two-way write rule |
+| `src/mapping` | product | Apply, turn back and validate a `MappingDoc`; `reconcile`, the two-way write rule |
 | `src/diagnosis` | product | `diagnose(evidence)`: coded rules from evidence to findings |
 | `src/sync` | product | Receiver, job handlers, sweep, connection health (built after the above) |
 | `src/golive` | product | The eight go-live gates, checked by code, and the three hand-over documents |
@@ -31,7 +31,7 @@ events whose webhook never arrived.
 | `src/lab` | lab | One simulated customer (`createWorld`), its clock, its history, the oracle, throwaway databases |
 | `src/score` | lab | The score: seeded worlds of random work and faults, judged on records and causes; random stories, judged on records |
 | `web` | UI | React app |
-| `infra`, `.github` | ops | Terraform, Dockerfile, CI |
+| `infra`, `.github`, `render.yaml` | ops | Hosting: Render and Neon, Terraform for AWS (not running), CI |
 
 Product code never imports lab code and never reads the `lab` database schema.
 
@@ -45,7 +45,7 @@ policy `tenant_id = current_setting('app.tenant_id', true)::uuid`, with a second
 context (`current_setting('app.system', true) = 'on'`) see all rows. Row-level security does not narrow
 a worker down to its customers; the claim does (see Queue rules).
 
-Migration 001 gives both roles a fixed password for developer machines. Online `APP_DB_PASSWORD` is set, made by Terraform:
+Migration 001 gives both roles a fixed password for developer machines. Online `APP_DB_PASSWORD` is set, made by Render:
 every start gives `slipway_app` that password and leaves `slipway_lab` without one, so neither fixed password works there.
 
 | Table | Purpose | Key points |
@@ -53,7 +53,7 @@ every start gives `slipway_app` that password and leaves `slipway_lab` without o
 | `tenants` | One per customer | `id`, `name`, `created_at`, `expires_at` (set on sandbox tenants only, in the insert that makes one), `live_at` (null until go-live passes) |
 | `connections` | One per tenant and provider | `status` (`active`, `paused_auth`, `paused_outage`, `disconnected`), `not_before` (rate-limit pause), encrypted secrets, `webhook_secret_at` (when the signing secret on file was entered), `api_base_url` |
 | `mappings` | Versioned `MappingDoc` per tenant and flow | unique `(tenant_id, flow, version)`, `active` flag, `flow_paused` |
-| `inbox_events` | Every webhook received | unique `(tenant_id, provider, event_id)`; `disposition` (`accepted`, `duplicate`, `rejected`, `recovered`); raw body, of a rejected one only the event id it names |
+| `inbox_events` | Every webhook received, and the events the sweep and the test run found in Stripe's log | unique `(tenant_id, provider, event_id)`; `disposition` (`accepted`, `duplicate`, `rejected`, `recovered`); raw body, of a rejected one only the event id it names |
 | `jobs` | The queue | `kind`, `object_key`, `state` (`ready`, `running`, `done`, `dead`), `run_at`, `attempts`, `locked_by`, `locked_at`, `last_error`, `diagnosed` (a dead job that has raised its incident); unique partial index on `(tenant_id, kind, object_key) where state = 'ready'` |
 | `links` | Stripe id to HubSpot id | unique `(tenant_id, stripe_type, stripe_id)`; `synced_at`; `email_held_by`, the contact that has a customer's email, and `synced_hash`, a hash of the email seen on it then; `remembered`, what each side held at the last sync (see Two-way rules) |
 | `attempts` | Every outbound call, except the regular look at HubSpot's list of fields (see Two-way rules) | the `Attempt` type plus `tenant_id`, `job_id` |
@@ -142,6 +142,24 @@ database. Each field has a setting (`stripe` owns it, `hubspot` owns it, or `bot
 policy (`stripe_wins`, `hubspot_wins`, `ask`). `base` is what both sides held at the last sync. A side that still holds
 `base` is unchanged, so our own write coming back is no change. `''` is an empty value. Nothing uses the function yet.
 
+- **Not read is not emptied.** A field that is missing from one side's values was not read: it is written to neither side and
+  what was remembered stays. `applyMapping` leaves empty fields out, so whoever calls this puts `''` in for them first.
+- **One value in two forms is one value:** an email in capitals and in small letters, because HubSpot keeps small ones, and
+  half an emoji and the replacement sign (U+FFFD) that is sent to Stripe for it.
+
+`turnBack(mapping, contact, customer)` in `src/mapping/mapping.ts` turns a contact's values, all or only the changed ones, into
+the change to make to the Stripe customer. Nothing uses it yet either.
+
+- It can change a customer's name, email, phone, city and country. Our own id fields, fixed values and everything of a payment
+  never flow back.
+- A value that the mapping gives already is no change, so capitals in an email and double spaces in a name stay in Stripe.
+- First and last name are joined with a space; an empty one is left out. The mapping splits at the first space, so of a
+  first name "Mary Ann" the "Ann" comes back as part of the last name. When only the first name is given and Stripe's name
+  begins with it already, nothing changes: otherwise "Ann" would be added again at every sync.
+- `validateMapping` takes the settings too, and reports each field that may flow back and cannot be turned back: a first name
+  without a last name or with another setting than the last name, a value that the mapping changes (an amount, capitals), two
+  fields that flow into one, and a field that Slipway does not change in Stripe.
+
 What each side held is kept with every link, in `links.remembered`: for each field of the mapping the value Stripe had, as
 the mapping gives it, and the value HubSpot has, from its answer to the write. Both are always there, `''` when empty; the fixed
 values of a mapping are not in it. Nothing reads it yet.
@@ -159,9 +177,15 @@ values of a mapping are not in it. Nothing reads it yet.
 
 | Setting | `base` | Stripe / HubSpot against `base` | Write | Remember |
 |---|---|---|---|---|
-| any | none | Stripe has a value | Stripe's value to HubSpot | Stripe's value |
-| any | none | Stripe is empty, HubSpot has a value | nothing (nothing is ever written to Stripe now) | nothing |
-| any | none | both are empty | nothing | the empty value, so a value filled in later counts as a change |
+| any | any | one side was not read | nothing | `base`, or nothing if there is none |
+| any | none | both hold the same, or both are empty | nothing | that value; an empty one too, so a value filled in later counts as a change |
+| `stripe` | none | Stripe has a value | Stripe's value to HubSpot, if HubSpot differs | Stripe's value |
+| `stripe` | none | Stripe is empty, HubSpot has a value | nothing: an empty value wipes nothing | nothing |
+| `hubspot` | none | HubSpot has a value | HubSpot's value to Stripe, if Stripe differs | HubSpot's value |
+| `hubspot` | none | HubSpot is empty, Stripe has a value | nothing: an empty value wipes nothing | nothing |
+| `both` | none | only one side has a value | that value to the empty side | that value |
+| `both` | none | two different values, `stripe_wins` or `hubspot_wins` | the winner's value to the other side | the winner's value |
+| `both` | none | two different values, `ask` | nothing; the field is returned with both values | nothing (it clashes again until a person decides) |
 | `stripe` | set | any | Stripe's value to HubSpot, if HubSpot differs (a change on HubSpot is put back) | Stripe's value |
 | `hubspot` | set | any | HubSpot's value to Stripe, if Stripe differs (a change on Stripe is put back) | HubSpot's value |
 | `both` | set | neither changed | nothing | `base` |
@@ -220,6 +244,10 @@ HubSpot allows one contact per email; Stripe allows any number of customers with
 
 - The mapping document, test report and runbook are HTML pages written from the database at the moment they are
   opened. They are drafts until go-live. The runbook's advice is the answer of the diagnosis rules themselves.
+- The test run also stores what Stripe's event log still has from before the customer connected: customers added and
+  changed, and payments, the newest 100. They are there to name records (see Replay): no job is queued for them, they
+  are no evidence, and they do not count as the last event received. Stripe's log goes back 30 days. They are stored
+  without an event id, so a webhook of one of them that Stripe delivers late is accepted and synced, not taken for a repeat.
 
 ## Replay
 
@@ -227,6 +255,10 @@ HubSpot allows one contact per email; Stripe allows any number of customers with
   waiting for it.
 - Replaying queues those records again. Each job reads the record from Stripe as it is now and writes to the same HubSpot
   record, so a replay is safe at any time, before the cause is fixed included.
+- The Incidents page and the runbook's "What needs attention" say whose each record is: a payment's amount, currency and
+  customer's name, a customer's name. This comes from the newest event stored about the record (`src/golive/records.ts`),
+  so no provider is called. The amount is what was paid, also after a refund. A payment without a customer says so. A
+  record without a stored event, or a customer without a name, is shown by its code alone.
 
 ## The demo server
 
@@ -246,6 +278,7 @@ It runs on a free plan (512 MB, a tenth of a processor, a database that must not
   With a removed field a customer's job that came back late takes its turn among the payments that fail.
 - `GET /api/lab` answers from memory until the loop or a change has done something.
 - **Without visitors** there is no transaction at all.
+- A page whose tab is not looked at asks for nothing, so its visitor counts as away and the server can go to sleep.
 
 So a visitor who left costs at most 30 transactions a minute, with one exception: records that were still waiting and can
 arrive. They do not wait for a cheaper moment, and a minute in which they arrive costs more, about 14 transactions for a
@@ -268,16 +301,32 @@ TLS adds to the bytes:
 | One visitor's hour | Transactions | MB sent out by the database | Such hours in 5 GB |
 |---|---|---|---|
 | Goes live, ten minutes on Break it with a fault, a customer and a payment in each, then leaves | 3,900 | 0.95 | about 5,200 |
-| The same for twenty minutes, and the page stays open for the whole hour | 7,100 | 2.5 | about 2,000 |
+| The same for twenty minutes, and the page stays open and looked at for the whole hour | 7,100 | 2.5 | about 2,000 |
 
 | Asked for | Round trips to the database |
 |---|---|
-| Refresh of Connections / Go-live / Incidents / Score | 6 / 8 / 4 / 0 |
+| Refresh of Connections / Go-live / Incidents / Score | 6 / 8 / 4, and up to 2 more once an incident lists a record / 0 |
 | Refresh of Break it | 6 when something happened since the last one, otherwise 0 |
 | A new visitor's customer | 36 |
 | Checks: credentials, permissions, required fields, mapping | 36, 48, 36, 84 |
-| Checks: dry run, test run, sign-off, live | 256, 932, 25, 135 |
+| Checks: dry run, test run, sign-off, live | 256, 950, 25, 135 |
 | One payment | 6 for the request and 68 to bring it to HubSpot |
+
+## Hosting
+
+Not online yet. `render.yaml` holds the settings: one web service on Render's free plan in Frankfurt, which runs the image
+that `ci.yml` keeps of each commit on `main` whose checks passed, so nothing is built there. The database is on Neon's free
+plan. `infra/render-and-neon.md` says how to put it online, take it down and put it back.
+
+- **Sign-in:** the server gets one address, Neon's direct one with the owner role. It uses that role for the migrations and
+  `slipway_app`'s password at start, signs it out, and works as `slipway_app` only.
+- **Health check:** `/`, the first page, a file. It asks the database nothing, so the database can sleep.
+- **The limit on changes** (30 in ten seconds) counts by the address in the header that `VISITOR_ADDRESS_HEADER` names,
+  which the gateway before the server must overwrite: `cf-connecting-ip` on Render, `x-visitor-address` on AWS. When it is
+  not one plain address, the connection's own counts, which is the gateway's, so such visitors share one limit.
+- **An update** starts the new server beside the old one. The new one deletes the old one's visitors, so for some seconds
+  their changes stay `Pending`; once Render sends them to the new server, the page says that the demo has ended and starts another.
+- **AWS:** the Terraform files in `infra` are written and validated, and not running. Only a person can start `deploy.yml`.
 
 ## The score
 

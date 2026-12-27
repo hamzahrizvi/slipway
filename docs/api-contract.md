@@ -7,9 +7,14 @@ All paths are under `/api`. Bodies and responses are JSON. Times are ISO 8601 st
 the smallest currency unit. A failed call answers with a non-2xx status and `{ "error": "one plain sentence" }`,
 which the UI shows as written. A refused change (a `POST`, `PATCH` or `DELETE` the page made) keeps its message in
 view until a change pressed after it is answered or the visitor closes it; a reload of the page's data does not clear it,
-nor does a late answer to an earlier press. When no answer of the server's comes (no connection, or a gateway's own page in
-its place) the UI says so in its own words: the change may not have been made. A
+nor does a late answer to an earlier press. A
 `POST /api/lab/payments` above 100,000,000 (1000000.00 EUR) is refused with a sentence that names that largest amount.
+
+An answer counts as the server's own when it is a 2xx with one of the shapes below, or an error whose body has `error` and
+nothing else. A 502 or a 504 never does, and a 503 only from `POST /api/sandbox` (every sandbox is in use). Anything else, a
+loading page or a server that is stopping included, is no answer, like no connection, and the UI uses its own words: the
+demo cannot be reached, or, for a change, no answer came, so it may not have been made. After five seconds without an answer
+it says that the demo may be waking up, or that a go-live check is still running. After two minutes it gives the call up.
 
 ## Endpoints
 
@@ -35,8 +40,10 @@ its place) the UI says so in its own words: the change may not have been made. A
 `:provider` is `stripe` or `hubspot`. `:gate` is a `GateId`. `:faultId` is a `FaultId` from `src/core/types.ts`.
 
 The UI polls: `GET /api/lab` every 0.5 s on the Break it page, `GET /api/connections` and `GET /api/incidents`
-every 2 s on their pages. The other pages load once and again after each action, a refused one included,
-and every 2 s while they cannot load.
+every 2 s on their pages. The other pages load once and again after each action, a refused one included, and ask
+`GET /api/score/runs` every 10 s, which costs the database nothing, to know whether the demo is still there. A page that
+cannot load tries every 2 s. No page has more than two of these waiting for an answer. A page whose tab is not looked at
+(`document.hidden`) asks for nothing, and loads at once when it is looked at again; a run of checks that was pressed goes on.
 
 ## Shapes
 
@@ -76,6 +83,7 @@ interface LabState {
   };
   activeFaults: FaultId[];
   live: boolean;                // false until go-live passes: changes are stored and wait
+  changed: string[];            // ids of the customers and payments the visitor added, edited or took, the last one first
   // newest first by `at`, at most 50. incidentId: the incident the line is about, when it is about one
   feed: { id: number; at: string; kind: 'action' | 'fault' | 'effect' | 'recovery'; text: string; incidentId: string | null }[];
 }
@@ -91,6 +99,8 @@ interface Incident {
   summary: string;
   fix: string;
   affected: string[];           // Stripe ids of the records it touched
+  // by Stripe id: "49.00 EUR from Ada Example", "49.00 EUR, no customer", or a customer's name. An id with nothing stored is left out
+  about: Record<string, string>;
   actions: string[];            // what was done, oldest first
 }
 
@@ -121,6 +131,11 @@ interface NightlyRun {
   as a sign-up that saves in two steps: `out_of_order` needs two events about one record. A customer edited through
   `PATCH /api/lab/customers/:id` is tagged too, a second later, because Stripe's event times are whole seconds. A payment taken through
   `POST /api/lab/payments` gets the description `Order <number>`, which is the deal's name.
+- The records in `changed` are shown on top of the table, in that order, and the others below in the order they come in. The
+  list changes only with `POST /api/lab/customers`, `PATCH /api/lab/customers/:id` and `POST /api/lab/payments`, so nothing
+  that arrives by itself moves a row.
+- `feed` names a customer as "Ada Example (cus_1)" and a payment as "49.00 EUR (pi_1) from Ada Example (cus_1)", when it was
+  added, edited or taken and when it arrived. When a customer arrives, the name is that of its contact in HubSpot.
 - `feed` entries are full sentences. The UI adds nothing to them but the time and the kind, and makes an entry with an
   `incidentId` a link to that incident.
 - Besides what the visitor did, `feed` says once: that Slipway noticed an incident and that it was resolved; that events
@@ -131,8 +146,10 @@ interface NightlyRun {
 ## Demo mode
 
 Every call except `POST /api/sandbox` answers `401` without a valid sandbox cookie. `realApi` handles that
-itself: on a `401` it calls `POST /api/sandbox` once and sends the refused call again, which covers both a
-first visit and an expired sandbox. A call sent before the sandbox was made and refused after it is only sent again.
+itself: on a `401` it calls `POST /api/sandbox` once, for all tabs together. On a first visit or after a reload it then sends
+the refused call again. A page that had shown a sandbox does not: what was pressed was meant for the old one. It says that the
+demo has ended and a new one has started, and loads anew. The tabs share one cookie, so each new sandbox gets a mark in
+`localStorage` (`slipway_demo`), by which another tab knows that its sandbox was replaced.
 A sandbox expires an hour after it was made, and its customer is deleted then; a call that is being served at that
 moment gets the same `401` "This sandbox has expired. Start a new one."
 
