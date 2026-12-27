@@ -222,7 +222,8 @@ HubSpot allows one contact per email; Stripe allows any number of customers with
   opened. They are drafts until go-live. The runbook's advice is the answer of the diagnosis rules themselves.
 - The test run also stores what Stripe's event log still has from before the customer connected: customers added and
   changed, and payments, the newest 100. They are there to name records (see Replay): no job is queued for them, they
-  are no evidence, and they do not count as the last event received. Stripe's log goes back 30 days.
+  are no evidence, and they do not count as the last event received. Stripe's log goes back 30 days. They are stored
+  without an event id, so a webhook of one of them that Stripe delivers late is accepted and synced, not taken for a repeat.
 
 ## Replay
 
@@ -283,7 +284,7 @@ TLS adds to the bytes:
 | Refresh of Break it | 6 when something happened since the last one, otherwise 0 |
 | A new visitor's customer | 36 |
 | Checks: credentials, permissions, required fields, mapping | 36, 48, 36, 84 |
-| Checks: dry run, test run, sign-off, live | 256, 949, 25, 135 |
+| Checks: dry run, test run, sign-off, live | 256, 950, 25, 135 |
 | One payment | 6 for the request and 68 to bring it to HubSpot |
 
 ## The score

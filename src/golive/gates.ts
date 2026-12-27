@@ -77,7 +77,8 @@ export function createGoLive(deps: EngineDeps): GoLive {
 
   /**
    * Stores what Stripe's log still has from before the customer connected, so an incident about an old customer can name it.
-   * No webhook will bring these and no sweep looks so far back. No job is queued, and diagnosis leaves them alone.
+   * No sweep looks so far back. No job is queued, and diagnosis leaves them alone. The webhook of such an event can still
+   * come, because Stripe retries a failed one for days. So these have no event id: that webhook is then no repeat.
    */
   // ponytail: the newest 100, and Stripe's log goes back 30 days. An older customer is shown by its code until it changes.
   async function keepHistory(c: Clients, tenantId: TenantId): Promise<void> {
@@ -85,10 +86,13 @@ export function createGoLive(deps: EngineDeps): GoLive {
     await withTenant(sql, tenantId, async (tx) => {
       const [conn] = await tx<{ created_at: Date }[]>`select created_at from connections where provider = 'stripe'`;
       const rows = data.filter((e) => e.created < Math.floor(conn!.created_at.getTime() / 1000)).map((e) => ({
-        tenant_id: tenantId, provider: 'stripe', event_id: e.id, event_type: e.type, event_created: new Date(e.created * 1000),
+        tenant_id: tenantId, provider: 'stripe', event_type: e.type, event_created: new Date(e.created * 1000),
         disposition: 'recovered', reason: HISTORY, object_key: String(e.data.object.id), diagnosed: true, body: JSON.stringify(e), received_at: clock.now(),
       }));
-      if (rows.length) await tx`insert into inbox_events ${tx(rows)} on conflict do nothing`;
+      if (!rows.length) return;
+      // An earlier test run stored them too.
+      await tx`delete from inbox_events where reason = ${HISTORY} and object_key = any(${rows.map((r) => r.object_key)}::text[])`;
+      await tx`insert into inbox_events ${tx(rows)}`;
     });
   }
 
