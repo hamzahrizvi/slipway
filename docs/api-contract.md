@@ -91,6 +91,8 @@ interface Incident {
   summary: string;
   fix: string;
   affected: string[];           // Stripe ids of the records it touched
+  // by Stripe id: "49.00 EUR from Ada Example", "49.00 EUR, no customer", or a customer's name. An id with nothing stored is left out
+  about: Record<string, string>;
   actions: string[];            // what was done, oldest first
 }
 

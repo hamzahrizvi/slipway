@@ -58,6 +58,8 @@ export interface Incident {
   fix: string;
   /** Stripe ids of the records it touched. */
   affected: string[];
+  /** Whose each of them is, in words, by Stripe id. One that Slipway has no stored event about is left out. */
+  about: Record<string, string>;
   /** What was done about it, oldest first. */
   actions: string[];
 }
@@ -224,13 +226,21 @@ export function createDemoApi(): Api {
     hubspot: { provider: 'hubspot', status: 'active', account: 'Fernhollow Cycles sandbox (hub 40021)', lastEvent: 'deal 5505 written', lastEventAt: iso(2 * HOUR), note: null, reconnectedAt: null, stillDown: false },
   };
 
-  const incidents: Incident[] = [
+  const incidents: Omit<Incident, 'about'>[] = [
     {
       id: 'inc_0007', ...FAULT_TRUTH.rate_limit, state: 'resolved', detectedAt: iso(26 * HOUR), resolvedAt: iso(26 * HOUR - 40_000),
       summary: INCIDENT_TEXT.rate_limit![0], fix: INCIDENT_TEXT.rate_limit![1], affected: ['cus_1002', 'pi_0902'],
       actions: ['Held 2 jobs for 40 seconds, the time HubSpot asked for.', 'Ran both jobs again. Both records are in sync.'],
     },
   ];
+
+  const withNames = (inc: Omit<Incident, 'about'>): Incident => {
+    const nameOf = (id: string) => customers.find((c) => c.id === id)?.name;
+    return { ...inc, about: Object.fromEntries(inc.affected.map((id) => {
+      const p = payments.find((x) => x.id === id);
+      return [id, p ? `${(p.amount / 100).toFixed(2)} ${p.currency.toUpperCase()} from ${nameOf(p.customerId)}` : nameOf(id) ?? ''];
+    })) };
+  };
 
   const gates: Gate[] = [
     { id: 'credentials', status: 'passed', evidence: 'Stripe key accepted for account acct_demo_7Q2. HubSpot token accepted for hub 40021.', details: [], checkedAt: iso(3 * HOUR) },
@@ -449,7 +459,7 @@ export function createDemoApi(): Api {
       lift(id);
       return lab();
     },
-    incidents: () => out(incidents),
+    incidents: () => out(incidents.map(withNames)),
     replayIncident(id) {
       const inc = incidents.find((i) => i.id === id);
       if (!inc) return Promise.reject(new Error('No such incident.'));
@@ -457,7 +467,7 @@ export function createDemoApi(): Api {
       const text = `Replayed ${inc.affected.length} affected records. Writes are keyed on the Stripe id, so a replay cannot create a second record.`;
       inc.actions.push(text);
       say('action', `Incident ${inc.id}: ${text}`, inc.id);
-      return out(inc);
+      return out(withNames(inc));
     },
     // No invented score rows: a nightly run is listed only when the server has recorded one.
     runs: () => out([]),

@@ -5,6 +5,7 @@ minor version is made when a piece of the [roadmap](ROADMAP.md) is finished.
 
 ## Unreleased
 
+- An incident and the runbook say whose payments are waiting
 - Groundwork for two-way sync: Slipway remembers what each side held at the last sync
 - Every press gets an answer: a refusal stays readable on a slow connection, and Reconnect says what it did
 - The demo fits a free server and leaves its database alone when nobody is looking
