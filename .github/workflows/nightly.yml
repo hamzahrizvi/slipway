@@ -30,8 +30,8 @@ jobs:
       DATABASE_URL_ADMIN: postgres://postgres:postgres@localhost:5432/postgres
 
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: npm
@@ -46,7 +46,7 @@ jobs:
       # ponytail: the run's result file is kept as an artifact, not committed. To show nightly runs on the
       # public Score page, commit score/history (needs contents: write) or store the runs in the database.
       - if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: score-nightly-${{ github.run_id }}
           path: |

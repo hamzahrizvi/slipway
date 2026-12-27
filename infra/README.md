@@ -2,7 +2,7 @@
 
 > **Checked, not applied yet.** `terraform validate` accepts these files, `terraform test` passes on a make-believe
 > AWS, and the workflows and the Dockerfile pass a checker. None of it has met a real AWS account: no real
-> `terraform plan` or apply, no built image, no workflow run. Expect to fix things on the first run. The
+> `terraform plan` or apply, and no run of the deploy workflow. Expect to fix things on the first run. The
 > likeliest places are listed under "Check first" at the bottom.
 
 ## What gets built
@@ -28,7 +28,7 @@ only from the task.
 | `.terraform.lock.hcl` | The exact provider versions, for Windows and for the Linux runner |
 | `.gitignore` | Keeps `terraform.tfvars` and saved plans out of git |
 | `../Dockerfile`, `../.dockerignore` | The image: `node:24-slim`, `npm ci`, `vite build`, runs `node src/main.ts` as user `node` |
-| `../.github/workflows/ci.yml` | Every push and pull request: type-check, tests against a Postgres container, web build, and the checks of the hosting files |
+| `../.github/workflows/ci.yml` | Every push to main and pull request: type-check, tests against a Postgres container, web build, the checks of the hosting files, and the image built, started and visited. A version tag also makes a release |
 | `../.github/workflows/nightly.yml` | Nightly `npm run score:nightly`, once that script exists; keeps its output as an artifact |
 | `../.github/workflows/deploy.yml` | Manual deploy: check that GitHub waits for an approval, build and push the image, plan, then apply after it |
 
