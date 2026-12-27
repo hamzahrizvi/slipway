@@ -2,12 +2,13 @@ import { availableParallelism } from 'node:os';
 import { defineConfig } from 'vitest/config';
 
 // The hooks create and drop databases. Dropping one waits for the disk, and several files finish together.
-const shared = { testTimeout: 20_000, hookTimeout: 60_000 };
+// Files share the workers' processes: a new one for each file costs one or two seconds a file.
+const shared = { testTimeout: 20_000, hookTimeout: 60_000, isolate: false };
 
-// Past five workers the tests and the database server (and, on this PC, the virus scanner that watches every file it makes) fight
-// for the same cores: a full run is no faster, but a database takes ten times as long to make, and the online
-// set-up test, which starts a cluster of its own, runs out of time. Smaller machines keep vitest's default.
-const maxWorkers = Math.min(5, availableParallelism() - 1);
+// Past four workers the tests and the database server (and, on this PC, the virus scanner that watches every file it
+// makes) fight for the same cores. With a second full run beside this one, a database then takes ten times as long to
+// make, and hooks run out of time. Smaller machines keep vitest's default.
+const maxWorkers = Math.min(4, availableParallelism() - 1);
 
 export default defineConfig({
   test: {
