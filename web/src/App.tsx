@@ -318,6 +318,10 @@ function BreakIt() {
   const sync = (mark: 'in_sync' | 'pending') => (mark === 'in_sync' ? <Mark tone="ok">In sync</Mark> : <Mark tone="wait">Pending</Mark>);
   const customerRow = (c: LabCustomer) => {
     const h = contacts.find((x) => (c.sharedContactId ? x.id === c.sharedContactId : x.stripeCustomerId === c.id));
+    // Which of two customers with one email gets the contact is known only when they arrive, so both rows have room from the
+    // start for what the row of the other one will say.
+    const twin = customers.find((x) => x.id !== c.id && c.email && x.email.toLowerCase() === c.email.toLowerCase());
+    const room = twin && `${c.email}\ncontact\nshared with ${twin.name}: same email${twin.name === c.name ? '' : `\n${twin.name}'s details stand: the name ${c.name} was not copied.`}`;
     return (
       <tr key={c.id} ref={c.id === changed[0] ? firstRow : undefined}>
         <td>
@@ -325,17 +329,17 @@ function BreakIt() {
           <span>{c.email}</span>
           <code>{c.id}</code>
         </td>
-        <td>
+        <td data-name={twin?.name} data-room={room}>
           {h ? (
-            <>
+            <div className="copy">
               <strong>{h.name}</strong>
               <span>{h.email}</span>
               <code>contact {h.id}</code>
               {c.sharedContactId && <span>shared with {nameOf(h.stripeCustomerId)}: same email</span>}
               {c.note && <span>{c.note}</span>}
-            </>
+            </div>
           ) : (
-            <span>No contact yet</span>
+            <span className="copy">No contact yet</span>
           )}
           {sync(c.sync)}
         </td>
@@ -353,13 +357,13 @@ function BreakIt() {
         </td>
         <td>
           {d ? (
-            <>
+            <div className="copy">
               <strong>{money(d.amount, p.currency)}</strong>
               <span>{d.contactId ? `linked to contact ${d.contactId}` : 'not linked to a contact'}</span>
               <code>deal {d.id}</code>
-            </>
+            </div>
           ) : (
-            <span>No deal yet</span>
+            <span className="copy">No deal yet</span>
           )}
           {sync(p.sync)}
         </td>

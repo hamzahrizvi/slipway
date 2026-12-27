@@ -537,13 +537,27 @@ async function live(viewport: { width: number; height: number }, customers: numb
   await expect.poll(() => rows.count(), { timeout: 10_000 }).toBe(customers + payments);
   const settled = () => page.locator('.sync').getByText('Pending', { exact: true }).first().waitFor({ state: 'detached', timeout: 30_000 });
   await settled();
-  return { ...tab, rows, settled, newest: page.locator('.feed li').first(), picker: (form: string) => page.locator('form').filter({ hasText: form }).getByLabel('Customer') };
+  /** Each row's code and how far down it is. */
+  const places = () => rows.evaluateAll((all) => (all as any[]).map((tr) => `${tr.querySelector('code').textContent} ${tr.offsetTop}`));
+  /** Switches "HubSpot down" off: what was held arrives, and every row stays where it is. */
+  const arrive = async () => {
+    const before = await places();
+    await tab.button('HubSpot down: on').click();
+    await tab.button('HubSpot down: off').waitFor();
+    const seen: string[][] = [];
+    const watching = setInterval(() => void places().then((p) => seen.push(p), () => {}), 100);
+    onTestFinished(() => clearInterval(watching));
+    await settled();
+    clearInterval(watching);
+    expect(seen.length).toBeGreaterThan(5);
+    for (const now of [...seen, await places()]) expect(now).toEqual(before);
+    return before;
+  };
+  return { ...tab, send, places, arrive, rows, settled, newest: page.locator('.feed li').first(), picker: (form: string) => page.locator('form').filter({ hasText: form }).getByLabel('Customer') };
 }
 
 test('with 20 customers and 20 payments, the record just changed is on the screen with the button, and no row moves by itself', { timeout: 120_000 }, async () => {
-  const { page, button, rows, settled, newest, picker, focused } = await live({ width: 1280, height: 800 }, 20, 20);
-  /** Each row's code and how far down it is. */
-  const places = () => rows.evaluateAll((all) => (all as any[]).map((tr) => `${tr.querySelector('code').textContent} ${tr.offsetTop}`));
+  const { page, button, rows, places, arrive, newest, picker, focused } = await live({ width: 1280, height: 800 }, 20, 20);
   const top = rows.first();
   const together = async (name: string, what: string) => {
     await top.getByText(what, { exact: true }).first().waitFor();
@@ -570,18 +584,8 @@ test('with 20 customers and 20 payments, the record just changed is on the scree
   await together('Add customer', LONG);
   expect(await rows.count()).toBe(42);
 
-  // What was held arrives, and every row stays where it is.
-  const before = await places();
+  const before = await arrive();
   expect(before[2]).toContain(payment);
-  await button('HubSpot down: on').click();
-  await button('HubSpot down: off').waitFor();
-  const seen: string[][] = [];
-  const watching = setInterval(() => void places().then((p) => seen.push(p), () => {}), 100);
-  onTestFinished(() => clearInterval(watching));
-  await settled();
-  clearInterval(watching);
-  expect(seen.length).toBeGreaterThan(5);
-  for (const now of [...seen, await places()]) expect(now).toEqual(before);
   await rows.nth(2).locator('code', { hasText: /^deal / }).waitFor();
   expect(await focused()).toMatch(/^BUTTON HubSpot down/);
 
@@ -608,6 +612,32 @@ test('with 20 customers and 20 payments, the record just changed is on the scree
   const left = async (it: Locator) => (await it.boundingBox())!.x;
   const columns = [await left(page.locator('.sync')), await left(page.getByRole('heading', { name: 'Faults' })), await left(page.getByRole('heading', { name: 'Activity' }))];
   expect(columns).toEqual([...new Set(columns)].sort((a, b) => a - b));
+});
+
+test('no row moves when its copy in HubSpot gets longer or shorter by itself', { timeout: 180_000 }, async () => {
+  for (const viewport of [{ width: 1280, height: 800 }, { width: 390, height: 844 }]) {
+    const { page, button, rows, send, settled, arrive } = await live(viewport, 12, 9);
+    const row = (name: string) => rows.filter({ has: page.locator('td:first-child strong').getByText(name, { exact: true }) });
+    const { changed: [id] } = await send('/api/lab/customers', { name: `Anna ${LONG}`, email: 'anna@example.test' });
+    await row(`Anna ${LONG}`).getByText('In sync').waitFor(soon);
+    await settled();
+    await button('HubSpot down: off').click();
+    await button('HubSpot down: on').waitFor();
+    // Longer: whoever of these two comes second shares the contact of the first, and its row says so.
+    await send('/api/lab/customers', { name: 'Bert Twin', email: 'twin@example.test' });
+    await send('/api/lab/customers', { name: 'Maximiliana Featherstonehaugh-Cholmondeley', email: 'twin@example.test' });
+    // Shorter: the old name goes. Until then it can be read, and the row says that it waits.
+    expect((await page.request.patch(new URL(`/api/lab/customers/${id}`, address).href, { data: { name: 'Anna Short' } })).ok()).toBe(true);
+    const old = row('Anna Short').getByText(LONG);
+    await old.waitFor();
+    await row('Anna Short').scrollIntoViewIfNeeded();
+    expect(await inView(row('Anna Short').getByText('Pending', { exact: true }))).toBe(true);
+    await arrive();
+    expect(await old.count()).toBe(0);
+    await rows.getByText(/ was not copied\.$/).waitFor();
+    // Nothing that arrived is cut off.
+    expect(await rows.locator('td:last-child, td:last-child > *').evaluateAll((all) => (all as any[]).filter((e) => e.scrollHeight > e.clientHeight).map((e) => e.innerText))).toEqual([]);
+  }
 });
 
 test('on a phone the newest line of Activity is on the screen after a payment and after a fault is switched on', { timeout: 120_000 }, async () => {

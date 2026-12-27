@@ -102,11 +102,16 @@ th, td { padding: 0.5rem 0.6rem; text-align: left; vertical-align: top; border-b
 thead th { border-bottom: 2px solid var(--ink); }
 .sync { table-layout: fixed; }
 .sync td + td, .sync thead th + th { border-left: 1px solid var(--line); }
-.sync td > * { display: block; overflow-wrap: anywhere; }
-.sync td > span { font-size: 0.85rem; color: var(--muted); }
-.sync td > .mark { display: inline-block; margin-top: 0.3rem; }
-/* Room for the mark on the other side, so a row is as high before its copy arrives as after, and the rows under it stay put. */
-.sync td:first-child { padding-bottom: 2.5rem; }
+.sync td > *, .copy > * { display: block; overflow-wrap: anywhere; }
+.sync td > span, .copy > span { font-size: 0.85rem; color: var(--muted); }
+/* A copy arrives by itself, and must not push the rows under it. So the Stripe side alone, and the room kept for a shared
+   contact, say how high a row is. The copy lies over that and scrolls inside it when it is longer, as an old long name is. */
+.sync td { position: relative; padding-bottom: 2.5rem; }
+.sync td > .copy { position: absolute; inset: 0 0 2.4rem; padding: 0.5rem 0.6rem 0; overflow-y: auto; }
+.sync td > .mark { position: absolute; bottom: 0.5rem; left: 0.6rem; }
+.sync [data-room]::before, .sync [data-room]::after { display: block; visibility: hidden; white-space: pre-line; overflow-wrap: anywhere; }
+.sync [data-room]::before { content: attr(data-name); font-weight: 700; }
+.sync [data-room]::after { content: attr(data-room); font-size: 0.85rem; }
 .group { background: var(--ground); font-size: 0.85rem; }
 
 .faults, .feed, .list, .plain { list-style: none; padding: 0; margin: 0; }
