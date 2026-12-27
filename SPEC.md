@@ -19,7 +19,7 @@ events whose webhook never arrived.
 | `src/core` | shared | Types, clock, small helpers |
 | `src/db` | product | Postgres start-up for dev and tests, migrations runner, tenant-scoped transactions |
 | `src/queue` | product | Job table access: enqueue (coalescing), claim, complete, fail with backoff, lease reaper |
-| `src/providers` | product | Stripe and HubSpot clients over a `Transport`, webhook signature checks, error classification |
+| `src/providers` | product | Stripe and HubSpot clients over a `Transport`, the `Transport` over the network (`fetchTransport`; nothing uses it yet), webhook signature checks, error classification |
 | `src/mapping` | product | Apply and validate a `MappingDoc`; `reconcile`, the two-way write rule |
 | `src/diagnosis` | product | `diagnose(evidence)`: coded rules from evidence to findings |
 | `src/sync` | product | Receiver, job handlers, sweep, connection health (built after the above) |

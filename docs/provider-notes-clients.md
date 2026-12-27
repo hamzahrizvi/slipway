@@ -1,7 +1,20 @@
 # Provider clients: notes for whoever wires them up
 
-Code: `src/providers/{http,stripe,hubspot,webhook}.ts`. Tests: `tests/providers`. Everything follows the
+Code: `src/providers/{http,fetch,stripe,hubspot,webhook}.ts`. Tests: `tests/providers`, and `tests/contract` over the network. Everything follows the
 agreed wire format; the points below are where that format left a choice, and what was chosen.
+
+## The transport over the network
+
+`fetchTransport` in `src/providers/fetch.ts`, on Node's own `fetch`. The tests run it against web servers on the same PC.
+
+- **The time limit covers the whole answer**, body included. Past it: `timeout`.
+- **Every other failure to get a complete answer is `connection`**: refused, no such host, broken before or during the
+  answer, an answer that is not HTTP. A write whose connection broke may still have been carried out, as with a timeout.
+- **Redirects are not followed.** The 3xx comes back as the answer (class `unknown`).
+- **A key or address with a character HTTP does not allow** (a line break inside a pasted key) is a plain `Error`, so class
+  `unknown`: nothing was sent, and trying again does not help.
+- **Node's own errors are dropped**, because some quote the authorization header or the answer. So the log does not say
+  why a connection failed (no such host, refused, certificate).
 
 ## Choices another module may trip over
 
@@ -20,12 +33,14 @@ agreed wire format; the points below are where that format left a choice, and wh
 - **`detail`**: the parsed error body, or `undefined` if it was not JSON. Two cases replace it, as agreed:
   `{ property }` for a missing property and `{ existingId }` for a 409 that names one. A 409 without
   "Existing ID: n" (a property that already exists) keeps the whole body.
-- **`retryAfterMs`**: a numeric `retry-after` header is honoured on any error status. The interval header
+- **`retryAfterMs`**: a numeric `retry-after` header is honoured on any error status and is at least 1 second. The interval header
   and the 10 second default apply to a 429 only. A `retry-after` given as a date is ignored.
 - **An empty id throws a plain `Error` before anything is sent** (no Attempt), because
   `GET /v1/customers/` would list every customer.
-- **A 2xx whose body is not JSON** is a `ProviderError` with that status and class `unknown`. An empty 2xx
-  body gives `undefined`.
+- **A 2xx whose body is not JSON** is a `ProviderError` with that status and class `unknown`, without a `cause`: the
+  parser's message quotes the body, which may echo the key. An empty 2xx body gives `undefined`.
+- **`updateCustomer` needs an idempotency key** and throws a plain `Error` without one, before anything is sent. The caller
+  makes the key, keeps it with the change and sends the same one on every retry. Stripe advises against personal data in it.
 - **A transport that throws something other than `TransportError`** becomes class `unknown`, status `null`,
   with the original error as `cause`.
 - **Header names are trusted to be lower-case**, as the `Transport` contract says. They are not normalised.

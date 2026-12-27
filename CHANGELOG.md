@@ -5,6 +5,7 @@ minor version is made when a piece of the [roadmap](ROADMAP.md) is finished.
 
 ## Unreleased
 
+- Groundwork for real accounts: calls over the network, changing a Stripe customer, listing old payments
 - Made-up webhooks no longer fill the database, and a busy demo customer is deleted in seconds
 - A contact is known as the customer's own even when HubSpot's answer was lost
 - A refused change says why, and the message stays
