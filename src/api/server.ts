@@ -2,6 +2,7 @@
 // imports the lab. Each visitor gets a throwaway tenant and a signed cookie that names it.
 import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { isIP } from 'node:net';
 import path from 'node:path';
 import Fastify from 'fastify';
 import type { FastifyRequest } from 'fastify';
@@ -24,8 +25,8 @@ export interface ServerOptions {
   maxSandboxes?: number;
   sandboxTtlMs?: number;
   webDir?: string;
-  /** Behind a gateway that overwrites X-Visitor-Address with the visitor's address: count the rate limit by that. */
-  trustProxy?: boolean;
+  /** Behind a gateway: the header it overwrites with the visitor's address on every request. The rate limit counts by that. */
+  visitorHeader?: string;
   /** Log requests and server errors as JSON lines on stdout. Off in tests. */
   logger?: boolean;
 }
@@ -292,7 +293,9 @@ export function buildServer(opts: ServerOptions) {
     if (req.method === 'GET' || !req.url.startsWith('/api/')) return;
     const now = clock.now().getTime();
     if (now - windowStart >= WINDOW_MS) { writes.clear(); windowStart = now; }
-    const visitorAddress = (opts.trustProxy && String(req.headers['x-visitor-address'] ?? '')) || req.ip;
+    // Anything but one plain address was not written by the gateway alone, so it does not say who this is.
+    const given = opts.visitorHeader ? String(req.headers[opts.visitorHeader.toLowerCase()]) : '';
+    const visitorAddress = isIP(given) ? given : req.ip;
     const count = (writes.get(visitorAddress) ?? 0) + 1;
     writes.set(visitorAddress, count);
     if (count > WRITES_PER_WINDOW) refuse(429, 'Too many changes in a short time. Wait a few seconds and try again.');

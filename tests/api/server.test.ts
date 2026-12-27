@@ -30,7 +30,7 @@ function stubWorld(tenantId: string) {
   return { world, inject, customers };
 }
 
-function setup(opts: { maxSandboxes?: number; sandboxTtlMs?: number; trustProxy?: boolean } = {}) {
+function setup(opts: { maxSandboxes?: number; sandboxTtlMs?: number; visitorHeader?: string } = {}) {
   let now = Date.UTC(2031, 0, 1);
   const clock: Clock = { now: () => new Date(now), sleep: async () => {} };
   const made: ReturnType<typeof stubWorld>[] = [];
@@ -156,10 +156,13 @@ describe('routes', () => {
   it('behind a gateway counts each visitor alone, by the address the gateway gives; without one that header means nothing', async () => {
     const post = (app: ReturnType<typeof setup>['app'], headers: Record<string, string>) =>
       app.inject({ method: 'POST', url: '/api/lab/faults/rate_limit', headers }).then((r) => r.statusCode);
-    const behind = setup({ trustProxy: true }).app;
+    const behind = setup({ visitorHeader: 'X-Visitor-Address' }).app;
     for (let i = 0; i < 30; i++) await post(behind, { 'x-visitor-address': '192.0.2.1' });
     expect(await post(behind, { 'x-visitor-address': '192.0.2.1', 'x-forwarded-for': '198.51.100.9' })).toBe(429); // X-Forwarded-For can be forged
     expect(await post(behind, { 'x-visitor-address': '192.0.2.2' })).toBe(401); // counted alone: past the limit, and asked for a sandbox
+    // A gateway that puts the address behind a made-up one, or gives none: no address, so all of these count as one.
+    for (let i = 0; i < 30; i++) await post(behind, { 'x-visitor-address': `192.0.2.${i}, 198.51.100.7` });
+    expect(await post(behind, {})).toBe(429);
     const alone = setup().app;
     for (let i = 0; i < 30; i++) await post(alone, { 'x-visitor-address': `192.0.2.${i}` });
     expect(await post(alone, { 'x-visitor-address': '192.0.2.99' })).toBe(429);

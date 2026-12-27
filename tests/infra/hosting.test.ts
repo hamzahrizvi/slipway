@@ -79,6 +79,14 @@ test('the deploy goes on when a person must approve', async () => {
   expect(await firstStep(200, environment({ type: 'branch_policy' }, reviewers('ada')))).toMatchObject({ code: 0 });
 });
 
+test('only a person starts a deploy to AWS, and no other workflow touches it', () => {
+  for (const name of readdirSync(path.join(ROOT, '.github/workflows'))) {
+    const text = read(`.github/workflows/${name}`);
+    if (name === 'deploy.yml') expect(parse(text).on).toEqual({ workflow_dispatch: null });
+    else expect(text).not.toMatch(/aws-actions|terraform (apply|plan)|workflows\/deploy\.yml|workflow run/);
+  }
+});
+
 test('nothing in the deploy runs before that first step, and the job that applies is held for approval', () => {
   expect(Object.keys(jobs)).toEqual(['plan', 'apply']);
   expect(jobs.plan!.permissions.actions).toBe('read'); // what GitHub asks for to show an environment
