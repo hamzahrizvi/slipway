@@ -6,7 +6,7 @@
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import path from 'node:path';
-import { type Browser, chromium } from 'playwright-core';
+import { type Browser, chromium, type Locator } from 'playwright-core';
 import { afterAll, beforeAll, expect, onTestFailed, onTestFinished, test } from 'vitest';
 import { GATE_TITLES } from '../../src/core/types.ts';
 import { startDb } from '../../src/db/embedded.ts';
@@ -264,8 +264,8 @@ test('a refused change keeps its message, and a page that cannot load shows its 
 });
 
 // The answers to a press, on a slow or lost connection, with the keyboard, and in two tabs. Each part has a visitor of its own.
-const visitor = async () => {
-  const context = await browser.newContext();
+const visitor = async (viewport = { width: 1280, height: 800 }) => {
+  const context = await browser.newContext({ viewport });
   onTestFinished(() => context.close());
   const tab = async (hash: string) => {
     const page = await context.newPage();
@@ -315,6 +315,8 @@ test('a late answer to an earlier press leaves the refusal of a later one, and a
   expect(await alerts.count()).toBe(0);
 });
 
+const AWAY = 'Problem: The demo cannot be reached just now. It may be being updated. Try again in a few minutes.';
+
 test('a change pressed without a connection says that no answer came, and no page says "Failed to fetch"', { timeout: 60_000 }, async () => {
   const { context, tab } = await visitor();
   const { page, button, alerts, goTo } = await tab('break-it');
@@ -329,7 +331,7 @@ test('a change pressed without a connection says that no answer came, and no pag
       await goTo('Break it');
       await goTo(name);
     }
-    await alerts.getByText(/^Problem: No answer came .* out of date\.$/).waitFor();
+    await alerts.getByText(AWAY).waitFor();
     expect(await page.locator('body').innerText()).not.toContain('Failed to fetch');
     // Back again: the page shows how things are by itself, on the pages that load only once too.
     await context.setOffline(false);
@@ -363,11 +365,17 @@ test('closing a refusal with the keyboard goes back to the button, or to the hea
   await closeByKeyboard();
   expect(await focused()).toBe('BUTTON Take payment');
 
-  // The button is gone. On Incidents the same place now holds the button of another incident, which is not the one that was pressed.
+  // A new incident leaves the details that are open, so their button is still there.
   await goTo('Incidents');
   await refused('Replay affected records');
   incidents = [incident('inc_2'), ...incidents];
   await page.getByText(/^inc_2/).waitFor();
+  await closeByKeyboard();
+  expect(await focused()).toBe('BUTTON Replay affected records');
+  // The button is gone: with another incident open the same place holds the button of that one, which is not the one that was pressed.
+  await refused('Replay affected records');
+  await page.getByRole('link', { name: /inc_2/ }).click();
+  await page.locator('#replay-inc_2').waitFor();
   await closeByKeyboard();
   expect(await focused()).toBe('H1 Incidents');
   await goTo('Connections');
@@ -495,4 +503,440 @@ test('names what waits as it was typed, and the documents and the score fit a ph
     });
     expect(backwards, JSON.stringify(name)).toEqual([]);
   }
+});
+
+// ---------- what was just changed stays in view ----------
+
+/** Whether the top and the bottom of an element can be seen: inside the window, and not under or outside anything that scrolls. */
+const inView = (it: Locator): Promise<boolean> => it.evaluate((e: any) => {
+  const box = e.getBoundingClientRect();
+  return [box.top + 3, box.bottom - 3].every((y) => e.contains((globalThis as any).document.elementFromPoint(box.left + box.width / 2, y)));
+});
+/** What is expected may take a moment on a busy PC. */
+const soon = { timeout: 10_000 };
+const LONG = 'N'.repeat(180);
+/** How far the page, or anything in it that scrolls by itself, goes sideways. */
+const SIDEWAYS = `Math.max(...[...document.querySelectorAll('*')].filter((e) => e === document.documentElement || getComputedStyle(e).overflowX !== 'visible').map((e) => e.scrollWidth - e.clientWidth))`;
+
+/** A visitor who is live, on Break it, with this many customers and payments in all, everything in sync. */
+async function live(viewport: { width: number; height: number }, customers: number, payments: number) {
+  const tab = await (await visitor(viewport)).tab('break-it');
+  const { page } = tab;
+  await tab.button('Add customer').waitFor(); // the heading is there before the demo is
+  const send = async (url: string, data: object = {}) => {
+    for (;;) {
+      const res = await page.request.post(new URL(url, address).href, { data });
+      if (res.ok()) return res.json();
+      expect(res.status(), url).toBe(429); // too many changes in ten seconds
+      await page.waitForTimeout(1_000);
+    }
+  };
+  for (const gate of Object.keys(GATE_TITLES)) await send(`/api/golive/${gate}/check`, { signedOffBy: 'Ada Example' });
+  const { stripe } = await (await page.request.get(new URL('/api/lab', address).href)).json();
+  for (let n = stripe.customers.length; n < customers; n++) await send('/api/lab/customers', { name: `Extra Number${n}`, email: `extra.${n}@example.test` });
+  for (let n = stripe.payments.length; n < payments; n++) await send('/api/lab/payments', { customerId: stripe.customers[0].id, amount: 1_000 + n });
+  await page.waitForTimeout(10_000); // so the presses below are not among too many changes
+  const rows = page.locator('.sync tr:has(td)');
+  await expect.poll(() => rows.count(), { timeout: 10_000 }).toBe(customers + payments);
+  const settled = () => page.locator('.sync').getByText('Pending', { exact: true }).first().waitFor({ state: 'detached', timeout: 30_000 });
+  await settled();
+  /** Each row's code and how far down it is. */
+  const places = () => rows.evaluateAll((all) => (all as any[]).map((tr) => `${tr.querySelector('code').textContent} ${tr.offsetTop}`));
+  /** Switches "HubSpot down" off: what was held arrives, and every row stays where it is. */
+  const arrive = async () => {
+    const before = await places();
+    await tab.button('HubSpot down: on').click();
+    await tab.button('HubSpot down: off').waitFor();
+    const seen: string[][] = [];
+    const watching = setInterval(() => void places().then((p) => seen.push(p), () => {}), 100);
+    onTestFinished(() => clearInterval(watching));
+    await settled();
+    clearInterval(watching);
+    expect(seen.length).toBeGreaterThan(5);
+    for (const now of [...seen, await places()]) expect(now).toEqual(before);
+    return before;
+  };
+  return { ...tab, send, places, arrive, rows, settled, newest: page.locator('.feed li').first(), picker: (form: string) => page.locator('form').filter({ hasText: form }).getByLabel('Customer') };
+}
+
+test('with 20 customers and 20 payments, the record just changed is on the screen with the button, and no row moves by itself', { timeout: 120_000 }, async () => {
+  const { page, button, rows, places, arrive, newest, picker, focused } = await live({ width: 1280, height: 800 }, 20, 20);
+  const top = rows.first();
+  const together = async (name: string, what: string) => {
+    await top.getByText(what, { exact: true }).first().waitFor();
+    await expect.poll(async () => [await inView(top), await inView(button(name)), await focused()], { ...soon, message: name }).toEqual([true, true, `BUTTON ${name}`]);
+  };
+
+  await button('HubSpot down: off').click();
+  await button('HubSpot down: on').waitFor();
+  await picker('Take a payment').selectOption({ index: 14 });
+  await page.getByLabel('Amount in EUR').fill('51');
+  await button('Take payment').click();
+  await together('Take payment', '51.00 EUR');
+  await top.getByText('No deal yet').waitFor();
+  const payment = await top.locator('code').first().innerText();
+
+  // The button at the lower edge of the screen: the row is brought in, and the button stays.
+  await picker('Edit a customer').selectOption({ index: 16 });
+  await button('Save edit').evaluate((b: any) => { b.ownerDocument.documentElement.style.paddingTop = '600px'; b.scrollIntoView({ block: 'end' }); });
+  await button('Save edit').click();
+  await together('Save edit', 'Renamed Customer');
+  await page.evaluate(`document.documentElement.style.paddingTop = ''; scrollTo(0, 0)`);
+  await page.getByRole('textbox', { name: 'Name', exact: true }).fill(LONG);
+  await button('Add customer').click();
+  await together('Add customer', LONG);
+  expect(await rows.count()).toBe(42);
+
+  const before = await arrive();
+  expect(before[2]).toContain(payment);
+  await rows.nth(2).locator('code', { hasText: /^deal / }).waitFor();
+  expect(await focused()).toMatch(/^BUTTON HubSpot down/);
+
+  // It is still there after a look at another page.
+  await page.goto(`${address}#/score`);
+  await page.goto(`${address}#/break-it`);
+  await rows.first().waitFor();
+  expect(await places()).toEqual(before);
+
+  // Without a fault too, and with the longest name.
+  await picker('Take a payment').selectOption({ label: LONG });
+  await page.getByLabel('Amount in EUR').fill('52');
+  await button('Take payment').click();
+  await together('Take payment', `from ${LONG}`);
+  await top.locator('code', { hasText: /^deal / }).waitFor();
+  await together('Take payment', `from ${LONG}`);
+  const code = await top.locator('code').first().innerText();
+  await newest.getByText(new RegExp(`HubSpot: deal Order \\d+ \\(\\d+\\) is up to date with Stripe payment of 52\\.00 EUR \\(${code}\\) from ${LONG} \\(cus_\\w+\\)\\.$`)).waitFor();
+  for (const width of [390, 1280]) {
+    await page.setViewportSize({ width, height: 844 });
+    expect(await page.evaluate(SIDEWAYS), `Break it at ${width}`).toBe(0);
+  }
+  // Side by side: the records, the faults, Activity.
+  const left = async (it: Locator) => (await it.boundingBox())!.x;
+  const columns = [await left(page.locator('.sync')), await left(page.getByRole('heading', { name: 'Faults' })), await left(page.getByRole('heading', { name: 'Activity' }))];
+  expect(columns).toEqual([...new Set(columns)].sort((a, b) => a - b));
+});
+
+test('no row moves when its copy in HubSpot gets longer or shorter by itself', { timeout: 180_000 }, async () => {
+  for (const viewport of [{ width: 1280, height: 800 }, { width: 390, height: 844 }]) {
+    const { page, button, rows, send, settled, arrive } = await live(viewport, 12, 9);
+    const row = (name: string) => rows.filter({ has: page.locator('td:first-child strong').getByText(name, { exact: true }) });
+    const { changed: [id] } = await send('/api/lab/customers', { name: `Anna ${LONG}`, email: 'anna@example.test' });
+    await row(`Anna ${LONG}`).getByText('In sync').waitFor(soon);
+    await settled();
+    await button('HubSpot down: off').click();
+    await button('HubSpot down: on').waitFor();
+    // Longer: whoever of these two comes second shares the contact of the first, and its row says so.
+    await send('/api/lab/customers', { name: 'Bert Twin', email: 'twin@example.test' });
+    await send('/api/lab/customers', { name: 'Maximiliana Featherstonehaugh-Cholmondeley', email: 'twin@example.test' });
+    // Shorter: the old name goes. Until then it can be read, and the row says that it waits.
+    expect((await page.request.patch(new URL(`/api/lab/customers/${id}`, address).href, { data: { name: 'Anna Short' } })).ok()).toBe(true);
+    const old = row('Anna Short').getByText(LONG);
+    await old.waitFor();
+    await row('Anna Short').scrollIntoViewIfNeeded();
+    expect(await inView(row('Anna Short').getByText('Pending', { exact: true }))).toBe(true);
+    await arrive();
+    expect(await old.count()).toBe(0);
+    await rows.getByText(/ was not copied\.$/).waitFor();
+    // Nothing that arrived is cut off.
+    expect(await rows.locator('td:last-child, td:last-child > *').evaluateAll((all) => (all as any[]).filter((e) => e.scrollHeight > e.clientHeight).map((e) => e.innerText))).toEqual([]);
+  }
+});
+
+test('on a phone the newest line of Activity is on the screen after a payment and after a fault is switched on', { timeout: 120_000 }, async () => {
+  const { page, button, settled, newest, picker, focused } = await live({ width: 390, height: 844 }, 12, 9);
+  await page.getByRole('textbox', { name: 'Name', exact: true }).fill(LONG);
+  await button('Add customer').click();
+  await newest.getByText(LONG).waitFor();
+  expect(await inView(newest)).toBe(true);
+  // Also when the visitor was reading older lines.
+  const feed = page.locator('.feed');
+  await feed.evaluate((e: any) => { e.scrollTop = 200; });
+  await button('Take payment').click();
+  await newest.getByText(/49\.00 EUR .* from Ilse Brandvold/).waitFor();
+  await expect.poll(() => inView(newest), soon).toBe(true);
+  expect(await focused()).toBe('BUTTON Take payment');
+  await picker('Take a payment').selectOption({ label: LONG });
+  await button('Take payment').click();
+  await newest.getByText(new RegExp(`49\\.00 EUR .* from ${LONG}`)).waitFor();
+  await expect.poll(() => inView(newest), soon).toBe(true);
+  await settled(); // the lines about what arrives have come
+  // Every fault, the last one too, with nothing over its button when the keyboard gets there.
+  const faults = page.locator('.faults button');
+  for (const n of [0, await faults.count() - 1]) {
+    await faults.nth(n).focus();
+    expect(await inView(faults.nth(n))).toBe(true);
+    await page.keyboard.press('Enter');
+    await newest.getByText(/Fault switched on: /).waitFor();
+    expect(await inView(newest)).toBe(true);
+    await faults.nth(n).click();
+    await newest.getByText(/Fault switched off: /).waitFor();
+  }
+  expect(await page.evaluate(SIDEWAYS)).toBe(0);
+});
+
+test('an incident opens where it can be seen, leads back to the list, and stays when a new one arrives', { timeout: 60_000 }, async () => {
+  const { page, button, focused, goTo } = await (await visitor({ width: 390, height: 844 })).tab('break-it');
+  const incident = (n: number) => ({
+    id: `inc_${n}`, cause: 'AUTH_EXPIRED', side: 'customer_config', provider: 'hubspot', state: 'open', detectedAt: new Date().toISOString(), resolvedAt: null,
+    summary: `Summary ${n} ${LONG}`, fix: 'None.', affected: [`cus_${n}`], about: { [`cus_${n}`]: LONG }, actions: [LONG],
+  });
+  let incidents = [8, 7, 6, 5, 4, 3, 2, 1].map(incident);
+  await page.route('**/api/incidents', (r) => r.fulfill({ json: incidents }));
+  const link = (n: number) => page.getByRole('link', { name: new RegExp(`inc_${n}`) });
+  const heading = page.getByRole('article').getByRole('heading', { level: 2 });
+  const state = page.getByRole('article').locator('.mark');
+  const opened = async (n: number) => {
+    await heading.getByText(`Summary ${n} `).waitFor();
+    await expect.poll(async () => [await inView(heading), await inView(state)], soon).toEqual([true, true]);
+    expect(await focused()).toMatch(new RegExp(`^H2 Summary ${n} `));
+  };
+
+  await goTo('Incidents');
+  await link(6).click();
+  await opened(6);
+  expect(await page.evaluate(SIDEWAYS)).toBe(0);
+  await button('Back to the list').click();
+  await expect.poll(() => inView(link(6)), soon).toBe(true);
+  expect(await focused()).toMatch(/^A .*inc_6/);
+  // The same one again, and another with the keyboard alone.
+  await page.keyboard.press('Enter');
+  await opened(6);
+  await button('Back to the list').click();
+  await page.keyboard.press('Tab');
+  await page.keyboard.press('Enter');
+  await opened(5);
+
+  // A new one arrives: the details stay, on the screen too.
+  incidents = [incident(9), ...incidents];
+  await link(9).waitFor();
+  await opened(5);
+  // The same when none was opened, and next to the list on a wide screen.
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await goTo('Break it');
+  await goTo('Incidents');
+  await heading.getByText('Summary 9 ').waitFor();
+  incidents = [incident(10), ...incidents];
+  await link(10).waitFor();
+  await heading.getByText('Summary 9 ').waitFor();
+  await page.locator('#replay-inc_9').waitFor();
+  expect(await page.locator('.list li').count()).toBe(10);
+  await link(7).click();
+  await opened(7);
+  expect((await page.getByRole('article').boundingBox())!.x).toBeGreaterThan((await link(7).boundingBox())!.x + (await link(7).boundingBox())!.width);
+  expect(await button('Back to the list').isVisible()).toBe(false);
+  expect(await page.evaluate(SIDEWAYS)).toBe(0);
+});
+
+test('a slow answer from before a change does not take the changed record off the page again', { timeout: 60_000 }, async () => {
+  const { page, button } = await (await visitor()).tab('break-it');
+  const first = page.locator('.sync tr:has(td)').first();
+  let old = 0;
+  await page.route('**/api/lab', async (r) => {
+    if (old++) return r.fallback();
+    const response = await r.fetch();
+    await new Promise((done) => setTimeout(done, 3_000));
+    await r.fulfill({ response });
+    old = 100;
+  });
+  await expect.poll(() => old, soon).toBeGreaterThan(1); // the slow one has its answer on the way
+  await page.waitForTimeout(500);
+  await page.getByLabel('Amount in EUR').fill('51');
+  await button('Take payment').click();
+  await first.getByText('51.00 EUR', { exact: true }).waitFor();
+  while (old < 100) {
+    expect(await first.innerText()).toContain('51.00 EUR');
+    await page.waitForTimeout(20);
+  }
+  for (let n = 0; n < 20; n++) {
+    expect(await first.innerText()).toContain('51.00 EUR');
+    await page.waitForTimeout(20);
+  }
+});
+
+// ---------- the demo has ended, is waking up, or is away ----------
+
+const ENDED = /^This demo has ended and its customers were deleted\. A new one has started/;
+const PAGE_NAMES = ['Connections', 'Go-live', 'Break it', 'Incidents', 'Score'];
+
+test('a demo that has ended: the page says so until the line is closed, and shows the new one', { timeout: 90_000 }, async () => {
+  const { context, tab } = await visitor({ width: 390, height: 844 });
+  const { page, button, alerts, goTo, closeByKeyboard, focused } = await tab('go-live');
+  const passed = page.locator('main').getByText('Passed', { exact: true });
+  const line = alerts.getByText(ENDED);
+  await button('Run the remaining checks').click();
+  await page.getByLabel('Name of the person signing off').fill('Ada Example');
+  expect(await passed.count()).toBe(6);
+  await page.reload();
+  await passed.nth(5).waitFor();
+  expect(await alerts.count()).toBe(0); // neither on the first visit nor on a reload
+
+  // The browser has dropped the cookie, and the sign-off is pressed on the old checklist.
+  await page.getByLabel('Name of the person signing off').fill('Ada Example');
+  await context.clearCookies();
+  await button('Record sign-off').click();
+  await line.waitFor();
+  await button('Run the remaining checks').waitFor();
+  expect(await inView(line)).toBe(true);
+  expect(await passed.count()).toBe(0);
+  expect(await alerts.count()).toBe(1);
+  await page.waitForTimeout(3_000);
+  await goTo('Score');
+  await page.getByRole('heading', { name: 'Score' }).waitFor();
+  await line.waitFor();
+  await closeByKeyboard();
+  expect(await focused()).toBe('H1 Score');
+
+  // The server does not know the cookie any more, as after a restart. Every page finds out by itself, in every tab.
+  await goTo('Break it');
+  await page.getByRole('textbox', { name: 'Name', exact: true }).fill('Gone Example');
+  await button('Add customer').click();
+  await page.getByRole('row').filter({ hasText: 'Gone Example' }).waitFor();
+  const others = [];
+  for (const hash of ['go-live', 'connections', 'incidents', 'score']) others.push(await tab(hash));
+  await others[0]!.button('Run this check').waitFor();
+  await page.waitForTimeout(1_000);
+  const [cookie] = await context.cookies();
+  await context.addCookies([{ ...cookie!, value: 'unknown.unknown' }]);
+  for (const t of [{ alerts }, ...others]) {
+    await t.alerts.getByText(ENDED).waitFor();
+    expect(await t.alerts.count()).toBe(1);
+  }
+  await page.getByRole('row').filter({ hasText: 'Ilse Brandvold' }).first().waitFor();
+  expect(await page.getByRole('row').filter({ hasText: 'Gone Example' }).count()).toBe(0);
+  await page.reload();
+  await page.getByRole('row').filter({ hasText: 'Ilse Brandvold' }).first().waitFor();
+  await page.waitForTimeout(1_500);
+  expect(await alerts.count()).toBe(0);
+});
+
+test('while the server is away every page says so under its heading, in plain words, until it is back', { timeout: 120_000 }, async () => {
+  const { context, tab } = await visitor();
+  const pages: (Awaited<ReturnType<typeof tab>> & { name: string })[] = [];
+  for (const name of PAGE_NAMES) pages.push({ name, ...await tab(name.toLowerCase().replace(' ', '-')) });
+  await pages[2]!.button('Add customer').waitFor();
+  const answers: Record<string, object> = {
+    'a gateway\'s 502': { status: 502, contentType: 'text/html', body: '<h1>502 Bad Gateway</h1>' },
+    'our server is stopping': { status: 503, json: { error: 'Service Unavailable', message: 'Service Unavailable', statusCode: 503 } },
+    'a gateway\'s 504': { status: 504, json: { error: 'Gateway timeout' } },
+    'a loading page': { status: 200, contentType: 'text/html', body: '<h1>Loading</h1>' },
+  };
+  const says = async (t: (typeof pages)[number], how: string) => {
+    await t.alerts.getByText(AWAY, { exact: true }).waitFor();
+    const words = await t.page.locator('main').innerText();
+    expect(words, `${t.name}, ${how}`).toContain(`${await t.page.getByRole('heading', { level: 1 }).innerText()}\n`);
+    expect(await t.alerts.allInnerTexts(), `${t.name}, ${how}`).toEqual([AWAY]);
+  };
+  for (const [how, answer] of Object.entries(answers)) {
+    await context.route('**/api/**', (r) => r.fulfill(answer));
+    // An open page, and one that is opened while the server is away.
+    for (const t of pages) await says(t, how);
+    if (how === 'a loading page') for (const t of pages) {
+      await t.page.reload();
+      await says(t, `${how}, opened`);
+    }
+    await context.unroute('**/api/**');
+    for (const t of pages) await t.alerts.first().waitFor({ state: 'detached' });
+  }
+  await pages[2]!.button('Add customer').waitFor();
+});
+
+test('an answer that takes long: the page says what it waits for, and after two minutes that none came', { timeout: 60_000 }, async () => {
+  const { page, button, alerts } = await (await visitor()).tab('break-it');
+  const waking = page.getByText('No answer yet. The demo may be waking up, which takes about a minute.');
+  const checking = page.getByText('This check is still running.');
+  const held: (() => Promise<void>)[] = [];
+  let holding = '';
+  await page.route('**/api/**', (r) => (`${r.request().method()} ${new URL(r.request().url()).pathname}` === holding ? void held.push(() => r.continue()) : r.fallback()));
+  const release = async () => { holding = ''; await Promise.all(held.splice(0).map((go) => go())); };
+  await button('Add customer').waitFor();
+
+  await page.clock.install();
+  // A page's own data.
+  holding = 'GET /api/lab';
+  await expect.poll(() => held.length, soon).toBeGreaterThan(0);
+  await page.clock.runFor(4_000);
+  expect(await waking.count()).toBe(0);
+  await page.clock.runFor(2_000);
+  await waking.waitFor();
+  expect(held.length).toBeLessThan(3); // or the browser would have no connection left for what is pressed
+  await release();
+  await waking.waitFor({ state: 'detached' });
+
+  // What was pressed. The line is on the screen, however far down the button is.
+  holding = 'POST /api/lab/faults/worker_crash';
+  await button('Worker crash: off').click();
+  await expect.poll(() => held.length, soon).toBe(1);
+  await page.clock.runFor(6_000);
+  await waking.waitFor();
+  expect(await inView(waking)).toBe(true);
+  await page.clock.runFor(110_000);
+  expect(await alerts.count()).toBe(0);
+  await page.clock.runFor(5_000);
+  await alerts.getByText(/^No answer came .* may not have been made/).waitFor();
+  await waking.waitFor({ state: 'detached' });
+  held.length = 0;
+  holding = '';
+  await button('Worker crash: off').click();
+  await button('Worker crash: on').waitFor();
+  await alerts.first().waitFor({ state: 'detached' });
+
+  // A check.
+  await page.goto(`${address}#/go-live`);
+  holding = 'POST /api/golive/credentials/check';
+  for (const answered of [false, true]) {
+    await button('Run this check').click();
+    await expect.poll(() => held.length, soon).toBe(1);
+    await page.clock.runFor(6_000);
+    await checking.waitFor();
+    expect(await waking.count()).toBe(0);
+    expect(await button('Run this check').isDisabled()).toBe(true);
+    if (answered) await release();
+    else await page.clock.runFor(115_000);
+    await checking.waitFor({ state: 'detached' });
+    if (answered) break;
+    await alerts.getByText(/^No answer came .* may not have been made/).waitFor();
+    held.length = 0;
+  }
+  await page.locator('main').getByText('Passed', { exact: true }).waitFor();
+});
+
+test('a page whose tab is not looked at asks for nothing, and is up to date soon after it is looked at again', { timeout: 120_000 }, async () => {
+  const { context, tab } = await visitor();
+  // A browser without a window has no tab that is not looked at, so the page is told that it is hidden.
+  await context.addInitScript(`
+    window.look = true;
+    Object.defineProperty(Document.prototype, 'hidden', { get: () => !window.look });
+    window.turn = (look) => { window.look = look; document.dispatchEvent(new Event('visibilitychange')); };
+  `);
+  const pages: (Awaited<ReturnType<typeof tab>> & { name: string })[] = [];
+  for (const name of PAGE_NAMES) pages.push({ name, ...await tab(name.toLowerCase().replace(' ', '-')) });
+  const breakIt = pages[2]!;
+  await breakIt.button('Add customer').waitFor();
+  await Promise.all(pages.map((t) => t.page.evaluate('turn(false)')));
+  await breakIt.page.waitForTimeout(1_000); // what was asked before has its answer
+  let asked: string[] = [];
+  context.on('request', (r) => { if (r.url().includes('/api/')) asked.push(r.url()); });
+  await breakIt.page.waitForTimeout(12_000);
+  expect(asked).toEqual([]);
+  await context.request.post(new URL('/api/lab/customers', address).href, { data: { name: 'Meanwhile Example', email: 'meanwhile@example.test' } });
+  await context.request.post(new URL('/api/golive/credentials/check', address).href, { data: {} });
+  await context.request.post(new URL('/api/connections/stripe/reconnect', address).href);
+  await Promise.all(pages.map((t) => t.page.evaluate('turn(true)')));
+  const inTime = { timeout: 2_000 };
+  await Promise.all([
+    breakIt.page.getByRole('row').filter({ hasText: 'Meanwhile Example' }).waitFor(inTime),
+    pages[1]!.page.locator('main').getByText('Passed', { exact: true }).waitFor(inTime),
+    pages[0]!.page.getByText(/^Stripe was reconnected at/).waitFor(inTime),
+    expect.poll(() => ['incidents', 'score/runs'].every((path) => asked.some((url) => url.endsWith(path))), inTime).toBe(true),
+  ]);
+  // One that is opened behind the others loads when it is looked at.
+  await context.addInitScript('window.look = false');
+  await Promise.all(pages.map((t) => t.page.goto('about:blank')));
+  asked = [];
+  const behind = await tab('go-live');
+  await behind.page.waitForTimeout(3_000);
+  expect(asked).toEqual([]);
+  await behind.page.evaluate('turn(true)');
+  await behind.page.locator('main').getByText('Passed', { exact: true }).waitFor(inTime);
 });

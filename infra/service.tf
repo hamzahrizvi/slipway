@@ -95,7 +95,7 @@ resource "aws_ecs_task_definition" "app" {
       { name = "NODE_ENV", value = "production" },
       { name = "HOST", value = "0.0.0.0" },
       { name = "PORT", value = tostring(local.app_port) },
-      { name = "TRUST_PROXY", value = "1" }, # take the visitor's address from the gateway, see request_parameters below
+      { name = "VISITOR_ADDRESS_HEADER", value = "x-visitor-address" }, # written by the gateway, see request_parameters below
     ]
     secrets = [
       { name = "DATABASE_URL_ADMIN", valueFrom = aws_ssm_parameter.database_url_admin.arn },

@@ -5,6 +5,9 @@ minor version is made when a piece of the [roadmap](ROADMAP.md) is finished.
 
 ## Unreleased
 
+- A settings file and a one-page guide to host the demo on Render and Neon
+- A visitor is told when the demo has ended, is waking up or is away
+- On Break it and Incidents, what you just changed stays in view, also on a phone
 - An incident and the runbook say whose payments are waiting
 - Groundwork for two-way sync: Slipway remembers what each side held at the last sync
 - Every press gets an answer: a refusal stays readable on a slow connection, and Reconnect says what it did
