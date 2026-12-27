@@ -101,3 +101,16 @@ test('in the demo too a rate limit stays on until it is switched off, and its li
   const [incident] = await demo.incidents();
   expect(feed.filter((l) => l.incidentId === incident!.id).map((l) => l.kind)).toEqual(['recovery', 'effect']);
 });
+
+test('when no answer of the server\'s comes, a change and a page each say so in plain words', async () => {
+  const lost: Record<string, () => Promise<Response>> = {
+    'no connection': async () => { throw new TypeError('Failed to fetch'); },
+    'a gateway answers in its place': async () => new Response('<h1>Bad gateway</h1>', { status: 502 }),
+    'an answer cut off halfway': async () => new Response('{"stripe":', { status: 200 }),
+  };
+  for (const [how, fetch] of Object.entries(lost)) {
+    vi.stubGlobal('fetch', fetch);
+    await expect(realApi.reconnect('hubspot'), how).rejects.toThrow(/^No answer came .* may not have been made.* before you try again\.$/);
+    await expect(realApi.runs(), how).rejects.toThrow(/^No answer came .* out of date\.$/);
+  }
+});

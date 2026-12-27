@@ -272,3 +272,36 @@ it("a renamed customer that shares another one's contact is told its name was no
   ]);
   expect((await row(await firstCustomer(v))).note).toBeNull();
 }, 60_000);
+
+it('a payment is refunded once: the second time is refused with a sentence that says so', async () => {
+  const v = await visitor();
+  const payment = await v.pay(await firstCustomer(v));
+  const refund = () => app.inject({ method: 'POST', url: `/api/lab/payments/${payment.id}/refund`, headers: { cookie: v.cookie } });
+  expect((await refund()).statusCode).toBe(200);
+  const again = await refund();
+  expect(again.statusCode).toBe(409);
+  expect(again.json().error).toContain('already been refunded in full');
+  expect((await feed(v)).filter((l) => l.text.includes('refunded'))).toHaveLength(1);
+}, 60_000);
+
+it('Reconnect says when, before go-live too, and whether HubSpot answered', async () => {
+  const cookie = String((await app.inject({ method: 'POST', url: '/api/sandbox' })).headers['set-cookie']).split(';')[0]!;
+  const ask = async (method: 'GET' | 'POST' | 'DELETE', url: string) => (await app.inject({ method, url, headers: { cookie } })).json();
+  const never = { reconnectedAt: null, stillDown: false };
+  expect(await ask('GET', '/api/connections')).toMatchObject([{ provider: 'stripe', ...never }, { provider: 'hubspot', ...never }]);
+  const first = { provider: 'stripe', reconnectedAt: clock.now().toISOString(), stillDown: false };
+  expect(await ask('POST', '/api/connections/stripe/reconnect')).toMatchObject(first);
+
+  // No job runs before go-live, so nothing but the reconnect itself can have found out that HubSpot is down.
+  await ask('POST', '/api/lab/faults/provider_down');
+  clock.advance(10_000);
+  const second = { provider: 'hubspot', reconnectedAt: clock.now().toISOString(), stillDown: true };
+  expect(await ask('POST', '/api/connections/hubspot/reconnect')).toMatchObject(second);
+  clock.advance(10_000);
+  expect(await ask('GET', '/api/connections')).toMatchObject([first, second]);
+
+  // Turning calls away is an answer.
+  await ask('DELETE', '/api/lab/faults/provider_down');
+  await ask('POST', '/api/lab/faults/rate_limit');
+  expect(await ask('POST', '/api/connections/hubspot/reconnect')).toMatchObject({ reconnectedAt: clock.now().toISOString(), stillDown: false });
+}, 60_000);
