@@ -1,8 +1,12 @@
-// Runs before the code tests (vitest.config.ts). The online set-up test needs a database cluster of its own. Making one
-// takes 10 seconds on a quiet PC and nearly 2 minutes while other tests run, copying one takes seconds either way.
-// So it is made once per checkout, before anything else runs, and kept in node_modules, where `npm ci` clears it.
+// Runs before the code tests (vitest.config.ts) and makes ready what they would otherwise make under a time limit.
+// The project's own database server: test files that all find it stopped start it together, and all but the first then
+// wait half a minute or more.
+// The online set-up test's cluster, as that test needs one of its own. Making one takes 10 seconds on a quiet PC and
+// nearly 2 minutes while other tests run, copying one takes seconds either way. So it is made once per checkout and
+// kept in node_modules, where `npm ci` clears it.
 import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
+import { startDb } from '../../src/db/embedded.ts';
 
 const MODULES = path.resolve(import.meta.dirname, '../../node_modules');
 const CACHE = path.join(MODULES, '.cache');
@@ -10,7 +14,8 @@ const { version } = JSON.parse(readFileSync(path.join(MODULES, 'embedded-postgre
 // Names the folder of the finished cluster. Written last, so one that was interrupted half-way is never used.
 const FINISHED = path.join(CACHE, `empty-cluster-${version}.txt`);
 
-export default async function makeEmptyCluster(): Promise<void> {
+export default async function setup(): Promise<void> {
+  await startDb();
   if (existsSync(FINISHED)) return;
   mkdirSync(CACHE, { recursive: true });
   const dir = mkdtempSync(path.join(CACHE, 'empty-cluster-'));
