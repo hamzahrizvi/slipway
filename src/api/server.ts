@@ -31,6 +31,12 @@ export interface ServerOptions {
 
 interface FeedEntry { id: number; at: string; kind: 'action' | 'fault' | 'effect' | 'recovery'; text: string; incidentId: string | null }
 interface Sandbox {
+  /** When the visitor last asked for anything, and last asked for a change, in ms. The demo loop goes by these. */
+  seenAt: number; changedAt: number;
+  /** The loop, or a change, did something since `lab` was made. Absent: no loop says so, and every look is a fresh one. */
+  news?: boolean;
+  /** The last answer to GET /api/lab. The page asks twice a second and seldom is there anything new. */
+  lab?: Promise<object>;
   world: World; expiresAt: number; feed: FeedEntry[]; feedSeq: number; live: boolean; expired: boolean;
   /** What Activity has already said, so no line comes twice. */
   said: Set<string>;
@@ -79,7 +85,7 @@ function refuse(statusCode: number, message: string): never {
 
 export function buildServer(opts: ServerOptions) {
   const { sql, clock } = opts;
-  const maxSandboxes = opts.maxSandboxes ?? 50;
+  const maxSandboxes = opts.maxSandboxes ?? 30;
   const ttlMs = opts.sandboxTtlMs ?? 3_600_000;
   const sandboxes = new Map<string, Sandbox>();
   const app = Fastify({ bodyLimit: 16 * 1024, logger: opts.logger ?? false });
@@ -125,6 +131,8 @@ export function buildServer(opts: ServerOptions) {
     dropExpired();
     const s = sandboxes.get(id) ?? refuse(401, EXPIRED);
     using.set(req, s);
+    s.seenAt = clock.now().getTime();
+    if (req.method !== 'GET') s.changedAt = s.seenAt;
     return s;
   };
 
@@ -237,6 +245,14 @@ export function buildServer(opts: ServerOptions) {
     await catchUp(s);
     return { ...records(s), live: s.live, activeFaults: activeFaults(s), feed: s.feed };
   };
+  /** The same for a page that only looks: the answer it got last time, unless there is news. */
+  const lookAtLab = (s: Sandbox) => {
+    if (s.lab && s.news === false) return s.lab;
+    if (s.news) s.news = false; // before the read: what happens during it is news again
+    s.lab = labState(s);
+    s.lab.catch(() => { s.lab = undefined; });
+    return s.lab;
+  };
 
   const faultId = (req: FastifyRequest): FaultId => {
     const { faultId: id } = req.params as { faultId: string };
@@ -273,7 +289,9 @@ export function buildServer(opts: ServerOptions) {
 
   // The same goes for one that did not fail: with the rows gone, a read finds an empty customer, which is not true.
   app.addHook('onSend', async (req, reply, payload) => {
-    if (!using.get(req)?.expired) return payload;
+    const s = using.get(req);
+    if (s?.news === false && req.method !== 'GET') s.news = true;
+    if (!s?.expired) return payload;
     reply.code(401).type('application/json; charset=utf-8');
     return JSON.stringify({ error: EXPIRED });
   });
@@ -287,6 +305,7 @@ export function buildServer(opts: ServerOptions) {
     const expiresAt = clock.now().getTime() + ttlMs;
     // Reserve the place before the slow part, so a burst of visitors cannot pass the cap together.
     const s: Sandbox = {
+      seenAt: clock.now().getTime(), changedAt: 0,
       world: undefined as never, expiresAt, feed: [], feedSeq: 0, live: false, expired: false,
       said: new Set(), waiting: new Map(), since: new Map(),
     };
@@ -374,7 +393,7 @@ export function buildServer(opts: ServerOptions) {
 
   // ---------- the lab: simulated Stripe and the faults ----------
 
-  app.get('/api/lab', async (req) => labState(visitor(req)));
+  app.get('/api/lab', async (req) => lookAtLab(visitor(req)));
 
   app.post('/api/lab/customers', async (req) => {
     const s = visitor(req);
@@ -504,5 +523,7 @@ export function buildServer(opts: ServerOptions) {
     dropExpired();
     return [...sandboxes.values()].filter((s) => s.world).map((s) => s.world);
   };
-  return Object.assign(app, { worlds });
+  /** When the visitor of a world last asked for something. One whose sandbox expired never did. */
+  const visit = (w: World) => [...sandboxes.values()].find((s) => s.world === w) ?? { seenAt: 0, changedAt: 0 };
+  return Object.assign(app, { worlds, visit });
 }

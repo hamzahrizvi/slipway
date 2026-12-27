@@ -7,6 +7,7 @@ minor version is made when a piece of the [roadmap](ROADMAP.md) is finished.
 
 - A refused change says why, and the message stays
 - Every change on main is built into a container image that is started, visited and kept; a version tag makes the release
+- The demo leaves its database alone when nobody is looking, and takes at most 30 visitors at once
 
 ## 0.1.0 - 2026-12-26
 
