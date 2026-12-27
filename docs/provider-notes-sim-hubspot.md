@@ -42,6 +42,8 @@ Order of checks on every call: token (401), rate limit (429), then the route.
 - **A refused write changes nothing**, but a batch is not atomic: with several inputs, the ones before the
   refused input stay written.
 
+- **Upsert and PATCH answer with every property the record has.** Slipway remembers from that answer what HubSpot holds. The
+  real API may answer with little more than the properties that were written: look at this with the first real account.
 - **Search returns only the default properties** (email and names for contacts) plus those named in `properties`, as
   HubSpot's documentation says. The docs disagree on whether dates and `hs_object_id` are among the defaults.
 - **Batch upsert keyed on our own property answers 409 with the other contact's id when the email is taken.** Users

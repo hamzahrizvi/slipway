@@ -76,7 +76,7 @@ describe('hubspot client against the simulated HubSpot: every method', () => {
     const first = await client.upsert('contacts', 'email', 'ada@quillfern.test', { email: 'ada@quillfern.test', firstname: 'Ada' });
     expect(first.created).toBe(true);
     const second = await client.upsert('contacts', 'email', 'ada@quillfern.test', { email: 'ada@quillfern.test', firstname: 'Ada' });
-    expect(second).toEqual({ id: first.id, created: false });
+    expect(second).toEqual({ id: first.id, created: false, properties: { email: 'ada@quillfern.test', firstname: 'Ada' } });
     const { contacts } = sim.admin.snapshot();
     expect(contacts).toHaveLength(1);
     expect(contacts[0]).toMatchObject({ id: first.id, properties: { email: 'ada@quillfern.test', firstname: 'Ada' } });
@@ -89,7 +89,7 @@ describe('hubspot client against the simulated HubSpot: every method', () => {
   it('upsert adopts a contact that was in the CRM before we connected', async () => {
     const { sim, client } = setup();
     const old = sim.admin.createContact({ email: 'old@quillfern.test', firstname: 'Old' });
-    expect(await client.upsert('contacts', 'email', 'old@quillfern.test', { firstname: 'New' })).toEqual({ id: old.id, created: false });
+    expect(await client.upsert('contacts', 'email', 'old@quillfern.test', { firstname: 'New' })).toEqual({ id: old.id, created: false, properties: { email: 'old@quillfern.test', firstname: 'New' } });
     expect(sim.admin.snapshot().contacts).toHaveLength(1);
   });
 
@@ -120,7 +120,8 @@ describe('hubspot client against the simulated HubSpot: every method', () => {
     const contact = await client.upsert('contacts', 'email', 'deal@quillfern.test', { email: 'deal@quillfern.test' });
     const deal = await client.upsert('deals', PI_PROP.name, 'pi_17', { [PI_PROP.name]: 'pi_17', dealname: 'Order 17' });
     expect(deal.created).toBe(true);
-    expect(await client.upsert('deals', PI_PROP.name, 'pi_17', { [PI_PROP.name]: 'pi_17', dealname: 'Order 17' })).toEqual({ id: deal.id, created: false });
+    expect(await client.upsert('deals', PI_PROP.name, 'pi_17', { [PI_PROP.name]: 'pi_17', dealname: 'Order 17' }))
+      .toEqual({ id: deal.id, created: false, properties: { [PI_PROP.name]: 'pi_17', dealname: 'Order 17' } });
     expect(sim.admin.snapshot().deals).toHaveLength(1);
 
     await client.associateDealToContact(deal.id, contact.id);

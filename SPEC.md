@@ -54,7 +54,7 @@ every start gives `slipway_app` that password and leaves `slipway_lab` without o
 | `mappings` | Versioned `MappingDoc` per tenant and flow | unique `(tenant_id, flow, version)`, `active` flag, `flow_paused` |
 | `inbox_events` | Every webhook received | unique `(tenant_id, provider, event_id)`; `disposition` (`accepted`, `duplicate`, `rejected`, `recovered`); raw body, of a rejected one only the event id it names |
 | `jobs` | The queue | `kind`, `object_key`, `state` (`ready`, `running`, `done`, `dead`), `run_at`, `attempts`, `locked_by`, `locked_at`, `last_error`, `diagnosed` (a dead job that has raised its incident); unique partial index on `(tenant_id, kind, object_key) where state = 'ready'` |
-| `links` | Stripe id to HubSpot id | unique `(tenant_id, stripe_type, stripe_id)`; `synced_at`; `email_held_by`, the contact that has a customer's email, and `synced_hash`, a hash of the email seen on it then |
+| `links` | Stripe id to HubSpot id | unique `(tenant_id, stripe_type, stripe_id)`; `synced_at`; `email_held_by`, the contact that has a customer's email, and `synced_hash`, a hash of the email seen on it then; `remembered`, what each side held at the last sync (see Two-way rules) |
 | `attempts` | Every outbound call | the `Attempt` type plus `tenant_id`, `job_id` |
 | `incidents` | Open and past findings | `cause`, `side`, `provider`, `state` (`open`, `recovering`, `resolved`), `detected_at`, `resolved_at`, `summary`, `fix` |
 | `gate_results` | Go-live checklist | `gate`, `passed`, `evidence jsonb`, `checked_at` |
@@ -140,6 +140,19 @@ answered `400` and raises no incident.
 database. Each field has a setting (`stripe` owns it, `hubspot` owns it, or `both` may change it); the customer has one
 policy (`stripe_wins`, `hubspot_wins`, `ask`). `base` is what both sides held at the last sync. A side that still holds
 `base` is unchanged, so our own write coming back is no change. `''` is an empty value. Nothing uses the function yet.
+
+What each side held is kept with every link, in `links.remembered`: for each field of the mapping the value Stripe had, as
+the mapping gives it, and the value HubSpot has, from its answer to the write. Both are always there, `''` when empty; the fixed
+values of a mapping are not in it. Nothing reads it yet.
+
+- It is saved with the link in one transaction, after HubSpot has answered. When the answer is lost or the worker stops
+  before that, the values from before stay until the next try.
+- An email that waits for another contact is remembered as each side has it: the new one in Stripe, the old one in HubSpot.
+- Nothing is remembered (null) for a customer that shares another one's contact, for one that was deleted in Stripe, and for
+  a link from before this was kept, until its next sync.
+- When HubSpot refuses a write because a field was removed, that field is remembered as empty in HubSpot on every link of
+  that kind, because its values are gone. So nobody takes it for a person emptying the field record by record. A field
+  that is removed and put back while nothing is written to it goes unnoticed.
 
 | Setting | `base` | Stripe / HubSpot against `base` | Write | Remember |
 |---|---|---|---|---|

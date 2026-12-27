@@ -293,8 +293,8 @@ describe('HubSpot requests', () => {
   it('upserts through the batch endpoint with one input and reads created from "new"', async () => {
     const row = { id: '101', properties: { email: 'a@b.test' }, createdAt: 'x', updatedAt: 'x', archived: false };
     const h = harness(res(200, { status: 'COMPLETE', results: [{ ...row, new: true }] }), res(200, { status: 'COMPLETE', results: [{ ...row, new: false }] }));
-    expect(await h.hubspot.upsert('contacts', 'stripe_customer_id', 'cus_1', { email: 'a@b.test' })).toEqual({ id: '101', created: true });
-    expect(await h.hubspot.upsert('contacts', 'stripe_customer_id', 'cus_1', { email: 'a@b.test' })).toEqual({ id: '101', created: false });
+    expect(await h.hubspot.upsert('contacts', 'stripe_customer_id', 'cus_1', { email: 'a@b.test' })).toEqual({ id: '101', created: true, properties: row.properties });
+    expect(await h.hubspot.upsert('contacts', 'stripe_customer_id', 'cus_1', { email: 'a@b.test' })).toEqual({ id: '101', created: false, properties: row.properties });
     const { req } = h.requests[0]!;
     expect(req.method).toBe('POST');
     expect(req.url).toBe('https://api.hubapi.com/crm/v3/objects/contacts/batch/upsert');
