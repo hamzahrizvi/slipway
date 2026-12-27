@@ -1,7 +1,7 @@
 import { availableParallelism } from 'node:os';
 import { defineConfig } from 'vitest/config';
 
-// The hooks create and drop databases. Dropping one waits for the disk, and several files finish together.
+// The hooks create databases, several files at once.
 // Files share the workers' processes: a new one for each file costs one or two seconds a file.
 const shared = { testTimeout: 20_000, hookTimeout: 60_000, isolate: false };
 

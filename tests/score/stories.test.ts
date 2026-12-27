@@ -9,7 +9,7 @@ import type { TestDb } from '../helpers/db.ts';
 
 let dbs: TestDb[];
 beforeAll(async () => { dbs = await Promise.all([createTestDb(), createTestDb()]); }, 60_000);
-afterAll(() => Promise.all((dbs ?? []).map((db) => db.drop()))); // together: each drop waits for a checkpoint, and they share one
+afterAll(async () => { for (const db of dbs ?? []) await db.drop(); });
 
 const sabotage = (change: (w: World) => unknown): typeof createWorld => async (opts) => {
   const w = await createWorld(opts);

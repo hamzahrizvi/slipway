@@ -43,6 +43,9 @@ What was found out while building `src/db` and `src/queue`, so nobody has to fin
 - `fail` takes a `rand` for the jitter; pass a seeded one in scored runs. The default is `Math.random`.
 - Test databases: a template is migrated once per migration-file hash, then copied per test file. Databases
   left by a killed test run (`slipway_test_*`) are not cleaned up; stop the server and delete `.pgdata`.
+- `drop database` forces a checkpoint, which writes out the new pages of every other database first. Dropped as each
+  test file ended, with a second full run beside it, that took up to a minute and held up the files making theirs. So
+  a run only lists the databases it is done with (`tests/helpers/db.ts`), and the next run drops them before its tests.
 - The online set-up test (`tests/db/hosted.test.ts`) needs a cluster of its own. `initdb` takes 7 to 12 seconds on a
   quiet PC and up to 108 beside two full test runs; copying a finished cluster takes 1.5 and 4 to 9. So
   `tests/helpers/empty-cluster.ts` makes one before the first run of a checkout and keeps it in `node_modules/.cache`.
