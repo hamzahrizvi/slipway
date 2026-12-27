@@ -124,6 +124,20 @@ it('test run: a new customer with the email that an older one, no longer in the 
   expect(await db.admin`select 1 from incidents where cause = 'EMAIL_CONFLICT'`).toHaveLength(0);
 }, 60_000);
 
+it('test run: the contact of a customer that was synced before was deleted in HubSpot, whichever of its records are in the sample', async () => {
+  await upTo('test_run');
+  const synced = w.stripe.admin.snapshot().customers.find((c) => c.name === 'Maren Oduya')!;
+  const contact = () => w.hubspot.admin.snapshot().contacts.find((c) => c.properties.stripe_customer_id === synced.id);
+  for (const newer of [0, 12]) { // twelve newer customers push it out of the sample, its payment stays in
+    for (let i = 0; i < newer; i++) w.stripe.admin.createCustomer({ name: `New Person${i}`, email: `new${i}@example.test` });
+    w.stripe.admin.createSucceededPayment({ customer: synced.id, amount: 4_900, currency: 'eur' });
+    w.hubspot.admin.deleteContact(contact()!.id);
+    clock.advance(15_000);
+    expect(await upTo('test_run')).toMatchObject({ status: 'passed', details: [] });
+    expect(contact()?.properties.email).toBe(synced.email);
+  }
+}, 60_000);
+
 it('a check run again makes everything after it, the sign-off included, count for nothing', async () => {
   await upTo('test_run');
   await check('sign_off', 'Ada Example');

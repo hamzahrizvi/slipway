@@ -5,11 +5,14 @@ minor version is made when a piece of the [roadmap](ROADMAP.md) is finished.
 
 ## Unreleased
 
+- The demo fits a free server and leaves its database alone when nobody is looking
+- Two customers who swap emails no longer loop, and a contact deleted in HubSpot is made again
 - Groundwork for real accounts: calls over the network, changing a Stripe customer, listing old payments
 - Made-up webhooks no longer fill the database, and a busy demo customer is deleted in seconds
 - A contact is known as the customer's own even when HubSpot's answer was lost
 - A refused change says why, and the message stays
 - Every change on main is built into a container image that is started, visited and kept; a version tag makes the release
+- The demo leaves its database alone when nobody is looking, and takes at most 30 visitors at once
 
 ## 0.1.0 - 2026-12-26
 
