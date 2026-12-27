@@ -56,8 +56,9 @@ describe('stripe client against the simulated Stripe: reads', () => {
 
   it('an unknown id is not_found with code resource_missing, on every get', async () => {
     const { client, attempts } = setup();
-    for (const call of [client.getCustomer('cus_nope'), client.getPaymentIntent('pi_nope'), client.getCharge('ch_nope')]) {
-      expect(await providerError(call)).toMatchObject({ status: 404, errorClass: 'not_found', code: 'resource_missing' });
+    // One after another: sent together over the network, they are recorded in any order.
+    for (const call of [() => client.getCustomer('cus_nope'), () => client.getPaymentIntent('pi_nope'), () => client.getCharge('ch_nope')]) {
+      expect(await providerError(call())).toMatchObject({ status: 404, errorClass: 'not_found', code: 'resource_missing' });
     }
     expect(attempts.map((a) => [a.route, a.status, a.errorClass, a.code])).toEqual([
       ['GET /v1/customers/:id', 404, 'not_found', 'resource_missing'],
