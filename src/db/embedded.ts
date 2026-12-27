@@ -62,7 +62,9 @@ async function start(): Promise<boolean> {
       onLog: () => {}, onError: () => {},
     }).initialise();
   }
-  const status = await pgCtl(['start', '-w', '-D', DATA_DIR, '-l', path.join(DATA_DIR, 'server.log'), '-o', `-p ${PORT} -c max_connections=200`]);
+  // Every 5 minutes, as is usual, a checkpoint falls in the middle of a full test run. It syncs thousands of small files,
+  // and whoever is making a database then waits up to a minute. Later costs nothing here but a slower start after a crash.
+  const status = await pgCtl(['start', '-w', '-D', DATA_DIR, '-l', path.join(DATA_DIR, 'server.log'), '-o', `-p ${PORT} -c max_connections=200 -c checkpoint_timeout=1h`]);
   return status === 0;
 }
 
