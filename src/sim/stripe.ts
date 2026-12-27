@@ -2,7 +2,10 @@
 import { createHmac } from 'node:crypto';
 import type {
   Clock,
+  CustomerInput,
+  HttpRequest,
   HttpResponse,
+  StripeAddress,
   StripeCharge,
   StripeCustomer,
   StripeEvent,
@@ -14,6 +17,10 @@ import type {
 
 /** Wait before each retry of a failed webhook delivery. After the last one the delivery is given up. */
 export const DEFAULT_RETRY_SCHEDULE_MS = [1_000, 5_000, 30_000, 120_000];
+
+/** Stripe keeps an idempotency key for at least this long. */
+const KEY_LIFE_MS = 24 * 3_600_000;
+const NO_ADDRESS: StripeAddress = { line1: null, line2: null, city: null, state: null, postal_code: null, country: null };
 
 interface Endpoint {
   id: string;
@@ -66,6 +73,8 @@ export function createStripeSim(opts: { clock: Clock; seed: number; retrySchedul
   const endpoints: Endpoint[] = [];
   const deliveries: Delivery[] = [];
   let deliverySeq = 0;
+  /** What was asked and answered under each idempotency key. */
+  const answered = new Map<string, { asked: string; res: HttpResponse; at: number }>();
 
   function emit(type: string, object: object): void {
     const event: StripeEvent = {
@@ -221,8 +230,8 @@ export function createStripeSim(opts: { clock: Clock; seed: number; retrySchedul
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(body),
   });
-  const error = (status: number, message: string, code?: string) =>
-    json(status, { error: { type: 'invalid_request_error', ...(code ? { code } : {}), message } });
+  const error = (status: number, message: string, code?: string, type = 'invalid_request_error') =>
+    json(status, { error: { type, ...(code ? { code } : {}), message } });
   const missing = (what: string, id: string) => error(404, `No such ${what}: '${id}'`, 'resource_missing');
   /** Values of a repeated form or query key: accepts both name[] and name[0]. */
   const many = (params: URLSearchParams, name: string) =>
@@ -244,8 +253,35 @@ export function createStripeSim(opts: { clock: Clock; seed: number; retrySchedul
     });
   }
 
+  /** Changes only what the form names; a field sent empty becomes null. */
+  function updateFromForm(customer: StripeCustomer, form: URLSearchParams): HttpResponse {
+    const patch: CustomerInput = {};
+    for (const [key, value] of form) {
+      const part = /^address\[(\w+)\]$/.exec(key)?.[1];
+      if (key === 'name' || key === 'email' || key === 'phone') patch[key] = value || null;
+      else if (part && part in NO_ADDRESS) patch.address = { ...NO_ADDRESS, ...customer.address, ...patch.address, [part]: value || null };
+      else return error(400, `Received unknown parameter: ${key}`, 'parameter_unknown');
+    }
+    return json(200, admin.updateCustomer(customer.id, patch));
+  }
+
   const handle: Transport = async (req) => {
     if (req.headers['authorization'] !== `Bearer ${apiKey}`) return error(401, 'Invalid API Key provided');
+    const key = req.method === 'POST' ? req.headers['idempotency-key'] : undefined;
+    if (!key) return serve(req);
+    const asked = `${new URL(req.url).pathname}\n${req.body ?? ''}`;
+    const now = clock.now().getTime();
+    const before = answered.get(key);
+    if (before && now - before.at < KEY_LIFE_MS) {
+      if (before.asked === asked) return { ...before.res, headers: { ...before.res.headers, 'idempotent-replayed': 'true' } };
+      return error(400, 'Keys for idempotent requests can only be used with the same parameters they were first used with.', undefined, 'idempotency_error');
+    }
+    const res = serve(req);
+    if (res.status === 200) answered.set(key, { asked, res, at: now }); // a refused request was not carried out, so it can be sent again
+    return res;
+  };
+
+  function serve(req: HttpRequest): HttpResponse {
     const url = new URL(req.url);
     const query = url.searchParams;
     const match = /^\/v1\/([a-z_]+)(?:\/([^/]+))?$/.exec(url.pathname);
@@ -262,7 +298,13 @@ export function createStripeSim(opts: { clock: Clock; seed: number; retrySchedul
       return json(200, customer.deleted ? { id, object: 'customer', deleted: true } : customer);
     }
 
-    if (route === 'GET payment_intents' && id) {
+    if (route === 'POST customers' && id) {
+      const customer = customers.find((c) => c.id === id && !c.deleted);
+      return customer ? updateFromForm(customer, new URLSearchParams(req.body ?? '')) : missing('customer', id);
+    }
+
+    if (route === 'GET payment_intents') {
+      if (!id) return page(paymentIntents.toReversed(), query, 'payment_intent');
       const paymentIntent = paymentIntents.find((p) => p.id === id);
       return paymentIntent ? json(200, paymentIntent) : missing('payment_intent', id);
     }
@@ -307,7 +349,7 @@ export function createStripeSim(opts: { clock: Clock; seed: number; retrySchedul
     }
 
     return error(404, `Unrecognized request URL (${req.method}: ${url.pathname}).`);
-  };
+  }
 
   return { handle, admin };
 }

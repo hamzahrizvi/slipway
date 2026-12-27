@@ -19,7 +19,7 @@ events whose webhook never arrived.
 | `src/core` | shared | Types, clock, small helpers |
 | `src/db` | product | Postgres start-up for dev and tests, migrations runner, tenant-scoped transactions |
 | `src/queue` | product | Job table access: enqueue (coalescing), claim, complete, fail with backoff, lease reaper |
-| `src/providers` | product | Stripe and HubSpot clients over a `Transport`, webhook signature checks, error classification |
+| `src/providers` | product | Stripe and HubSpot clients over a `Transport`, the `Transport` over the network (`fetchTransport`; nothing uses it yet), webhook signature checks, error classification |
 | `src/mapping` | product | Apply and validate a `MappingDoc`; `reconcile`, the two-way write rule |
 | `src/diagnosis` | product | `diagnose(evidence)`: coded rules from evidence to findings |
 | `src/sync` | product | Receiver, job handlers, sweep, connection health (built after the above) |
@@ -53,7 +53,7 @@ every start gives `slipway_app` that password and leaves `slipway_lab` without o
 | `tenants` | One per customer | `id`, `name`, `created_at`, `expires_at` (set on sandbox tenants only, in the insert that makes one), `live_at` (null until go-live passes) |
 | `connections` | One per tenant and provider | `status` (`active`, `paused_auth`, `paused_outage`, `disconnected`), `not_before` (rate-limit pause), encrypted secrets, `webhook_secret_at` (when the signing secret on file was entered), `api_base_url` |
 | `mappings` | Versioned `MappingDoc` per tenant and flow | unique `(tenant_id, flow, version)`, `active` flag, `flow_paused` |
-| `inbox_events` | Every webhook received | unique `(tenant_id, provider, event_id)`; `disposition` (`accepted`, `duplicate`, `rejected`, `recovered`); raw body |
+| `inbox_events` | Every webhook received | unique `(tenant_id, provider, event_id)`; `disposition` (`accepted`, `duplicate`, `rejected`, `recovered`); raw body, of a rejected one only the event id it names |
 | `jobs` | The queue | `kind`, `object_key`, `state` (`ready`, `running`, `done`, `dead`), `run_at`, `attempts`, `locked_by`, `locked_at`, `last_error`, `diagnosed` (a dead job that has raised its incident); unique partial index on `(tenant_id, kind, object_key) where state = 'ready'` |
 | `links` | Stripe id to HubSpot id | unique `(tenant_id, stripe_type, stripe_id)`; `synced_hash`, `synced_at` |
 | `attempts` | Every outbound call | the `Attempt` type plus `tenant_id`, `job_id` |
@@ -108,7 +108,12 @@ expired", whether it failed or read a customer with no rows left. When a server 
 ## Rejected webhooks
 
 Anyone can post to the webhook address, so a request with a signature that does not match proves nothing by itself. It is
-stored, answered `400`, and raises no incident.
+answered `400` and raises no incident.
+
+- **What is kept** of a rejected request, whatever it was rejected for: when it came, why it was rejected, and the event id
+  it names, if that is 1 to 255 letters, digits and underscores. Nothing else, so its size does not count.
+- **For how long:** one day. Then the tick of the worker that serves the customer deletes it, the ones stored whole by an
+  earlier version included. Accepted and recovered events stay.
 
 - **A wrong signing secret** is an event that is in Stripe's own log, was in a request we rejected for its signature, and
   never got in. Only Stripe knows its event ids, so a stranger cannot make this up. The sweep finds it, once the event is
