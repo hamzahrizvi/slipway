@@ -24,6 +24,7 @@ events whose webhook never arrived.
 | `src/diagnosis` | product | `diagnose(evidence)`: coded rules from evidence to findings |
 | `src/sync` | product | Receiver, job handlers, sweep, connection health (built after the above) |
 | `src/golive` | product | The eight go-live gates, checked by code, and the three hand-over documents |
+| `src/history` | product | The import of what Stripe had before the customer connected. Nothing starts or runs it yet |
 | `src/api` | product | Fastify routes (built after the above) |
 | `src/demo` | demo | The loop that runs every visitor's world, and the clean-up of the last server's visitors |
 | `src/sim` | lab | Simulated Stripe and HubSpot |
@@ -59,6 +60,7 @@ every start gives `slipway_app` that password and leaves `slipway_lab` without o
 | `attempts` | Every outbound call, except the regular look at HubSpot's list of fields (see Two-way rules) | the `Attempt` type plus `tenant_id`, `job_id` |
 | `incidents` | Open and past findings | `cause`, `side`, `provider`, `state` (`open`, `recovering`, `resolved`), `detected_at`, `resolved_at`, `summary`, `fix` |
 | `gate_results` | Go-live checklist | `gate`, `passed`, `evidence jsonb`, `checked_at` |
+| `imports` | The history import, one per customer | `state` (`running`, `stopped`, `finished`), `customers_done`, `payments_done`, and its place: `phase` and `page` (see History import) |
 | `audit_log` | Who did what | append-only: a trigger refuses `UPDATE` and `DELETE` |
 | `lab.fault_log` | The answer key | readable by `slipway_lab` only |
 
@@ -224,6 +226,30 @@ HubSpot allows one contact per email; Stripe allows any number of customers with
   changed, and payments, the newest 100. They are there to name records (see Replay): no job is queued for them, they
   are no evidence, and they do not count as the last event received. Stripe's log goes back 30 days. They are stored
   without an event id, so a webhook of one of them that Stripe delivers late is accepted and synced, not taken for a repeat.
+
+## History import
+
+`createHistoryImport(deps)` in `src/history/import.ts` brings in the customers and then the payments that Stripe has. `start`
+and `stop` set its state; `step` queues the next page when it is time for one, and has to be called again and again. No page,
+web call or loop does that yet.
+
+- **What it does itself** is list Stripe's records, newest first, and queue the ones without a link. The ordinary jobs bring
+  them over, so everything under Sync rules holds. A record that has its link is not written again, except a payment from
+  the go-live test run: a test run that broke off can have left its deal without a contact. Only a live customer's import
+  starts.
+- **One page at a time:** the next page waits until no job of the customer waits or runs, whatever brought it, and no
+  connection is on hold. So a payment that comes in goes to HubSpot before the next page is queued. A page is saved in the
+  transaction that queues it, so a stop anywhere loses nothing, and all the import knows is in its row.
+- **Size of a page:** as many records as fit when each takes 20 calls to HubSpot and the customer makes no more than 80 in ten
+  seconds, everything else it does counted. That is four at most. The other 20 calls stay free for what comes in meanwhile.
+- **Two customers with one email** never share a page, so the newest one's details stand on the contact, also after a stop.
+- **Done** counts records that are in HubSpot, page by page: the page in the queue is not in it yet, and
+  neither is a record that never got in, or a payment that did not succeed. Records that came in since the connection are,
+  if they are in Stripe's list when the import gets there.
+- **A customer deleted in Stripe while it marks the place:** the one before it in the page does, and with none left the import
+  begins at the top and counts again, without writing anything twice.
+- **Stripe refuses the list:** it tries again after a pause that grows. After three failures in a row, or a refused key, the
+  connection is paused as for any job, and the import goes on when it is active again.
 
 ## Replay
 

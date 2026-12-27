@@ -21,6 +21,7 @@ const seeds: Record<string, (s: Sql, t: string, n: number) => PromiseLike<unknow
   attempts: (s, t) => s`insert into attempts (tenant_id, provider, route, latency_ms, at) values (${t}, 'stripe', 'GET /v1/customers', 5, ${at})`,
   incidents: (s, t) => s`insert into incidents (tenant_id, cause, side, detected_at, summary, fix) values (${t}, 'invented cause', 'platform', ${at}, 'invented', 'invented')`,
   gate_results: (s, t) => s`insert into gate_results (tenant_id, gate, passed, checked_at) values (${t}, 'invented_gate', true, ${at})`,
+  imports: (s, t) => s`insert into imports (tenant_id, state) values (${t}, 'running')`,
   audit_log: (s, t) => s`insert into audit_log (tenant_id, actor, action, at) values (${t}, 'tester', 'created', ${at})`,
 };
 // One ordinary column of each table set to a constant: no unique key, nothing that reads the row.
@@ -34,6 +35,7 @@ const edits: Record<string, string> = {
   attempts: `route = 'changed'`,
   incidents: `summary = 'changed'`,
   gate_results: `gate = 'changed'`,
+  imports: `customers_done = 7`,
   audit_log: `actor = 'changed'`,
 };
 const ownerColumn = (table: string) => (table === 'tenants' ? 'id' : 'tenant_id');
