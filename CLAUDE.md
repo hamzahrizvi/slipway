@@ -1,7 +1,7 @@
 # Slipway: working rules
 
 Slipway connects a company's Stripe to its HubSpot, takes it through a go-live checklist, and recovers from
-faults without losing or duplicating a record. `PLAN.md` is the plan, `SPEC.md` the technical contract.
+faults without losing or duplicating a record. `ROADMAP.md` is the plan, `SPEC.md` the technical contract.
 
 ## Code rules
 
@@ -28,4 +28,4 @@ faults without losing or duplicating a record. `PLAN.md` is the plan, `SPEC.md` 
 
 ## Git
 
-- Commit finished, checked work. Never push, tag or publish unless asked.
+- Commit finished, checked work. Never push, tag or publish: that happens outside this folder, after the merge.

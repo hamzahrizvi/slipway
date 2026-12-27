@@ -5,7 +5,9 @@ Written by the web module so the server (`src/api`) can be built to it. The Type
 
 All paths are under `/api`. Bodies and responses are JSON. Times are ISO 8601 strings. Money amounts are in
 the smallest currency unit. A failed call answers with a non-2xx status and `{ "error": "one plain sentence" }`,
-which the UI shows as written.
+which the UI shows as written. A refused change (a `POST`, `PATCH` or `DELETE` the page made) keeps its message in
+view until the next change succeeds or the visitor closes it; a reload of the page's data does not clear it. A
+`POST /api/lab/payments` above 100,000,000 (1000000.00 EUR) is refused with a sentence that names that largest amount.
 
 ## Endpoints
 
