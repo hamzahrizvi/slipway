@@ -161,6 +161,12 @@ HubSpot allows one contact per email; Stripe allows any number of customers with
   queued to bring the email over. So a fault that turns the order around changes nothing in the end. A contact that is no
   longer in HubSpot is passed over: with none left to share, the new customer gets its own. Two spellings of one email
   (`Pat@` and `pat@`) are not matched here, and can still end as the incident below.
+- A contact that carries a customer's Stripe id is that customer's own, also when Slipway never noted it: HubSpot stored it
+  and the answer was lost, or the worker stopped. HubSpot is asked for it by that id (a read, because the search lags)
+  where the difference counts: before a customer without a contact of its own on file shares another one's, before a new
+  customer takes an email that such a customer has in Stripe too (ten of them at most), and when such a customer is
+  deleted, so that its contact is marked. A deleted customer that never reached HubSpot gets no contact and raises no
+  incident.
 - When a customer that has its own contact changes to an email another contact has, only a person can say whether the
   two are one. Everything but the email is synced and an `EMAIL_CONFLICT` incident stays open until it is settled.
 

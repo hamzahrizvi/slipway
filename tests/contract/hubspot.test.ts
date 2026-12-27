@@ -59,6 +59,15 @@ describe('hubspot client against the simulated HubSpot: every method', () => {
     expect((await providerError(client.get('contacts', '999999', ['email']))).errorClass).toBe('not_found');
   });
 
+  it('get finds an object by a unique property of ours, and refuses one that is not unique', async () => {
+    const { client } = setup();
+    await client.createProperty('contacts', { name: 'shop_id', label: 'Shop', type: 'string', fieldType: 'text', groupName: 'contactinformation', hasUniqueValue: true });
+    const { id } = await client.upsert('contacts', 'shop_id', 'shop/1 a', { firstname: 'One' });
+    expect(await client.get('contacts', 'shop/1 a', ['firstname'], 'shop_id')).toMatchObject({ id, properties: { firstname: 'One' } });
+    expect((await providerError(client.get('contacts', id, ['firstname'], 'shop_id'))).errorClass).toBe('not_found');
+    expect((await providerError(client.get('contacts', 'One', ['firstname'], 'firstname'))).errorClass).toBe('validation');
+  });
+
   it('upsert twice leaves one object', async () => {
     const { sim, client, attempts } = setup();
     const first = await client.upsert('contacts', 'email', 'ada@quillfern.test', { email: 'ada@quillfern.test', firstname: 'Ada' });
@@ -172,6 +181,8 @@ describe('hubspot client against the simulated HubSpot: how failures surface', (
     sim.admin.archiveProperty('deals', PI_PROP.name);
     const e = await providerError(client.upsert('deals', PI_PROP.name, 'pi_1', { dealname: 'Order 1' }));
     expect(e).toMatchObject({ status: 400, errorClass: 'validation', code: 'PROPERTY_DOESNT_EXIST', detail: { property: PI_PROP.name } });
+    const onGet = await providerError(client.get('deals', 'pi_1', ['dealname'], PI_PROP.name));
+    expect(onGet).toMatchObject({ status: 400, errorClass: 'validation', code: 'PROPERTY_DOESNT_EXIST', detail: { property: PI_PROP.name } });
   });
 
   it('an email conflict is conflict with the existing id', async () => {
