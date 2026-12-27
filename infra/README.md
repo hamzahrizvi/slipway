@@ -1,9 +1,13 @@
 # Slipway hosting (Terraform, AWS eu-west-2)
 
-> **Checked, not applied yet.** `terraform validate` accepts these files, `terraform test` passes on a make-believe
-> AWS, and the workflows and the Dockerfile pass a checker. None of it has met a real AWS account: no real
-> `terraform plan` or apply, and no run of the deploy workflow. Expect to fix things on the first run. The
-> likeliest places are listed under "Check first" at the bottom.
+> **Written and validated, not running.** The demo is meant for Render and Neon, on free plans:
+> [render-and-neon.md](render-and-neon.md). Nothing starts a deploy to AWS by itself: `deploy.yml` runs only when a
+> person starts it, and applies nothing until a person has approved the plan.
+>
+> `terraform validate` accepts these files, `terraform test` passes on a make-believe AWS, and the workflows and the
+> Dockerfile pass a checker. None of it has met a real AWS account: no real `terraform plan` or apply, and no run of the
+> deploy workflow. Expect to fix things on the first run. The likeliest places are listed under "Check first" at the
+> bottom.
 
 ## What gets built
 
@@ -26,6 +30,7 @@ only from the task.
 | `outputs.tf` | The public address and the values GitHub needs |
 | `hosting.tftest.hcl` | `terraform test`: what the hosting must do, checked without an account |
 | `.terraform.lock.hcl` | The exact provider versions, for Windows and for the Linux runner |
+| `render-and-neon.md`, `../render.yaml` | Not AWS: how the demo goes online on Render and Neon, and its settings there |
 | `.gitignore` | Keeps `terraform.tfvars` and saved plans out of git |
 | `../Dockerfile`, `../.dockerignore` | The image: `node:24-slim`, `npm ci`, `vite build`, runs `node src/main.ts` as user `node` |
 | `../.github/workflows/ci.yml` | Every push to main and pull request: type-check, tests against a Postgres container, web build, the checks of the hosting files, and the image built, started and visited. A version tag also makes a release |
@@ -175,12 +180,12 @@ Things most likely to need a fix on the first real run:
 3. API Gateway reaching the task through Cloud Map SRV records: confirm with a request to `api_url` after
    the first deploy.
 4. The visitor's address: the gateway puts it in the header `X-Visitor-Address`, and the server counts the limit
-   on changes by it (`TRUST_PROXY=1`). Confirm it from two networks: reach the limit on one (31 changes in ten
+   on changes by it (`VISITOR_ADDRESS_HEADER`). Confirm it from two networks: reach the limit on one (31 changes in ten
    seconds) and see that the other still gets through.
 5. `db_engine_version` defaults to 18, while developer machines and CI run Postgres 19. See what RDS offers
    with `aws rds describe-db-engine-versions --engine postgres --query "DBEngineVersions[].EngineVersion"`
    and match them if you can.
 6. The image keeps dev dependencies (see the comment in the Dockerfile), and there is no container health
-   check, because the server has no agreed health route yet.
+   check. Render uses the first page, `/`, which does not touch the database.
 7. Workflow actions are pinned to major versions (`@v4`). Pin them to commit SHAs before the first deploy.
 8. The web app is served by the same task. The plan mentions S3 and CloudFront for it; that is not built.

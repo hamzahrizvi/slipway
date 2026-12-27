@@ -31,7 +31,7 @@ events whose webhook never arrived.
 | `src/lab` | lab | One simulated customer (`createWorld`), its clock, its history, the oracle, throwaway databases |
 | `src/score` | lab | The score: seeded worlds of random work and faults, judged on records and causes; random stories, judged on records |
 | `web` | UI | React app |
-| `infra`, `.github` | ops | Terraform, Dockerfile, CI |
+| `infra`, `.github`, `render.yaml` | ops | Hosting: Render and Neon, Terraform for AWS (not running), CI |
 
 Product code never imports lab code and never reads the `lab` database schema.
 
@@ -45,7 +45,7 @@ policy `tenant_id = current_setting('app.tenant_id', true)::uuid`, with a second
 context (`current_setting('app.system', true) = 'on'`) see all rows. Row-level security does not narrow
 a worker down to its customers; the claim does (see Queue rules).
 
-Migration 001 gives both roles a fixed password for developer machines. Online `APP_DB_PASSWORD` is set, made by Terraform:
+Migration 001 gives both roles a fixed password for developer machines. Online `APP_DB_PASSWORD` is set, made by Render:
 every start gives `slipway_app` that password and leaves `slipway_lab` without one, so neither fixed password works there.
 
 | Table | Purpose | Key points |
@@ -287,6 +287,22 @@ TLS adds to the bytes:
 | Checks: credentials, permissions, required fields, mapping | 36, 48, 36, 84 |
 | Checks: dry run, test run, sign-off, live | 256, 950, 25, 135 |
 | One payment | 6 for the request and 68 to bring it to HubSpot |
+
+## Hosting
+
+Not online yet. `render.yaml` holds the settings: one web service on Render's free plan in Frankfurt, which runs the image
+that `ci.yml` keeps of each commit on `main` whose checks passed, so nothing is built there. The database is on Neon's free
+plan. `infra/render-and-neon.md` says how to put it online, take it down and put it back.
+
+- **Sign-in:** the server gets one address, Neon's direct one with the owner role. It uses that role for the migrations and
+  `slipway_app`'s password at start, signs it out, and works as `slipway_app` only.
+- **Health check:** `/`, the first page, a file. It asks the database nothing, so the database can sleep.
+- **The limit on changes** (30 in ten seconds) counts by the address in the header that `VISITOR_ADDRESS_HEADER` names,
+  which the gateway before the server must overwrite: `cf-connecting-ip` on Render, `x-visitor-address` on AWS. When it is
+  not one plain address, the connection's own counts, which is the gateway's, so such visitors share one limit.
+- **An update** starts the new server beside the old one. The new one deletes the old one's visitors, so for some seconds
+  their changes stay `Pending`; once Render sends them to the new server, the page says that the demo has ended and starts another.
+- **AWS:** the Terraform files in `infra` are written and validated, and not running. Only a person can start `deploy.yml`.
 
 ## The score
 

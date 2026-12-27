@@ -42,8 +42,8 @@ run "hosting" {
   }
 
   assert {
-    condition     = contains(jsondecode(aws_ecs_task_definition.app.container_definitions)[0].environment, { name = "TRUST_PROXY", value = "1" })
-    error_message = "The service must know that it stands behind a gateway."
+    condition     = contains(jsondecode(aws_ecs_task_definition.app.container_definitions)[0].environment, { name = "VISITOR_ADDRESS_HEADER", value = "x-visitor-address" })
+    error_message = "The service must know in which header the gateway gives the visitor's address."
   }
 
   # "overwrite", never "append": a visitor who sends the header must not choose the address they are counted under.
