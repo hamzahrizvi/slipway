@@ -40,6 +40,9 @@ What was found out while building `src/db` and `src/queue`, so nobody has to fin
 - `fail` takes a `rand` for the jitter; pass a seeded one in scored runs. The default is `Math.random`.
 - Test databases: a template is migrated once per migration-file hash, then copied per test file. Databases
   left by a killed test run (`slipway_test_*`) are not cleaned up; stop the server and delete `.pgdata`.
+- The online set-up test (`tests/db/hosted.test.ts`) needs a cluster of its own. `initdb` takes 7 to 12 seconds on a
+  quiet PC and up to 108 beside two full test runs; copying a finished cluster takes 1.5 and 4 to 9. So
+  `tests/helpers/empty-cluster.ts` makes one before the first run of a checkout and keeps it in `node_modules/.cache`.
 - Measured on this PC with the claim lock removed: 8 workers claiming 8 different kinds of job for one object
   ran 1, 1, 1, 3, 6, 4, 8, 4, 7, 8 of them at once over ten rounds. `FOR UPDATE SKIP LOCKED` alone stops two
   workers taking the same job; it does not stop two jobs for the same object. The test repeats the round 8 times.

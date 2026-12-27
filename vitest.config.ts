@@ -13,7 +13,7 @@ export default defineConfig({
   test: {
     maxWorkers,
     projects: [
-      { test: { ...shared, name: 'code', include: ['tests/**/*.test.ts'], exclude: ['tests/browser/**'], sequence: { groupOrder: 0 } } },
+      { test: { ...shared, name: 'code', include: ['tests/**/*.test.ts'], exclude: ['tests/browser/**'], globalSetup: 'tests/helpers/empty-cluster.ts', sequence: { groupOrder: 0 } } },
       // Alone, after the others: beside them the walk takes three times as long and passes its one-minute limit.
       { test: { ...shared, name: 'browser', include: ['tests/browser/**/*.test.ts'], sequence: { groupOrder: 1 } } },
     ],

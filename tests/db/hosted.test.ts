@@ -10,6 +10,7 @@ import path from 'node:path';
 import EmbeddedPostgres from 'embedded-postgres';
 import postgres from 'postgres';
 import { expect, onTestFinished, test } from 'vitest';
+import { copyEmptyCluster } from '../helpers/empty-cluster.ts';
 
 const ROOT = path.resolve(import.meta.dirname, '../..');
 
@@ -27,7 +28,7 @@ test('set up online, the product signs in with its own password and those of the
   const port = await freePort();
   // As on RDS: the admin is not a superuser, it may only make databases and roles.
   const cluster = new EmbeddedPostgres({ databaseDir: path.join(databaseDir, 'data'), port, user: 'postgres', password: 'postgres', persistent: true, onLog: () => {}, onError: () => {} });
-  await cluster.initialise();
+  copyEmptyCluster(path.join(databaseDir, 'data'));
   await cluster.start();
   onTestFinished(async () => { await cluster.stop(); rmSync(databaseDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); });
   const root = postgres(`postgres://postgres:postgres@127.0.0.1:${port}/postgres`, { max: 1 });
