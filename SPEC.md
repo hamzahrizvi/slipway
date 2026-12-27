@@ -25,6 +25,7 @@ events whose webhook never arrived.
 | `src/sync` | product | Receiver, job handlers, sweep, connection health (built after the above) |
 | `src/golive` | product | The eight go-live gates, checked by code, and the three hand-over documents |
 | `src/api` | product | Fastify routes (built after the above) |
+| `src/demo` | demo | The loop that runs every visitor's world, and the clean-up of the last server's visitors |
 | `src/sim` | lab | Simulated Stripe and HubSpot |
 | `src/faults` | lab | Fault layer and the answer key |
 | `src/lab` | lab | One simulated customer (`createWorld`), its clock, its history, the oracle, throwaway databases |
@@ -212,11 +213,63 @@ HubSpot allows one contact per email; Stripe allows any number of customers with
 - Replaying queues those records again. Each job reads the record from Stripe as it is now and writes to the same HubSpot
   record, so a replay is safe at any time, before the cause is fixed included.
 
+## The demo server
+
+It runs on a free plan (512 MB, a tenth of a processor, a database that must not be talked to for nothing), so
+`src/demo/loop.ts` asks the database only when there can be something to do:
+
+- **After a change or a job**, for 20 seconds: the queue on every beat of 250 ms, as nearly everything that waits for a
+  time of its own is due by then. A tick and a look at the queue every five seconds find the rest: a lease that ends, a job that
+  waits a minute for a removed field. A sweep goes with the tick until one has seen the newest event in the simulated Stripe.
+- **At rest**, two minutes after the last change or job, or **away**, a minute after the visitor's last request: one tick and
+  one look at the queue every 30 seconds. What comes due meanwhile goes out within a minute, and at once when the
+  visitor comes back or changes anything.
+- **Away, and jobs were tried that will get in**: one look at the queue every five seconds until none has run for 20 seconds,
+  because the rest wait for a retry or for an outage's test call.
+- **Away with a fault on that no job gets past** (expired login, rate limit, outage, field removed), one job at most in
+  each round: nobody but the visitor ends a fault, so the same jobs fail again, for as long as an hour.
+  With a removed field a customer's job that came back late takes its turn among the payments that fail.
+- `GET /api/lab` answers from memory until the loop or a change has done something.
+- **Without visitors** there is no transaction at all.
+
+So a visitor who left costs at most 30 transactions a minute, with one exception: records that were still waiting and can
+arrive. They do not wait for a cheaper moment, and a minute in which they arrive costs more, about 14 transactions for a
+payment. It ends when the last one is in; after that it is under 30 again. Two ways to it are known: leaving within a
+minute of putting a removed field back, and leaving with `timeout_after_success` on, where every write fails once first and
+three failures in a row pause HubSpot for 15 seconds. Counted from the visitor's last request:
+
+| Left with | Last record in HubSpot | Before the loop rested | Busiest minute, transactions |
+|---|---|---|---|
+| Timeouts on, 3 new customers with a payment each | 110 s | 85 s | 175 |
+| The same with 12 | 305 s | 275 s | 550 |
+| Timeouts on, 12 payments of a known customer | 150 s | 125 s | 323 |
+| A removed field just put back, 12 payments | 90 s | 65 s | 166 |
+
+At most 30 visitors at once (`MAX_SANDBOXES`); each keeps the place for its hour.
+
+Measured on a development PC on 27 December 2026, with the invented company's 11 customers and 8 payments, and without what
+TLS adds to the bytes:
+
+| One visitor's hour | Transactions | MB sent out by the database | Such hours in 5 GB |
+|---|---|---|---|
+| Goes live, ten minutes on Break it with a fault, a customer and a payment in each, then leaves | 3,900 | 0.95 | about 5,200 |
+| The same for twenty minutes, and the page stays open for the whole hour | 7,100 | 2.5 | about 2,000 |
+
+| Asked for | Round trips to the database |
+|---|---|
+| Refresh of Connections / Go-live / Incidents / Score | 6 / 8 / 4 / 0 |
+| Refresh of Break it | 6 when something happened since the last one, otherwise 0 |
+| A new visitor's customer | 36 |
+| Checks: credentials, permissions, required fields, mapping | 36, 48, 36, 84 |
+| Checks: dry run, test run, sign-off, live | 256, 932, 25, 135 |
+| One payment | 6 for the request and 68 to bring it to HubSpot |
+
 ## The score
 
-`npm run score -- --faults 50 --seed 7` plays seeded worlds, five faults each, one at a time, at the demo server's
-rhythm (a sweep and a tick every five seconds). After each fault everything must settle, every record must match, and
-the product must have named the right cause, side and provider with no incident of another cause. `--world <seed>`
+`npm run score -- --faults 50 --seed 7` plays seeded worlds, five faults each, one at a time, at the rhythm the
+demo server has while something is going on (a sweep and a tick every five seconds). After each fault everything must
+settle, every record must match, and the product must have named the right cause, side and provider with no incident of
+another cause. `--world <seed>`
 plays one world again. `npm run score:nightly` injects 500 and records the run in `score/history`.
 
 What it does not cover: two faults at once on one customer (the stories do), values cleared in Stripe, and an email changed
