@@ -1,0 +1,76 @@
+{
+  "id": "2026-12-26T23-01-32-576Z-882279200",
+  "startedAt": "2026-12-26T23:01:32.576Z",
+  "seed": 882279200,
+  "status": "passed",
+  "faultsInjected": 500,
+  "recordsLost": 0,
+  "recordsDuplicated": 0,
+  "causesCorrect": 500,
+  "causesTotal": 500,
+  "note": null,
+  "recordsMismatched": 0,
+  "byFault": {
+    "duplicate_webhook": {
+      "injected": 54,
+      "correct": 54,
+      "medianDetectMs": null,
+      "medianRecoverMs": null
+    },
+    "out_of_order": {
+      "injected": 49,
+      "correct": 49,
+      "medianDetectMs": null,
+      "medianRecoverMs": null
+    },
+    "dropped_webhook": {
+      "injected": 52,
+      "correct": 52,
+      "medianDetectMs": 32000,
+      "medianRecoverMs": 10000
+    },
+    "bad_signature": {
+      "injected": 45,
+      "correct": 45,
+      "medianDetectMs": 32000,
+      "medianRecoverMs": 30000
+    },
+    "auth_expired": {
+      "injected": 44,
+      "correct": 44,
+      "medianDetectMs": 3000,
+      "medianRecoverMs": 0
+    },
+    "rate_limit": {
+      "injected": 54,
+      "correct": 54,
+      "medianDetectMs": 4000,
+      "medianRecoverMs": 5000
+    },
+    "provider_down": {
+      "injected": 48,
+      "correct": 48,
+      "medianDetectMs": 4000,
+      "medianRecoverMs": 10000
+    },
+    "timeout_after_success": {
+      "injected": 47,
+      "correct": 47,
+      "medianDetectMs": 5000,
+      "medianRecoverMs": 10000
+    },
+    "schema_drift": {
+      "injected": 51,
+      "correct": 51,
+      "medianDetectMs": 4000,
+      "medianRecoverMs": 40000
+    },
+    "worker_crash": {
+      "injected": 56,
+      "correct": 56,
+      "medianDetectMs": 63000,
+      "medianRecoverMs": 68000
+    }
+  },
+  "failures": []
+}

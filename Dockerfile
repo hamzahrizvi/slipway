@@ -1,5 +1,4 @@
-# Checked (tests/infra, and "docker build --check" in ci.yml) but not built yet: the owner's PC has no Docker.
-# The image is built in GitHub Actions (deploy.yml).
+# Built, started and visited on every push to main (job "image" in ci.yml).
 FROM node:24-slim
 
 WORKDIR /app
