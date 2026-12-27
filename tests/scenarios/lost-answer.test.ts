@@ -152,3 +152,26 @@ it('a customer deleted before it ever reached HubSpot gets no contact and raises
   expect(await db.admin`select 1 from jobs where state <> 'done'`).toHaveLength(0);
   expect(await db.admin`select 1 from incidents`).toHaveLength(0);
 }, 60_000);
+
+it('the same while our property is missing in HubSpot: its job is held like the others, not given up', async () => {
+  const clock = createManualClock();
+  const w = await createWorld({ sql: db.sql, clock, seed: 34 });
+  const property = w.hubspot.admin.snapshot().properties.contacts.find((p) => p.name === 'stripe_customer_id')!;
+  w.hubspot.admin.archiveProperty('contacts', property.name);
+  const gone = w.stripe.admin.createCustomer({ name: 'Pat Gone', email: OLD });
+  w.stripe.admin.deleteCustomer(gone.id);
+  const live = w.stripe.admin.createCustomer({ name: 'Pat Live', email: NEW });
+  for (const until = clock.now().getTime() + 5 * 60_000; clock.now().getTime() < until;) if (!(await w.step())) clock.advance(1_000);
+  await w.engine.tick();
+  expect(await db.admin`select 1 from jobs where state = 'dead'`).toHaveLength(0);
+  expect((await incidents()).map((i) => i.cause)).toEqual(['SCHEMA_DRIFT']);
+
+  await w.hubspot.handle({
+    method: 'POST', url: 'https://api.hubapi.com/crm/v3/properties/contacts',
+    headers: { authorization: `Bearer ${w.hubspot.admin.issueToken()}` }, body: JSON.stringify(property),
+  }, { timeoutMs: 1_000 });
+  await w.settle();
+  expect(contacts(w).map((c) => c.properties)).toMatchObject([{ stripe_customer_id: live.id, email: NEW }]);
+  expect(await db.admin`select 1 from jobs where state <> 'done'`).toHaveLength(0);
+  expect([...await db.admin`select cause, state from incidents`]).toEqual([{ cause: 'SCHEMA_DRIFT', state: 'resolved' }]);
+}, 60_000);

@@ -181,6 +181,8 @@ describe('hubspot client against the simulated HubSpot: how failures surface', (
     sim.admin.archiveProperty('deals', PI_PROP.name);
     const e = await providerError(client.upsert('deals', PI_PROP.name, 'pi_1', { dealname: 'Order 1' }));
     expect(e).toMatchObject({ status: 400, errorClass: 'validation', code: 'PROPERTY_DOESNT_EXIST', detail: { property: PI_PROP.name } });
+    const onGet = await providerError(client.get('deals', 'pi_1', ['dealname'], PI_PROP.name));
+    expect(onGet).toMatchObject({ status: 400, errorClass: 'validation', code: 'PROPERTY_DOESNT_EXIST', detail: { property: PI_PROP.name } });
   });
 
   it('an email conflict is conflict with the existing id', async () => {
