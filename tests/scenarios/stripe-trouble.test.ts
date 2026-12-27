@@ -64,7 +64,8 @@ async function demo({ seeds = [60], here = false, live = true } = {}) {
     w.faults.breakStripe(null);
     if (how === 'key_refused') await w.engine.reconnect(w.tenantId, 'stripe', { token: w.stripe.admin.apiKey() });
   };
-  return { clock, w, worlds, pass, asked, add, pay, incidents, jobs, answerAgain };
+  const status = async () => (await db.admin`select status from connections where tenant_id = ${w.tenantId} and provider = 'stripe'`)[0]!.status;
+  return { clock, w, worlds, pass, asked, add, pay, incidents, jobs, answerAgain, status };
 }
 
 for (const how of EACH) {
@@ -78,6 +79,8 @@ for (const how of EACH) {
     d.w.faults.breakStripe(how);
     const open = { ...TROUBLE[how], provider: 'stripe', state: 'open' };
     expect(await d.pass(3 * MINUTE, async () => (await d.incidents()).length > 0)).toBeLessThanOrEqual(2 * MINUTE);
+    // Nothing is held and no test call is made, so the advice speaks of neither.
+    expect((await db.admin`select fix from incidents`)[0]!.fix).not.toMatch(/\b(jobs?|held|probe|test call)\b/);
     for (let i = 0; i < 20; i++) { // looked at often: closing and opening again would show
       expect(await d.incidents()).toEqual([{ ...open, affected: [] }]);
       await d.pass(15_000);
@@ -166,6 +169,77 @@ it('while the key is refused Stripe is not asked again, until a new key is enter
   expect(checkWorld(d.w)).toEqual(CLEAN);
   expect(await d.incidents()).toMatchObject([{ cause: 'AUTH_EXPIRED', state: 'resolved' }, { cause: 'MISSED_WEBHOOK', state: 'resolved', affected: [a] }]);
 }, 120_000);
+
+/** Stripe fails like this with a change waiting, until the jobs have paused the connection for an outage. */
+async function pausedForOutage(how: StripeTrouble) {
+  const d = await demo();
+  await d.pass(3 * MINUTE);
+  d.w.faults.breakStripe(how);
+  const waiting = d.add();
+  await d.pass(2 * MINUTE);
+  expect(await d.status()).toBe('paused_outage');
+  expect(await d.incidents()).toMatchObject([{ cause: 'PROVIDER_OUTAGE', state: 'open' }]);
+  return { ...d, waiting };
+}
+
+for (const first of ['sweep', 'test call'] as const) {
+  it.each(['server_errors', 'timeouts'] as const)(`a key refused while the connection is paused for an outage (%s), told by the ${first}: it waits for a new key and Stripe is not asked again`, async (how) => {
+    const d = await pausedForOutage(how);
+    d.w.faults.breakStripe('key_refused');
+    const calls = d.asked.length;
+    if (first === 'sweep') await d.w.engine.sweep(d.w.tenantId);
+    else {
+      d.clock.advance(15_000);
+      await d.w.engine.runOnce('test');
+    }
+    expect(d.asked.slice(calls).map((r) => new URL(r.url).pathname)).toEqual([first === 'sweep' ? '/v1/events' : '/v1/account']);
+    expect(await d.status()).toBe('paused_auth');
+    const later = d.add();
+    await d.pass(20 * MINUTE);
+    expect(d.asked).toHaveLength(calls + 1);
+    expect(await d.status()).toBe('paused_auth');
+    expect(await d.incidents()).toMatchObject([
+      { cause: 'PROVIDER_OUTAGE', state: 'resolved' }, { cause: 'AUTH_EXPIRED', state: 'open', affected: [d.waiting, later].toSorted() },
+    ]);
+
+    await d.answerAgain('key_refused');
+    await d.pass(3 * MINUTE);
+    expect(checkWorld(d.w)).toEqual(CLEAN);
+    expect((await d.incidents()).map((i) => [i.cause, i.state])).toEqual([['PROVIDER_OUTAGE', 'resolved'], ['AUTH_EXPIRED', 'resolved']]);
+  }, 60_000);
+}
+
+it.each([
+  ['sweep', '/v1/events'], ['test call', '/v1/account'], ['job', '/v1/customers/'],
+])('a new key saved while a %s with the old one is under way works at once', async (who, path) => {
+  const d = who === 'test call' ? await pausedForOutage('server_errors') : await demo();
+  if (who !== 'test call') await d.pass(3 * MINUTE);
+  d.w.faults.breakStripe('key_refused');
+  const real = d.w.stripe.handle;
+  let refused = '';
+  d.w.stripe.handle = async (req, o) => {
+    const res = await real(req, o);
+    if (!refused) {
+      refused = new URL(req.url).pathname;
+      expect(res.status).toBe(401);
+      await d.answerAgain('key_refused'); // before the refusal is back
+    }
+    return res;
+  };
+  if (who === 'job') d.add();
+  if (who === 'test call') d.clock.advance(15_000);
+  if (who === 'sweep') await d.w.engine.sweep(d.w.tenantId);
+  else await d.w.step();
+  expect(refused).toContain(path);
+  expect(await d.status()).not.toBe('paused_auth');
+
+  d.add();
+  await d.pass(5_000);
+  expect(await d.status()).toBe('active');
+  expect(checkWorld(d.w)).toEqual(CLEAN);
+  await d.pass(3 * MINUTE);
+  expect((await d.incidents()).filter((i) => i.state !== 'resolved')).toEqual([]);
+}, 60_000);
 
 it('a webhook rejected more than a day before the sweep can compare it is named as missed, and its record still arrives', async () => {
   const d = await demo({ here: true });

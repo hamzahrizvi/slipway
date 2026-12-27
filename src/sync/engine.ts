@@ -52,6 +52,9 @@ function unseal(key: Buffer, sealed: Buffer): Secrets {
   return JSON.parse(Buffer.concat([d.update(sealed.subarray(28)), d.final()]).toString('utf8')) as Secrets;
 }
 
+/** What the provider's API is called with. */
+const keyOf = (s: Secrets) => s.apiKey ?? s.token;
+
 async function secretsFor(deps: EngineDeps, tenantId: TenantId): Promise<Record<Provider, Secrets>> {
   const rows = await withTenant(deps.sql, tenantId, (tx) =>
     tx<{ provider: Provider; secrets_encrypted: Buffer }[]>`select provider, secrets_encrypted from connections`);
@@ -60,14 +63,26 @@ async function secretsFor(deps: EngineDeps, tenantId: TenantId): Promise<Record<
   return out;
 }
 
-/** `diagnosed` marks the calls as already accounted for: the go-live checks report their own failures. */
+/**
+ * Every call is recorded. A refused one pauses the connection until a new key is entered, also when it was paused for an
+ * outage, but only while the refused key is the one on file: a new one may have been saved with the call under way.
+ * `diagnosed` marks the calls as already accounted for: the go-live checks report their own failures, and pause nothing.
+ */
 export async function clientsFor(deps: EngineDeps, tenantId: TenantId, jobId: string | null, diagnosed = false): Promise<Clients> {
   const secrets = await secretsFor(deps, tenantId);
   const onAttempt = async (a: Attempt) => {
-    await withTenant(deps.sql, tenantId, (tx) => tx`
-      insert into attempts (tenant_id, job_id, provider, route, status, error_class, code, latency_ms, at, diagnosed)
-      values (${tenantId}, ${jobId}, ${a.provider}, ${a.route}, ${a.status}, ${a.errorClass}, ${a.code},
-        ${Math.round(a.latencyMs)}, ${a.at}, ${diagnosed})`);
+    await withTenant(deps.sql, tenantId, async (tx) => {
+      await tx`
+        insert into attempts (tenant_id, job_id, provider, route, status, error_class, code, latency_ms, at, diagnosed)
+        values (${tenantId}, ${jobId}, ${a.provider}, ${a.route}, ${a.status}, ${a.errorClass}, ${a.code},
+          ${Math.round(a.latencyMs)}, ${a.at}, ${diagnosed})`;
+      if (a.errorClass !== 'auth' || diagnosed) return;
+      const [conn] = await tx<{ secrets_encrypted: Buffer }[]>`
+        select secrets_encrypted from connections where provider = ${a.provider} for update`;
+      if (!conn || keyOf(unseal(deps.secretsKey, conn.secrets_encrypted)) !== keyOf(secrets[a.provider])) return;
+      await tx`
+        update connections set status = 'paused_auth' where provider = ${a.provider} and status in ('active', 'paused_outage')`;
+    });
   };
   return {
     stripe: createStripeClient({
@@ -517,10 +532,10 @@ export function createSyncEngine(deps: EngineDeps, tenants: TenantId[]): SyncEng
     });
 
   /** The next test call, unless one is already waiting or running: a provider has one. */
-  const probe = async (tx: Tx, tenantId: TenantId, provider: Provider, now: Date) => {
+  const probe = async (tx: Tx, tenantId: TenantId, provider: Provider, now: Date, runAt = new Date(now.getTime() + PROBE_EVERY_MS)) => {
     const open = await tx`
       select 1 from jobs where tenant_id = ${tenantId} and kind = 'probe' and object_key = ${provider} and state in ('ready', 'running')`;
-    if (!open.length) await enqueue(tx, { tenantId, kind: 'probe', objectKey: provider, runAt: new Date(now.getTime() + PROBE_EVERY_MS), bypassHold: true }, now);
+    if (!open.length) await enqueue(tx, { tenantId, kind: 'probe', objectKey: provider, runAt, bypassHold: true }, now);
   };
 
   /**
@@ -546,13 +561,12 @@ export function createSyncEngine(deps: EngineDeps, tenants: TenantId[]): SyncEng
 
   const sweepOf = (tenantId: TenantId) => `${tenantId}:sweep`;
 
-  /** What a refused login or a rate limit does to the connection. Resolves when its jobs may try again, or null for any other error. */
+  /**
+   * After a refused login or a rate limit: resolves when the jobs may try again, or null for any other error. A refused
+   * login has paused the connection already (clientsFor). Where it has not, there is a new key to try at once.
+   */
   async function hold(tenantId: TenantId, e: ProviderError, now: Date): Promise<Date | null> {
-    if (e.errorClass === 'auth') {
-      await withTenant(sql, tenantId, (tx) =>
-        tx`update connections set status = 'paused_auth' where provider = ${e.provider} and status = 'active'`);
-      return now;
-    }
+    if (e.errorClass === 'auth') return now;
     if (e.errorClass !== 'rate_limit') return null;
     const until = new Date(now.getTime() + (e.retryAfterMs ?? 10_000));
     await withTenant(sql, tenantId, (tx) => tx`update connections set not_before = ${until} where provider = ${e.provider}`);
@@ -564,10 +578,12 @@ export function createSyncEngine(deps: EngineDeps, tenants: TenantId[]): SyncEng
     const message = e instanceof Error ? e.message : String(e);
     if (job.kind === 'probe') {
       // Still down: look again later. A probe never dies, the circuit would stay open for ever.
+      // After a refused key the next one is due at once: it tries the key saved meanwhile, or ends without a call.
+      const refused = e instanceof ProviderError && e.errorClass === 'auth';
       // One transaction: a worker that stopped between the two would leave the connection paused with no test call.
       await withSystem(sql, async (tx) => {
         await completeIn(tx, job.id, workerId);
-        await probe(tx, job.tenantId, job.objectKey as Provider, now);
+        await probe(tx, job.tenantId, job.objectKey as Provider, now, refused ? now : undefined);
       });
       return;
     }
@@ -640,9 +656,14 @@ export function createSyncEngine(deps: EngineDeps, tenants: TenantId[]): SyncEng
         const c = await clientsFor(deps, job.tenantId, job.id);
         if (job.kind === 'probe') {
           const provider = job.objectKey as Provider;
-          await (provider === 'stripe' ? c.stripe.getAccount() : c.hubspot.getTokenInfo());
-          await withTenant(sql, job.tenantId, (tx) =>
-            tx`update connections set status = 'active' where provider = ${provider} and status = 'paused_outage'`);
+          // Planned for an outage. If the key was refused since, only a new one helps and there is nothing to ask.
+          const [down] = await withTenant(sql, job.tenantId, (tx) =>
+            tx`select 1 from connections where provider = ${provider} and status = 'paused_outage'`);
+          if (down) {
+            await (provider === 'stripe' ? c.stripe.getAccount() : c.hubspot.getTokenInfo());
+            await withTenant(sql, job.tenantId, (tx) =>
+              tx`update connections set status = 'active' where provider = ${provider} and status = 'paused_outage'`);
+          }
         } else if (job.kind === 'customer') await syncCustomer(c, job.tenantId, job.objectKey);
         else if (job.kind === 'payment') await syncPayment(c, job.tenantId, job.objectKey);
         else throw new Error(`unknown job kind ${job.kind}`);
@@ -809,6 +830,11 @@ export function createSyncEngine(deps: EngineDeps, tenants: TenantId[]): SyncEng
             where tenant_id = ${id} and state <> 'resolved' and cause in ('AUTH_EXPIRED', 'PROVIDER_OUTAGE', 'RATE_LIMITED')
               and exists (select 1 from connections c
                 where c.tenant_id = i.tenant_id and c.provider = i.provider and (c.status <> 'active' or c.not_before > ${now}))`;
+          // A refused key is an answer: the trouble before it is over, and what waits now waits for a new key.
+          await tx`
+            update incidents i set state = 'resolved', resolved_at = ${now}, actions = actions || 'Resolved: the provider answers again, but refuses our access.'::text
+            where tenant_id = ${id} and state <> 'resolved' and cause in ('PROVIDER_OUTAGE', 'RATE_LIMITED')
+              and exists (select 1 from connections c where c.tenant_id = i.tenant_id and c.provider = i.provider and c.status = 'paused_auth')`;
           // A given-up record's incident closes when a later job for it went through, however busy the queue is.
           await tx`
             update incidents i set state = 'resolved', resolved_at = ${now}, actions = actions || 'Resolved: the record went through.'::text

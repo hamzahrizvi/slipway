@@ -105,7 +105,9 @@ expired", whether it failed or read a customer with no rows left. When a server 
   other then shares it. Until one of these comes, the contact stays away: nothing tells Slipway that it was deleted. A
   customer deleted in Stripe gets no new one.
 - Contacts that were merged in HubSpot are not settled yet: Slipway does not follow a contact to the one it was merged into.
-- `auth` errors pause the connection and hold its jobs. `rate_limit` sets `not_before`. Repeated `server` or
+- `auth` errors pause the connection (`paused_auth`) and hold its jobs, also when it was paused for an outage: that pause
+  then becomes this one, its test calls stop, and its incident closes. Only when the refused key or token is still the one on
+  file, checked in the same transaction: one saved while a call with the old one was under way is tried at once. `rate_limit` sets `not_before`. Repeated `server` or
   `timeout` errors open the circuit (`paused_outage`) and a single probe job closes it: a failed probe is let go of and the next one planned in one transaction, and the
   tick plans one for any paused connection that has none waiting or running. A `validation` error
   naming a property pauses that flow only.
@@ -121,11 +123,12 @@ so what changed meanwhile arrives afterwards, once. The tick goes on as always: 
 
 | At Stripe | What the sweep does | Incident |
 |---|---|---|
-| The key is refused (401, 403) | pauses the connection (`paused_auth`) and does not call Stripe again until a new key is entered; a new signing secret is no new key. One call tells whether the new key works | `AUTH_EXPIRED`, after one refusal |
+| The key is refused (401, 403) | pauses the connection (`paused_auth`), also when jobs had paused it for an outage, and does not call Stripe again until a new key is entered; a new signing secret is no new key. One call tells whether the new key works | `AUTH_EXPIRED`, after one refusal |
 | Rate limit (429) | sets `not_before`, for the jobs too, and waits until then | `RATE_LIMITED`, after one |
 | Server errors, no connection, timeouts | goes on asking: it is its own test call, and pauses nothing | `PROVIDER_OUTAGE`, after three sweeps in a row, or when jobs opened the circuit |
 
 - The incident stays open until a call to Stripe is answered, also when no job waits. It is one incident for as long as that takes.
+  A refused key is an answer too: an outage or a rate limit before it is then over, and only `AUTH_EXPIRED` stays open.
 - A timeout at Stripe is never `AMBIGUOUS_TIMEOUT`: Slipway only reads there, so no write is in doubt.
 - Before go-live a check can get through with the same key, because the missing permission was granted. The sweep then asks
   again and lifts the pause.
