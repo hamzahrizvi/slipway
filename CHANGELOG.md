@@ -5,6 +5,7 @@ minor version is made when a piece of the [roadmap](ROADMAP.md) is finished.
 
 ## Unreleased
 
+- Every press gets an answer: a refusal stays readable on a slow connection, and Reconnect says what it did
 - The demo fits a free server and leaves its database alone when nobody is looking
 - Two customers who swap emails no longer loop, and a contact deleted in HubSpot is made again
 - Groundwork for real accounts: calls over the network, changing a Stripe customer, listing old payments

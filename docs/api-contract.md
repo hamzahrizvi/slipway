@@ -6,7 +6,9 @@ Written by the web module so the server (`src/api`) can be built to it. The Type
 All paths are under `/api`. Bodies and responses are JSON. Times are ISO 8601 strings. Money amounts are in
 the smallest currency unit. A failed call answers with a non-2xx status and `{ "error": "one plain sentence" }`,
 which the UI shows as written. A refused change (a `POST`, `PATCH` or `DELETE` the page made) keeps its message in
-view until the next change succeeds or the visitor closes it; a reload of the page's data does not clear it. A
+view until a change pressed after it is answered or the visitor closes it; a reload of the page's data does not clear it,
+nor does a late answer to an earlier press. When no answer of the server's comes (no connection, or a gateway's own page in
+its place) the UI says so in its own words: the change may not have been made. A
 `POST /api/lab/payments` above 100,000,000 (1000000.00 EUR) is refused with a sentence that names that largest amount.
 
 ## Endpoints
@@ -23,6 +25,7 @@ view until the next change succeeds or the visitor closes it; a reload of the pa
 | `POST /api/lab/customers` | `{ name: string, email: string }` | `LabState` |
 | `PATCH /api/lab/customers/:id` | `{ name?: string, email?: string }` | `LabState` |
 | `POST /api/lab/payments` | `{ customerId: string, amount: number }` | `LabState` |
+| `POST /api/lab/payments/:id/refund` | none | `LabState`; `409` when it has already been refunded in full. No page uses it |
 | `POST /api/lab/faults/:faultId` | none | `LabState` (fault switched on) |
 | `DELETE /api/lab/faults/:faultId` | none | `LabState` (fault switched off) |
 | `GET /api/incidents` | none | `Incident[]`, newest first |
@@ -32,7 +35,8 @@ view until the next change succeeds or the visitor closes it; a reload of the pa
 `:provider` is `stripe` or `hubspot`. `:gate` is a `GateId`. `:faultId` is a `FaultId` from `src/core/types.ts`.
 
 The UI polls: `GET /api/lab` every 0.5 s on the Break it page, `GET /api/connections` and `GET /api/incidents`
-every 2 s on their pages. The other pages load once and again after each action.
+every 2 s on their pages. The other pages load once and again after each action, a refused one included,
+and every 2 s while they cannot load.
 
 ## Shapes
 
@@ -44,6 +48,8 @@ interface Connection {
   lastEvent: string | null;     // e.g. "customer.updated received"
   lastEventAt: string | null;
   note: string | null;          // why it is not healthy, when it is not
+  reconnectedAt: string | null; // when the visitor last reconnected it
+  stillDown: boolean;           // whether it still gave no answer at that moment; HubSpot is asked, a refusal is an answer
 }
 
 type GateId = 'credentials' | 'permissions' | 'required_fields' | 'mapping'

@@ -7,7 +7,7 @@ import Fastify from 'fastify';
 import type { FastifyRequest } from 'fastify';
 import fastifyStatic from '@fastify/static';
 import type { Sql } from 'postgres';
-import { CAUSE_TITLES, FAULTS } from '../core/types.ts';
+import { CAUSE_TITLES, FAULTS, TransportError } from '../core/types.ts';
 import type { Cause, Clock, FaultId, GateId, Provider, World } from '../core/types.ts';
 import { withSystem, withTenant } from '../db/pool.ts';
 
@@ -44,6 +44,8 @@ interface Sandbox {
   waiting: Map<string, number>;
   /** When a fault that raises no incident was last switched on. */
   since: Map<FaultId, number>;
+  /** The last time each account was reconnected, and whether it was still down then. */
+  reconnected: Map<Provider, { reconnectedAt: string; stillDown: boolean }>;
 }
 
 const COOKIE = 'slipway_session';
@@ -307,7 +309,7 @@ export function buildServer(opts: ServerOptions) {
     const s: Sandbox = {
       seenAt: clock.now().getTime(), changedAt: 0,
       world: undefined as never, expiresAt, feed: [], feedSeq: 0, live: false, expired: false,
-      said: new Set(), waiting: new Map(), since: new Map(),
+      said: new Set(), waiting: new Map(), since: new Map(), reconnected: new Map(),
     };
     sandboxes.set(id, s);
     try {
@@ -345,9 +347,20 @@ export function buildServer(opts: ServerOptions) {
           lastEvent: last?.text ?? null,
           lastEventAt: last?.at.toISOString() ?? null,
           note: NOTES[r.status] ?? null,
+          ...(s.reconnected.get(r.provider) ?? { reconnectedAt: null, stillDown: false }),
         };
       });
     });
+  };
+
+  /** Whether HubSpot gives no answer at all: one read without a login. A refusal is an answer. The connection's status cannot say it before a few jobs have failed. */
+  const hubspotDown = async ({ faults, hubspot }: World) => {
+    try {
+      return (await faults.outbound('hubspot', hubspot.handle)({ method: 'GET', url: 'https://api.hubapi.com/crm/v3/properties/contacts', headers: {} })).status >= 500;
+    } catch (err) {
+      if (err instanceof TransportError) return true;
+      throw err;
+    }
   };
 
   app.get('/api/connections', async (req) => connections(visitor(req)));
@@ -357,6 +370,7 @@ export function buildServer(opts: ServerOptions) {
     const { provider } = req.params as { provider: string };
     if (provider !== 'stripe' && provider !== 'hubspot') refuse(404, 'No such provider.');
     await s.world.cure(provider === 'stripe' ? 'bad_signature' : 'auth_expired');
+    s.reconnected.set(provider, { reconnectedAt: clock.now().toISOString(), stillDown: provider === 'hubspot' && await hubspotDown(s.world) });
     say(s, 'action', provider === 'stripe' ? 'Stripe reconnected with a new signing secret.' : 'HubSpot reconnected with a new token.');
     return (await connections(s)).find((c) => c.provider === provider) ?? refuse(404, 'This sandbox has no such connection.');
   });
@@ -443,7 +457,9 @@ export function buildServer(opts: ServerOptions) {
   app.post('/api/lab/payments/:id/refund', async (req) => {
     const s = visitor(req);
     const { id } = req.params as { id: string };
-    if (!s.world.stripe.admin.snapshot().paymentIntents.some((p) => p.id === id)) refuse(404, 'No such payment.');
+    const { paymentIntents, charges } = s.world.stripe.admin.snapshot();
+    if (!paymentIntents.some((p) => p.id === id)) refuse(404, 'No such payment.');
+    if (charges.some((c) => c.payment_intent === id && c.refunded)) refuse(409, 'This payment has already been refunded in full, so there is nothing left to refund.');
     s.world.stripe.admin.refund(id);
     say(s, 'action', `Stripe: payment ${id} refunded in full.`);
     return labState(s);

@@ -262,3 +262,161 @@ test('a refused change keeps its message, and a page that cannot load shows its 
   await page.unroute('**/api/connections');
   await alerts.getByText('The server is not answering.').waitFor({ state: 'detached', timeout: 5_000 });
 });
+
+// The answers to a press, on a slow or lost connection, with the keyboard, and in two tabs. Each part has a visitor of its own.
+const visitor = async () => {
+  const context = await browser.newContext();
+  onTestFinished(() => context.close());
+  const tab = async (hash: string) => {
+    const page = await context.newPage();
+    page.setDefaultTimeout(15_000);
+    onTestFailed(async () => console.error('the page when it stopped:', page.url(), await page.locator('main').innerText().catch(String)));
+    await page.goto(`${address}#/${hash}`);
+    await page.getByRole('heading', { level: 1 }).waitFor();
+    const button = (name: string) => page.getByRole('button', { name, exact: true });
+    return {
+      page, button, alerts: page.getByRole('alert'),
+      goTo: (name: string) => page.getByRole('navigation').getByRole('link', { name, exact: true }).click(),
+      closeByKeyboard: async () => {
+        await button('Close the message').focus();
+        await page.keyboard.press('Enter');
+        await button('Close the message').waitFor({ state: 'detached' });
+      },
+      focused: () => page.evaluate('document.activeElement.tagName + " " + document.activeElement.textContent') as Promise<string>,
+    };
+  };
+  return { context, tab };
+};
+
+test('a late answer to an earlier press leaves the refusal of a later one, and a change pressed after it clears it', { timeout: 60_000 }, async () => {
+  const { page, button, alerts } = await (await visitor()).tab('break-it');
+  const amount = page.getByLabel('Amount in EUR');
+  const hold = async (url: string, answer: object | null) => page.route(url, async (r) => {
+    await new Promise((done) => setTimeout(done, 1_500));
+    await (answer ? r.fulfill({ status: 409, json: answer }) : r.continue());
+  });
+  await hold('**/api/lab/faults/duplicate_webhook', null);
+  await button('Duplicate webhook: off').click();
+  await amount.fill('1234567890');
+  await button('Take payment').click();
+  await alerts.getByText('1000000.00 EUR').waitFor();
+  await button('Duplicate webhook: on').waitFor(); // the held answer has come
+  await page.waitForTimeout(1_000);
+  expect(await alerts.count()).toBe(1);
+  // A late refusal is an answer too: it joins the later one and does not take its place.
+  await hold('**/api/lab/faults/rate_limit', { error: 'Refused late.' });
+  await button('Rate limit: off').click();
+  await button('Take payment').click();
+  await alerts.getByText('Refused late.').waitFor();
+  expect(await alerts.allInnerTexts()).toEqual([expect.stringContaining('1000000.00 EUR'), expect.stringContaining('Refused late.')]);
+  await amount.fill('49');
+  await button('Take payment').click();
+  await alerts.first().waitFor({ state: 'detached' });
+  expect(await alerts.count()).toBe(0);
+});
+
+test('a change pressed without a connection says that no answer came, and no page says "Failed to fetch"', { timeout: 60_000 }, async () => {
+  const { context, tab } = await visitor();
+  const { page, button, alerts, goTo } = await tab('break-it');
+  for (const [name, press] of [['Break it', 'Add customer'], ['Connections', 'Reconnect HubSpot'], ['Go-live', 'Run this check'], ['Incidents', null], ['Score', null]] as const) {
+    await goTo(name);
+    if (press) await button(press).waitFor();
+    await context.setOffline(true);
+    if (press) {
+      await button(press).click();
+      await alerts.getByText(/^No answer came .* may not have been made.* before you try again\.$/).waitFor();
+    } else {
+      await goTo('Break it');
+      await goTo(name);
+    }
+    await alerts.getByText(/^Problem: No answer came .* out of date\.$/).waitFor();
+    expect(await page.locator('body').innerText()).not.toContain('Failed to fetch');
+    // Back again: the page shows how things are by itself, on the pages that load only once too.
+    await context.setOffline(false);
+    await alerts.getByText(/^Problem:/).waitFor({ state: 'detached' });
+    expect(await alerts.count()).toBe(press ? 1 : 0);
+  }
+});
+
+test('closing a refusal with the keyboard goes back to the button, or to the heading when that is gone', { timeout: 60_000 }, async () => {
+  const { page, button, alerts, goTo, closeByKeyboard, focused } = await (await visitor()).tab('break-it');
+  const incident = (id: string) => ({ id, cause: 'AUTH_EXPIRED', side: 'customer_config', provider: 'hubspot', state: 'open', detectedAt: new Date().toISOString(), resolvedAt: null, summary: 'Test incident.', fix: 'None.', affected: ['cus_1'], actions: [] });
+  let incidents = [incident('inc_1')];
+  await page.route('**/api/incidents', (r) => r.fulfill({ json: incidents }));
+  await page.route(/\/(reconnect|check|replay|rate_limit)$/, (r) => r.fulfill({ status: 409, json: { error: 'Refused for the test.' } }));
+  const refused = async (name: string) => {
+    await button(name).focus();
+    await page.keyboard.press('Enter');
+    await alerts.getByText('Refused for the test.').waitFor();
+  };
+  for (const [name, press] of [['Break it', 'Rate limit: off'], ['Connections', 'Reconnect HubSpot'], ['Go-live', 'Run this check'], ['Incidents', 'Replay affected records']] as const) {
+    await goTo(name);
+    await refused(press);
+    await closeByKeyboard();
+    expect(await focused(), name).toBe(`BUTTON ${press}`);
+  }
+  // A form sent from one of its fields: the button is the one that sends it.
+  await goTo('Break it');
+  await page.getByLabel('Amount in EUR').fill('1234567890');
+  await page.getByLabel('Amount in EUR').press('Enter');
+  await alerts.getByText('1000000.00 EUR').waitFor();
+  await closeByKeyboard();
+  expect(await focused()).toBe('BUTTON Take payment');
+
+  // The button is gone. On Incidents the same place now holds the button of another incident, which is not the one that was pressed.
+  await goTo('Incidents');
+  await refused('Replay affected records');
+  incidents = [incident('inc_2'), ...incidents];
+  await page.getByText(/^inc_2/).waitFor();
+  await closeByKeyboard();
+  expect(await focused()).toBe('H1 Incidents');
+  await goTo('Connections');
+  await refused('Reconnect HubSpot');
+  await page.route('**/api/connections', (r) => r.fulfill({ json: [] }));
+  await button('Reconnect HubSpot').waitFor({ state: 'detached' });
+  await closeByKeyboard();
+  expect(await focused()).toBe('H1 Connections');
+});
+
+test('Go live refused because a check was run again in another tab: the refusal stays and the checklist shows what is undone', { timeout: 60_000 }, async () => {
+  const { tab } = await visitor();
+  const { page, button, alerts, closeByKeyboard, focused } = await tab('go-live');
+  await button('Run the remaining checks').click();
+  await page.getByLabel('Name of the person signing off').fill('Ada Example');
+  await button('Record sign-off').click();
+  await button('Go live').waitFor();
+  const passed = page.locator('main').getByText('Passed', { exact: true });
+  expect(await passed.count()).toBe(7);
+  const b = await tab('go-live');
+  expect((await b.page.request.post(new URL('/api/golive/mapping/check', address).href, { data: {} })).status()).toBe(200);
+
+  await button('Go live').click();
+  await alerts.getByText('An earlier check has not passed yet.').waitFor();
+  await button('Run the remaining checks').waitFor();
+  expect(await passed.count()).toBe(4);
+  await page.waitForTimeout(1_000);
+  await alerts.getByText('An earlier check has not passed yet.').waitFor();
+  await closeByKeyboard();
+  expect(await focused()).toBe('H1 Go-live checklist'); // the button "Go live" is gone
+});
+
+test('Reconnect says which account and when, and it stays, before go-live and while HubSpot is down too', { timeout: 60_000 }, async () => {
+  const { page, button, goTo } = await (await visitor()).tab('connections');
+  const said = (name: string) => page.getByRole('article').filter({ has: page.getByRole('heading', { name }) }).getByRole('status');
+  for (const name of ['Stripe', 'HubSpot']) {
+    await button(`Reconnect ${name}`).click();
+    await said(name).getByText(new RegExp(`^${name} was reconnected at .*\\d+:\\d\\d:\\d\\d.*\\.$`)).waitFor();
+  }
+  const before = [await said('Stripe').innerText(), await said('HubSpot').innerText()];
+  await page.waitForTimeout(10_000);
+  expect([await said('Stripe').innerText(), await said('HubSpot').innerText()]).toEqual(before);
+
+  await goTo('Break it');
+  await button('HubSpot down: off').click();
+  await button('HubSpot down: on').waitFor();
+  await goTo('Connections');
+  await button('Reconnect HubSpot').click();
+  await said('HubSpot').getByText(/still not answering/).waitFor();
+  expect(await said('HubSpot').innerText()).not.toBe(before[1]);
+  expect(await said('Stripe').innerText()).toBe(before[0]);
+});
