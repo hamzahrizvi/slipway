@@ -99,45 +99,113 @@ export interface Api {
 
 // ---------- real implementation: the server in src/api ----------
 
-const send = (method: string, path: string, body?: unknown) =>
-  fetch(`/api${path}`, {
+/** How long an answer is waited for. A server that sleeps takes about a minute to wake up. */
+const GIVE_UP_MS = 120_000;
+
+/**
+ * Whether an answer is our server's. While the demo sleeps, starts or is updated something else answers in its place: a
+ * gateway's error, a loading page, or our web framework, which says more than one sentence when the server is stopping.
+ * Our own 503 says that every sandbox is in use, and 502 and 504 are never ours.
+ */
+function isOurs(path: string, status: number, body: any): boolean {
+  if (status < 300) return Array.isArray(body) || ['expiresAt', 'provider', 'stripe'].some((key) => body?.[key] !== undefined);
+  return typeof body?.error === 'string' && Object.keys(body).length === 1 && (status < 502 || (status === 503 && path === '/sandbox'));
+}
+
+/** One request. It fails when no answer comes, or one that is not our server's. */
+async function send(signal: AbortSignal, method: string, path: string, body?: unknown) {
+  const res = await fetch(`/api${path}`, {
     method,
+    signal,
     headers: body === undefined ? undefined : { 'content-type': 'application/json' },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
+  const answer = await res.json();
+  if (!isOurs(path, res.status, answer)) throw new Error('This is not an answer of our server.');
+  return { ok: res.ok, status: res.status, body: answer };
+}
+
+/** Fails when `run` has not finished in time, and ends its requests, so the browser's few connections are free again. */
+async function inTime<T>(run: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  const over = new AbortController();
+  const timer = setTimeout(() => over.abort(), GIVE_UP_MS);
+  try {
+    return await Promise.race([run(over.signal), new Promise<never>((_, fail) => over.signal.addEventListener('abort', fail))]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 // The server keeps each visitor's data in a sandbox named by a cookie, and answers 401 to a call without
-// one. So the first call of a first visit starts a sandbox (POST /api/sandbox) and is sent again, and so is
-// a call that finds its sandbox expired. Calls refused together share one new sandbox, and a call that was sent
-// before the sandbox was made but refused after it is only sent again: a second sandbox would replace the first.
+// one. So the first call of a first visit starts a sandbox (POST /api/sandbox) and is sent again. Calls refused
+// together share one new sandbox, also from two tabs, which have one cookie: a second one would replace the first.
 // ponytail: started on the first 401, not on every page load, so a reload keeps the sandbox the cookie
 // already names and does not use up another of the limited places on the server.
-let starting: Promise<Response> | null = null;
-let made = 0;
-const startSandbox = () =>
-  (starting ??= send('POST', '/sandbox')
-    .then((res) => {
-      if (res.ok) made++;
-      return res;
-    })
-    .finally(() => (starting = null)));
+//
+// A page that has shown a sandbox and finds it gone does not send its call again: what was pressed was meant for the
+// old one. It is told instead. The page cannot read the cookie, so every new sandbox gets a mark that all tabs can read:
+// when that is another one than this page has shown, another tab found the old one gone and started the new one.
+const MARK = 'slipway_demo';
+let kept = ''; // stands in where the browser does not let the page store anything
+const mark = () => {
+  try { return localStorage.getItem(MARK) ?? kept; } catch { return kept; }
+};
+const setMark = () => {
+  kept = String(Math.random());
+  try { localStorage.setItem(MARK, kept); } catch { /* the other tabs then find out when they are refused */ }
+};
+/** The mark of the sandbox this page has shown. Undefined until the first answer. */
+let shown: string | undefined;
+let tell = () => {};
+const checkMark = () => {
+  if (shown === undefined || shown === mark()) return;
+  shown = undefined;
+  tell();
+};
+/** Calls `listener` each time the demo this page has shown turns out to have ended and a new one has started. */
+export function whenDemoEnds(listener: () => void) {
+  tell = listener;
+  addEventListener('storage', checkMark); // another tab has set the mark
+  return () => removeEventListener('storage', checkMark);
+}
 
-async function ask(method: string, path: string, body?: unknown) {
-  const madeBefore = made;
-  let res = await send(method, path, body);
-  if (res.status === 401) {
-    const start = made === madeBefore ? await startSandbox() : null;
-    res = !start || start.ok ? await send(method, path, body) : start.clone();
+let starting: Promise<Awaited<ReturnType<typeof send>> | null> | null = null;
+/** Starts a sandbox, unless one was started since the mark was `old`: then the answer is null. */
+const startSandbox = (old: string) => {
+  const start = async () => {
+    if (mark() !== old) return null;
+    const res = await inTime((signal) => send(signal, 'POST', '/sandbox'));
+    if (res.ok) setMark();
+    return res;
+  };
+  return (starting ??= (navigator.locks ? navigator.locks.request(MARK, start) : start()).finally(() => (starting = null)));
+};
+
+async function ask(signal: AbortSignal, method: string, path: string, body?: unknown) {
+  const mine = shown;
+  const old = mark();
+  const gone = () => mine !== undefined && mine !== mark();
+  if (!gone()) {
+    let res = await send(signal, method, path, body);
+    if (res.status === 401) {
+      const start = await startSandbox(old);
+      if (start && !start.ok) return start;
+      if (mine === undefined) res = await send(signal, method, path, body);
+    }
+    if (!gone()) {
+      if (res.ok) shown ??= kept = mark();
+      return res;
+    }
   }
-  return { ok: res.ok, body: await res.json() };
+  checkMark();
+  throw new Error('The demo has ended.'); // nobody reads this: the page starts anew
 }
 
 async function call<T>(method: string, path: string, body?: unknown): Promise<T> {
-  // Null: no connection, an answer cut off halfway, or a gateway's own page in place of the server's answer.
-  const answer = await ask(method, path, body).catch(() => null);
+  const answer = await inTime((signal) => ask(signal, method, path, body)).catch(() => null);
   if (answer?.ok) return answer.body as T;
-  throw new Error(answer?.body?.error ?? (method === 'GET'
-    ? 'No answer came from the server, so what this page shows may be missing or out of date.'
+  throw new Error(answer?.body.error ?? (method === 'GET'
+    ? 'The demo cannot be reached just now. It may be being updated. Try again in a few minutes.'
     : 'No answer came from the server, so the change may not have been made. Look at this page before you try again.'));
 }
 
