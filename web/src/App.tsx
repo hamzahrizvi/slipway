@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { FormEvent, ReactNode } from 'react';
+import type { FormEvent, MouseEvent, ReactNode } from 'react';
 import { CAUSE_TITLES, FAULTS, GATE_TITLES, SIDE_TITLES } from '../../src/core/types.ts';
 import { api, DEMO } from './api.ts';
 import type { FaultId, FeedEntry, Provider } from './api.ts';
@@ -11,15 +11,20 @@ const time = (iso: string) => new Date(iso).toLocaleTimeString();
 const when = (iso: string | null) => (iso ? new Date(iso).toLocaleString() : 'Not yet');
 const money = (amount: number, currency = 'eur') => `${(amount / 100).toFixed(2)} ${currency.toUpperCase()}`;
 
+/** A change that was refused. `n` counts them. `button` is what was pressed, and `buttonId` the id it had then: the page can give the same button to another record. */
+interface Refusal { text: string; n: number; button: HTMLElement; buttonId: string }
+type Press = MouseEvent<HTMLButtonElement> | FormEvent<HTMLFormElement>;
+
 /**
  * Load once, optionally keep polling, and run actions that reload afterwards. Two kinds of message, kept apart:
- * `error` is the page failing to fetch its data, and goes by itself when a fetch works again. `refusal` is a change
- * that was refused: it stays through every reload until the next change succeeds or it is closed.
+ * `error` is the page failing to fetch its data, and goes by itself when a fetch works again. `refusals` are changes
+ * that were refused: each stays through every reload until it is closed or a change pressed after it is answered.
  */
 function useData<T>(load: () => Promise<T>, pollMs = 0) {
   const [data, setData] = useState<T>();
   const [error, setError] = useState<string | null>(null);
-  const [refusal, setRefusal] = useState<{ text: string; n: number } | null>(null);
+  const [refusals, setRefusals] = useState<Refusal[]>([]);
+  const count = useRef(0);
   const loadRef = useRef(load);
   loadRef.current = load;
   const say = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -34,21 +39,26 @@ function useData<T>(load: () => Promise<T>, pollMs = 0) {
       ),
     [],
   );
+  useEffect(() => void reload(), [reload]);
+  // A page that loads only once keeps trying while it cannot, or its message would never go.
+  const every = pollMs || (error ? 2000 : 0);
   useEffect(() => {
-    void reload();
-    if (!pollMs) return;
-    const timer = setInterval(reload, pollMs);
+    if (!every) return;
+    const timer = setInterval(reload, every);
     return () => clearInterval(timer);
-  }, [reload, pollMs]);
-  const act = (p: Promise<unknown>) =>
-    void p.then(
-      () => {
-        setRefusal(null);
-        return reload();
-      },
-      (e) => setRefusal((old) => ({ text: say(e), n: (old?.n ?? 0) + 1 })),
-    );
-  return { data, error, refusal, close: () => setRefusal(null), act };
+  }, [reload, every]);
+  const act = (p: Promise<unknown>, press: Press) => {
+    const button = ((press.nativeEvent as SubmitEvent).submitter ?? press.currentTarget) as HTMLElement;
+    const buttonId = button.id;
+    // An answer clears the refusals that were there when its button was pressed. One that came since is about a later press.
+    const seen = count.current;
+    const answered = (refused?: Refusal) => {
+      setRefusals((old) => [...old.filter((r) => r.n > seen && r.text !== refused?.text), ...(refused ? [refused] : [])]);
+      return reload();
+    };
+    void p.then(() => answered(), (e) => answered({ text: say(e), n: ++count.current, button, buttonId }));
+  };
+  return { data, error, refusals, close: (n: number) => setRefusals((old) => old.filter((r) => r.n !== n)), act };
 }
 
 /** A status word in a pill. The word carries the meaning; the outline style only backs it up. */
@@ -56,17 +66,33 @@ function Mark({ tone, children }: { tone: 'ok' | 'wait' | 'bad'; children: React
   return <span className={`mark mark-${tone}`}>{children}</span>;
 }
 
-type Refusal = ReturnType<typeof useData>['refusal'];
-
-/**
- * The page's messages. A refusal is a new alert each time (the key), so a screen reader is told once per refusal and
- * not at every reload; it is scrolled into view because the button that caused it can be a screen away from here.
- */
-function Problem({ error, refusal, close }: { error: string | null; refusal?: Refusal; close?: () => void }) {
+/** Scrolled into view when it comes, because the button that caused it can be a screen away from here. */
+function Refused({ refusal, close }: { refusal: Refusal; close: (n: number) => void }) {
   const shown = useRef<HTMLParagraphElement>(null);
   useEffect(() => {
-    shown.current?.scrollIntoView({ block: 'center' });
-  }, [refusal?.n]);
+    // Not returned: in newer browsers it is a promise, which React would call as the effect's clean-up.
+    void shown.current?.scrollIntoView({ block: 'center' });
+  }, []);
+  /** Focus goes back to the button, or to the page's heading when that is gone, disabled or about another record now. */
+  const onClose = (e: MouseEvent) => {
+    const { button, buttonId, n } = refusal;
+    const preventScroll = e.detail > 0; // a mouse or a finger: the visitor is looking here
+    if (button.id === buttonId) button.focus({ preventScroll });
+    if (button.id !== buttonId || document.activeElement !== button) document.querySelector('h1')?.focus({ preventScroll });
+    close(n);
+  };
+  return (
+    <p className="problem refusal" role="alert" ref={shown}>
+      <span>{refusal.text}</span>
+      <button type="button" className="quiet" aria-label="Close the message" onClick={onClose}>
+        Close
+      </button>
+    </p>
+  );
+}
+
+/** The page's messages. A refusal is a new alert each time (the key), so a screen reader is told once per refusal and not at every reload. */
+function Problem({ error, refusals, close }: { error: string | null; refusals?: Refusal[]; close?: (n: number) => void }) {
   return (
     <>
       {error && (
@@ -74,14 +100,7 @@ function Problem({ error, refusal, close }: { error: string | null; refusal?: Re
           Problem: {error}
         </p>
       )}
-      {refusal && (
-        <p className="problem refusal" role="alert" key={refusal.n} ref={shown}>
-          <span>{refusal.text}</span>
-          <button type="button" className="quiet" aria-label="Close the message" onClick={close}>
-            Close
-          </button>
-        </p>
-      )}
+      {close && refusals?.map((r) => <Refused key={r.n} refusal={r} close={close} />)}
     </>
   );
 }
@@ -96,12 +115,12 @@ const CONNECTION_STATUS = {
 } as const;
 
 function Connections() {
-  const { data, error, refusal, close, act } = useData(api.connections, 2000);
+  const { data, error, refusals, close, act } = useData(api.connections, 2000);
   return (
     <section>
-      <h1>Connections</h1>
+      <h1 tabIndex={-1}>Connections</h1>
       <p className="lead">The two accounts Slipway reads from and writes to.</p>
-      <Problem error={error} refusal={refusal} close={close} />
+      <Problem error={error} refusals={refusals} close={close} />
       <div className="cards">
         {data?.map((c) => {
           const [tone, label] = CONNECTION_STATUS[c.status];
@@ -118,9 +137,14 @@ function Connections() {
                 <dd>{c.lastEvent && c.lastEventAt ? `${c.lastEvent}, ${when(c.lastEventAt)}` : 'None yet'}</dd>
               </dl>
               {c.note && <p className="note">{c.note}</p>}
-              <button type="button" onClick={() => act(api.reconnect(c.provider))}>
+              <button type="button" onClick={(e) => act(api.reconnect(c.provider), e)}>
                 Reconnect {PROVIDER[c.provider]}
               </button>
+              {/* Always there, so a screen reader hears what comes into it. */}
+              <p role="status">
+                {c.reconnectedAt && `${PROVIDER[c.provider]} was reconnected at ${time(c.reconnectedAt)}.`}
+                {c.stillDown && ` At that time ${PROVIDER[c.provider]} was still not answering, so changes wait until it does.`}
+              </p>
             </article>
           );
         })}
@@ -132,13 +156,13 @@ function Connections() {
 // ---------- 2. Go-live ----------
 
 function GoLive() {
-  const { data, error, refusal, close, act } = useData(api.gates);
+  const { data, error, refusals, close, act } = useData(api.gates);
   const next = data?.findIndex((g) => g.status !== 'passed') ?? -1;
   const failed = data?.find((g) => g.status === 'failed');
   const [checking, setChecking] = useState(false);
-  const run = (p: Promise<unknown>) => {
+  const run = (p: Promise<unknown>, press: Press) => {
     setChecking(true);
-    act(p.finally(() => setChecking(false)));
+    act(p.finally(() => setChecking(false)), press);
   };
   /** One check after another, stopping at the first that fails and before the two steps that are a person's to take. */
   const runAll = async () => {
@@ -153,11 +177,11 @@ function GoLive() {
   const checksLeft = data?.some((g, i) => i >= next && next !== -1 && g.status !== 'passed' && g.id !== 'sign_off' && g.id !== 'live') ?? false;
   const signOff = (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
-    run(api.checkGate('sign_off', String(new FormData(e.currentTarget).get('name') ?? '')));
+    run(api.checkGate('sign_off', String(new FormData(e.currentTarget).get('name') ?? '')), e);
   };
   return (
     <section>
-      <h1>Go-live checklist</h1>
+      <h1 tabIndex={-1}>Go-live checklist</h1>
       <p className="lead">
         Eight gates, in order. Each must pass before the next can be checked. Until the last one passes, changes in Stripe are stored and
         wait: nothing is synced except the records of the test run.
@@ -170,10 +194,10 @@ function GoLive() {
           <a href="/api/golive/documents/runbook" target="_blank">runbook</a>. Each opens in a new tab, ready to print or save.
         </p>
       )}
-      <Problem error={error} refusal={refusal} close={close} />
+      <Problem error={error} refusals={refusals} close={close} />
       {checksLeft && (
         <p>
-          <button type="button" disabled={checking} onClick={() => run(runAll())}>
+          <button type="button" disabled={checking} onClick={(e) => run(runAll(), e)}>
             {checking ? 'Checking…' : 'Run the remaining checks'}
           </button>
         </p>
@@ -218,7 +242,7 @@ function GoLive() {
                     <button type="submit" disabled={checking}>Record sign-off</button>
                   </form>
                 ) : (
-                  <button type="button" disabled={checking} onClick={() => run(api.checkGate(g.id))}>
+                  <button type="button" disabled={checking} onClick={(e) => run(api.checkGate(g.id), e)}>
                     {g.id === 'live' ? 'Go live' : g.status === 'failed' ? 'Run this check again' : 'Run this check'}
                   </button>
                 ))}
@@ -236,7 +260,7 @@ const NEW_PEOPLE = ['Dara Whitlock', 'Teun Okonjo', 'Marit Solheimer', 'Aske Vel
 const FEED_KIND: Record<FeedEntry['kind'], string> = { action: 'Action', fault: 'Fault', effect: 'Effect', recovery: 'Recovery' };
 
 function BreakIt() {
-  const { data, error, refusal, close, act } = useData(api.lab, 500);
+  const { data, error, refusals, close, act } = useData(api.lab, 500);
   // The form stays in the page when a customer is added, so keyboard focus stays where it was. Only the
   // suggested name and email move on to the next person.
   const addForm = useRef<HTMLFormElement>(null);
@@ -250,7 +274,7 @@ function BreakIt() {
 
   const submit = (run: (f: FormData) => Promise<unknown>) => (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
-    act(run(new FormData(e.currentTarget)));
+    act(run(new FormData(e.currentTarget)), e);
   };
   const picker = (
     <label>
@@ -268,12 +292,12 @@ function BreakIt() {
 
   return (
     <section>
-      <h1>Break it</h1>
+      <h1 tabIndex={-1}>Break it</h1>
       <p className="lead">
         Change something in Stripe on the left and watch it arrive in HubSpot on the right. Then switch on a fault and see how Slipway
         notices and recovers.
       </p>
-      <Problem error={error} refusal={refusal} close={close} />
+      <Problem error={error} refusals={refusals} close={close} />
       {!data.live && (
         <p className="note">
           This customer is not live yet, so changes are stored but not synced. Finish the <a href="#/go-live">go-live checklist</a> first.
@@ -408,7 +432,7 @@ function BreakIt() {
                     className={on ? 'on' : 'quiet'}
                     aria-pressed={on}
                     aria-describedby={`fault-${n}`}
-                    onClick={() => act(on ? api.clearFault(id) : api.injectFault(id))}
+                    onClick={(e) => act(on ? api.clearFault(id) : api.injectFault(id), e)}
                   >
                     {FAULTS[id].title}: {on ? 'on' : 'off'}
                   </button>
@@ -444,16 +468,16 @@ function BreakIt() {
 const STATES = { open: ['bad', 'Open'], recovering: ['wait', 'Recovering'], resolved: ['ok', 'Resolved'] } as const;
 
 function Incidents({ id }: { id: string | undefined }) {
-  const { data, error, refusal, close, act } = useData(api.incidents, 2000);
+  const { data, error, refusals, close, act } = useData(api.incidents, 2000);
   const shown = data?.find((i) => i.id === id) ?? data?.[0];
   return (
     <section>
-      <h1>Incidents</h1>
+      <h1 tabIndex={-1}>Incidents</h1>
       <p className="lead">
         What went wrong, whose side it was on, and what was done about it. A change that still fails after five tries is given up on
         and gets an incident of its own, with the record and the last error: put that right, then replay it.
       </p>
-      <Problem error={error} refusal={refusal} close={close} />
+      <Problem error={error} refusals={refusals} close={close} />
       {data?.length === 0 && <p>No incidents so far.</p>}
       <div className="split">
         <ul className="list">
@@ -512,7 +536,7 @@ function Incidents({ id }: { id: string | undefined }) {
               </ol>
             )}
             {shown.affected.length > 0 && (
-              <button type="button" onClick={() => act(api.replayIncident(shown.id))}>
+              <button type="button" id={`replay-${shown.id}`} onClick={(e) => act(api.replayIncident(shown.id), e)}>
                 Replay affected records
               </button>
             )}

@@ -17,6 +17,10 @@ export interface Connection {
   lastEventAt: string | null; // ISO
   /** Why it is not healthy, when it is not. */
   note: string | null;
+  /** When the visitor last reconnected it. */
+  reconnectedAt: string | null; // ISO
+  /** Whether it still gave no answer when it was reconnected. */
+  stillDown: boolean;
 }
 
 export type SyncMark = 'in_sync' | 'pending';
@@ -114,18 +118,23 @@ const startSandbox = () =>
     })
     .finally(() => (starting = null)));
 
-async function call<T>(method: string, path: string, body?: unknown): Promise<T> {
+async function ask(method: string, path: string, body?: unknown) {
   const madeBefore = made;
   let res = await send(method, path, body);
   if (res.status === 401) {
     const start = made === madeBefore ? await startSandbox() : null;
     res = !start || start.ok ? await send(method, path, body) : start.clone();
   }
-  if (!res.ok) {
-    const problem = (await res.json().catch(() => null)) as { error?: string } | null;
-    throw new Error(problem?.error ?? `${method} /api${path} failed with status ${res.status}`);
-  }
-  return (await res.json()) as T;
+  return { ok: res.ok, body: await res.json() };
+}
+
+async function call<T>(method: string, path: string, body?: unknown): Promise<T> {
+  // Null: no connection, an answer cut off halfway, or a gateway's own page in place of the server's answer.
+  const answer = await ask(method, path, body).catch(() => null);
+  if (answer?.ok) return answer.body as T;
+  throw new Error(answer?.body?.error ?? (method === 'GET'
+    ? 'No answer came from the server, so what this page shows may be missing or out of date.'
+    : 'No answer came from the server, so the change may not have been made. Look at this page before you try again.'));
 }
 
 export const realApi: Api = {
@@ -211,8 +220,8 @@ export function createDemoApi(): Api {
   const rejected: Job[] = []; // webhooks refused for a bad signature, waiting for the sweep
 
   const conns: Record<Provider, Connection> = {
-    stripe: { provider: 'stripe', status: 'active', account: 'Fernhollow Cycles (test account acct_demo_7Q2)', lastEvent: 'payment_intent.succeeded received', lastEventAt: iso(2 * HOUR), note: null },
-    hubspot: { provider: 'hubspot', status: 'active', account: 'Fernhollow Cycles sandbox (hub 40021)', lastEvent: 'deal 5505 written', lastEventAt: iso(2 * HOUR), note: null },
+    stripe: { provider: 'stripe', status: 'active', account: 'Fernhollow Cycles (test account acct_demo_7Q2)', lastEvent: 'payment_intent.succeeded received', lastEventAt: iso(2 * HOUR), note: null, reconnectedAt: null, stillDown: false },
+    hubspot: { provider: 'hubspot', status: 'active', account: 'Fernhollow Cycles sandbox (hub 40021)', lastEvent: 'deal 5505 written', lastEventAt: iso(2 * HOUR), note: null, reconnectedAt: null, stillDown: false },
   };
 
   const incidents: Incident[] = [
@@ -389,7 +398,7 @@ export function createDemoApi(): Api {
     reconnect(provider) {
       say('action', `${provider === 'stripe' ? 'Stripe' : 'HubSpot'} reconnected.`);
       lift(provider === 'stripe' ? 'bad_signature' : 'auth_expired');
-      return out(conns[provider]);
+      return out(Object.assign(conns[provider], { reconnectedAt: iso(), stillDown: provider === 'hubspot' && faults.has('provider_down') }));
     },
     gates: () => out(gates),
     checkGate(id, signedOffBy) {
