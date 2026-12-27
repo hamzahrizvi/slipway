@@ -254,6 +254,7 @@ It runs on a free plan (512 MB, a tenth of a processor, a database that must not
   With a removed field a customer's job that came back late takes its turn among the payments that fail.
 - `GET /api/lab` answers from memory until the loop or a change has done something.
 - **Without visitors** there is no transaction at all.
+- A page whose tab is not looked at asks for nothing, so its visitor counts as away and the server can go to sleep.
 
 So a visitor who left costs at most 30 transactions a minute, with one exception: records that were still waiting and can
 arrive. They do not wait for a cheaper moment, and a minute in which they arrive costs more, about 14 transactions for a
@@ -276,7 +277,7 @@ TLS adds to the bytes:
 | One visitor's hour | Transactions | MB sent out by the database | Such hours in 5 GB |
 |---|---|---|---|
 | Goes live, ten minutes on Break it with a fault, a customer and a payment in each, then leaves | 3,900 | 0.95 | about 5,200 |
-| The same for twenty minutes, and the page stays open for the whole hour | 7,100 | 2.5 | about 2,000 |
+| The same for twenty minutes, and the page stays open and looked at for the whole hour | 7,100 | 2.5 | about 2,000 |
 
 | Asked for | Round trips to the database |
 |---|---|

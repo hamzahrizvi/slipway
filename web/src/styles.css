@@ -47,6 +47,9 @@ main { max-width: 1400px; margin: 0 auto; padding: 1.25rem 1rem 3rem; }
 .refusal { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.5rem; }
 .problem { padding: 0.5rem 0.75rem; border: 2px solid var(--ink); border-radius: 6px; background: var(--paper); font-weight: 600; }
 
+/* What is wrong right now stays on the screen: the button that was pressed can be far below the top. */
+.now { position: sticky; top: 0.5rem; z-index: 1; }
+
 .card { background: var(--paper); border: 1px solid var(--line); border-radius: 8px; padding: 1rem; }
 .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr)); gap: 1rem; }
 .row { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 0.5rem; }
