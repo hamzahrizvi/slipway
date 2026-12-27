@@ -118,18 +118,23 @@ export function createHubSpotSim(opts: { clock: Clock; seed: number }): HubSpotS
   const lowerEmail = (type: HubSpotObjectType, vals: Record<string, string | null>): Record<string, string | null> =>
     type === 'contacts' && typeof vals.email === 'string' ? { ...vals, email: vals.email.toLowerCase() } : vals;
 
+  /** The answer to a call that names properties we do not have, or null. */
+  function unknownProperty(type: HubSpotObjectType, names: string[]) {
+    const missing = names.filter((name) => !props[type].some((p) => p.name === name));
+    if (!missing.length) return null;
+    const list = missing.map((name) => ({
+      isValid: false,
+      message: `Property "${name}" does not exist`,
+      error: 'PROPERTY_DOESNT_EXIST',
+      name,
+    }));
+    return invalid(`Property values were not valid: ${JSON.stringify(list)}`);
+  }
+
   /** Why this write must be refused, or null. Nothing is changed here, so a refused write leaves no trace. */
   function refusal(type: HubSpotObjectType, self: HubSpotObject | null, vals: Record<string, string | null>) {
-    const missing = Object.keys(vals).filter((name) => !props[type].some((p) => p.name === name));
-    if (missing.length) {
-      const list = missing.map((name) => ({
-        isValid: false,
-        message: `Property "${name}" does not exist`,
-        error: 'PROPERTY_DOESNT_EXIST',
-        name,
-      }));
-      return invalid(`Property values were not valid: ${JSON.stringify(list)}`);
-    }
+    const unknown = unknownProperty(type, Object.keys(vals));
+    if (unknown) return unknown;
     for (const p of props[type]) {
       const v = vals[p.name];
       if (!p.hasUniqueValue || !v) continue;
@@ -290,7 +295,12 @@ export function createHubSpotSim(opts: { clock: Clock; seed: number }): HubSpotS
 
     if ((m = /^GET \/crm\/v3\/objects\/(contacts|deals)\/([^/]+)$/.exec(key))) {
       const type = m[1] as HubSpotObjectType;
-      const o = objects[type].get(m[2]!);
+      const by = query.get('idProperty');
+      const unknown = by && unknownProperty(type, [by]);
+      if (unknown) return unknown;
+      if (by && !props[type].some((p) => p.name === by && p.hasUniqueValue)) return invalid(`Property "${by}" cannot be used as idProperty`);
+      const id = decodeURIComponent(m[2]!);
+      const o = by ? [...objects[type].values()].find((x) => x.properties[by] === id) : objects[type].get(id);
       if (!o) return error(404, 'OBJECT_NOT_FOUND', `Object not found. objectId: ${m[2]}`);
       // Only the properties asked for come back, as in the real service.
       return json(200, { ...o, properties: only(type, o, (query.get('properties') ?? '').split(',')) });
