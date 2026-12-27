@@ -9,7 +9,7 @@
 //                       this process's memory, so a cookie could not outlive a restart anyway.
 //   TRUST_PROXY=1       read the visitor's address from X-Visitor-Address, which the gateway must overwrite on every
 //                       request (infra/service.tf). Without it the rate limit counts every visitor as one address.
-//   PORT (8080), HOST (0.0.0.0), MAX_SANDBOXES (50), SANDBOX_TTL_MS (3600000)
+//   PORT (8080), HOST (0.0.0.0), MAX_SANDBOXES (30), SANDBOX_TTL_MS (3600000)
 import { randomBytes } from 'node:crypto';
 import postgres from 'postgres';
 import { buildServer } from './api/server.ts';
@@ -57,7 +57,7 @@ const app = buildServer({
   logger: true,
 });
 console.log('demo customers left behind and deleted:', await deleteLeftoverSandboxes(sql));
-const stopLoop = startLoop(app.worlds);
+const stopLoop = startLoop(app.worlds, { visits: { clock, of: app.visit } });
 
 for (const signal of ['SIGINT', 'SIGTERM'] as const) {
   process.once(signal, async () => {
