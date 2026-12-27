@@ -113,6 +113,29 @@ expired", whether it failed or read a customer with no rows left. When a server 
 - The sweep leaves an event alone for 30 seconds, because its webhook may still be on the way, and never looks
   further back than the moment the customer connected.
 
+## Trouble at Stripe itself
+
+The sweep asks Stripe for its events also when nothing changes, so a quiet customer whose Stripe fails hears of it: in the
+demo within two minutes. A sweep without an answer stores nothing and moves nothing on. The next one starts at the same place,
+so what changed meanwhile arrives afterwards, once. The tick goes on as always: diagnosis, jobs of stopped workers, test calls.
+
+| At Stripe | What the sweep does | Incident |
+|---|---|---|
+| The key is refused (401, 403) | pauses the connection (`paused_auth`) and does not call Stripe again until a new key is entered; a new signing secret is no new key. One call tells whether the new key works | `AUTH_EXPIRED`, after one refusal |
+| Rate limit (429) | sets `not_before`, for the jobs too, and waits until then | `RATE_LIMITED`, after one |
+| Server errors, no connection, timeouts | goes on asking: it is its own test call, and pauses nothing | `PROVIDER_OUTAGE`, after three sweeps in a row, or when jobs opened the circuit |
+
+- The incident stays open until a call to Stripe is answered, also when no job waits. It is one incident for as long as that takes.
+- A timeout at Stripe is never `AMBIGUOUS_TIMEOUT`: Slipway only reads there, so no write is in doubt.
+- Before go-live a check can get through with the same key, because the missing permission was granted. The sweep then asks
+  again and lifts the pause.
+- A webhook rejected more than a day before the sweep can compare it (see Rejected webhooks) is named as missed, not as
+  rejected, because the rejected request is no longer kept. Its record still arrives.
+- An answer 200 from HubSpot without a list of fields counts as no answer. The next look asks again.
+
+`tests/scenarios/stripe-trouble.test.ts` plays each of the four with the demo's own loop, through `faults.breakStripe`. A
+visitor cannot switch them on, and the score and the stories do not play them.
+
 ## Rejected webhooks
 
 Anyone can post to the webhook address, so a request with a signature that does not match proves nothing by itself. It is
@@ -235,7 +258,8 @@ It runs on a free plan (512 MB, a tenth of a processor, a database that must not
 
 - **After a change or a job**, for 20 seconds: the queue on every beat of 250 ms, as nearly everything that waits for a
   time of its own is due by then. A tick and a look at the queue every five seconds find the rest: a lease that ends, a job that
-  waits a minute for a removed field. A sweep goes with the tick until one has seen the newest event in the simulated Stripe.
+  waits a minute for a removed field. A sweep goes with the tick until one has seen the newest event in the simulated Stripe,
+  and once a minute after that. After one without an answer the next two follow at once.
 - **At rest**, two minutes after the last change or job, or **away**, a minute after the visitor's last request: one tick and
   one look at the queue every 30 seconds. What comes due meanwhile goes out within a minute, and at once when the
   visitor comes back or changes anything.
@@ -267,8 +291,8 @@ TLS adds to the bytes:
 
 | One visitor's hour | Transactions | MB sent out by the database | Such hours in 5 GB |
 |---|---|---|---|
-| Goes live, ten minutes on Break it with a fault, a customer and a payment in each, then leaves | 3,900 | 0.95 | about 5,200 |
-| The same for twenty minutes, and the page stays open for the whole hour | 7,100 | 2.5 | about 2,000 |
+| Goes live, ten minutes on Break it with a fault, a customer and a payment in each, then leaves | 4,100 | 1.0 | about 5,000 |
+| The same for twenty minutes, and the page stays open for the whole hour | 7,300 | 2.5 | about 2,000 |
 
 | Asked for | Round trips to the database |
 |---|---|
@@ -287,7 +311,7 @@ settle, every record must match, and the product must have named the right cause
 another cause. `--world <seed>`
 plays one world again. `npm run score:nightly` injects 500 and records the run in `score/history`.
 
-What it does not cover: two faults at once on one customer (the stories do), values cleared in Stripe, and an email changed
+What it does not cover: trouble at Stripe itself, two faults at once on one customer (the stories do), values cleared in Stripe, and an email changed
 to one that another contact already has. Several customers side by side are covered by `tests/scenarios/two-visitors.test.ts`.
 
 A stopped worker (`worker_crash`) stops during the next job it gets. In the score and the stories that is before any one of

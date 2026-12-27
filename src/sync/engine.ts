@@ -2,7 +2,7 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } from 'node:crypto';
 import { ProviderError } from '../core/types.ts';
 import type {
-  Attempt, Clock, Evidence, Flow, HubSpotClient, HubSpotObject, HttpResponse, MappingDoc, Provider, StripeClient,
+  Attempt, Clock, ErrorClass, Evidence, Flow, HubSpotClient, HubSpotObject, HttpResponse, MappingDoc, Provider, StripeClient,
   StripeCustomer, StripeEvent, StripePaymentIntent, SyncEngine, TenantId, Transport,
 } from '../core/types.ts';
 import { withSystem, withTenant } from '../db/pool.ts';
@@ -16,7 +16,8 @@ import { claim, complete, completeIn, enqueue, fail, reapExpired } from '../queu
 import type { Job } from '../queue/jobs.ts';
 
 export const LEASE_MS = 60_000;
-const CIRCUIT_AT = 3; // failures in a row before the circuit opens
+export const CIRCUIT_AT = 3; // failures in a row before the circuit opens
+const NO_ANSWER: ErrorClass[] = ['server', 'connection', 'timeout'];
 export const PROBE_EVERY_MS = 15_000;
 const FLOW_RETRY_MS = 60_000;
 /** An event younger than this may still be on its way as a webhook, so the sweep does not call it missed yet. */
@@ -126,10 +127,11 @@ export async function provisionTenant(
 }
 
 /**
- * Nothing but timeouts from a provider can be an outage or answers lost on the way back. The next answer
- * tells which, so diagnosis waits for one, but not for ever.
+ * Nothing but timeouts from HubSpot can be an outage or answers lost on the way back. The next answer
+ * tells which, so diagnosis waits for one, but not for ever. Stripe is only read from: nothing to wait for.
  */
 function undecided(attempts: Attempt[], provider: Provider, now: Date): boolean {
+  if (provider === 'stripe') return false;
   const mine = attempts.filter((a) => a.provider === provider);
   return mine.length > 0 && mine.every((a) => a.errorClass === 'timeout')
     && mine.every((a) => now.getTime() - a.at.getTime() < TIMEOUT_VERDICT_MS);
@@ -138,6 +140,10 @@ function undecided(attempts: Attempt[], provider: Provider, now: Date): boolean 
 /** SQL for an incident's records plus these, each once. */
 const merged = (tx: Tx, more: string[] | ReturnType<Tx>) =>
   tx`array(select distinct r collate "C" from unnest(affected || ${more as string[]}::text[]) r order by 1)`;
+
+/** SQL for how the newest call to Stripe failed. Null when it did not, or when there was none. */
+const lastAtStripe = (tx: Tx, tenantId: TenantId) => tx`(
+  select error_class from attempts where tenant_id = ${tenantId} and provider = 'stripe' order by at desc, id desc limit 1)`;
 
 /** Which job an event asks for. Events are hints: the handler fetches the object itself. */
 function targetOf(event: StripeEvent): { kind: string; key: string } | null {
@@ -489,7 +495,8 @@ export function createSyncEngine(deps: EngineDeps, tenants: TenantId[]): SyncEng
   const rand = deps.rand ?? Math.random;
   const { syncCustomer, syncPayment } = createHandlers(deps);
   // ponytail: failures in a row are counted in memory, per process. Move to the connections row when
-  // more than one worker process shares a tenant.
+  // more than one worker process shares a tenant. The sweep has a count of its own: its success says nothing about the
+  // calls that jobs make, nor theirs about the event log.
   const failures = new Map<string, number>();
   /** When each customer's HubSpot was last asked which fields it has, in ms. */
   const lookedAt = new Map<TenantId, number>();
@@ -537,6 +544,21 @@ export function createSyncEngine(deps: EngineDeps, tenants: TenantId[]): SyncEng
     }
   }
 
+  const sweepOf = (tenantId: TenantId) => `${tenantId}:sweep`;
+
+  /** What a refused login or a rate limit does to the connection. Resolves when its jobs may try again, or null for any other error. */
+  async function hold(tenantId: TenantId, e: ProviderError, now: Date): Promise<Date | null> {
+    if (e.errorClass === 'auth') {
+      await withTenant(sql, tenantId, (tx) =>
+        tx`update connections set status = 'paused_auth' where provider = ${e.provider} and status = 'active'`);
+      return now;
+    }
+    if (e.errorClass !== 'rate_limit') return null;
+    const until = new Date(now.getTime() + (e.retryAfterMs ?? 10_000));
+    await withTenant(sql, tenantId, (tx) => tx`update connections set not_before = ${until} where provider = ${e.provider}`);
+    return until;
+  }
+
   async function onError(job: Job, workerId: string, e: unknown): Promise<void> {
     const now = clock.now();
     const message = e instanceof Error ? e.message : String(e);
@@ -551,19 +573,12 @@ export function createSyncEngine(deps: EngineDeps, tenants: TenantId[]): SyncEng
     }
     if (e instanceof ProviderError) {
       const provider = e.provider;
-      if (e.errorClass === 'auth') {
-        await withTenant(sql, job.tenantId, (tx) =>
-          tx`update connections set status = 'paused_auth' where provider = ${provider} and status = 'active'`);
-        await release(job, message, now);
-        return;
-      }
-      if (e.errorClass === 'rate_limit') {
-        const until = new Date(now.getTime() + (e.retryAfterMs ?? 10_000));
-        await withTenant(sql, job.tenantId, (tx) => tx`update connections set not_before = ${until} where provider = ${provider}`);
+      const until = await hold(job.tenantId, e, now);
+      if (until) {
         await release(job, message, until);
         return;
       }
-      if (e.errorClass === 'server' || e.errorClass === 'connection' || e.errorClass === 'timeout') {
+      if (NO_ANSWER.includes(e.errorClass)) {
         const key = `${job.tenantId}:${provider}`;
         const count = (failures.get(key) ?? 0) + 1;
         failures.set(key, count);
@@ -646,16 +661,35 @@ export function createSyncEngine(deps: EngineDeps, tenants: TenantId[]): SyncEng
     },
 
     async sweep(tenantId) {
-      const { stripe } = await clientsFor(deps, tenantId, null);
       const [conn] = await withTenant(sql, tenantId, (tx) =>
-        tx<{ sweep_checkpoint: string | null }[]>`select sweep_checkpoint from connections where provider = 'stripe'`);
+        tx<{ sweep_checkpoint: string | null; status: string; wait: boolean | null; last: ErrorClass | null }[]>`
+          select sweep_checkpoint, status, not_before > ${clock.now()} as wait, ${lastAtStripe(tx, tenantId)} as last
+          from connections where provider = 'stripe'`);
+      // A refused key is refused until there is another one, or until a go-live check got through with it.
+      const refused = conn?.status === 'paused_auth';
+      if (conn?.wait || (refused && conn.last === 'auth')) return null;
+      const { stripe } = await clientsFor(deps, tenantId, null);
       const since = conn?.sweep_checkpoint == null ? undefined : Number(conn.sweep_checkpoint);
       const events: StripeEvent[] = [];
-      for (let after: string | undefined; ;) {
-        const page = await stripe.listEvents({ createdGte: since, startingAfter: after, limit: 100 });
-        events.push(...page.data);
-        if (!page.has_more || page.data.length === 0) break;
-        after = page.data.at(-1)!.id;
+      try {
+        for (let after: string | undefined; ;) {
+          const page = await stripe.listEvents({ createdGte: since, startingAfter: after, limit: 100 });
+          events.push(...page.data);
+          if (!page.has_more || page.data.length === 0) break;
+          after = page.data.at(-1)!.id;
+        }
+      } catch (e) {
+        // Trouble at Stripe is told by its incident. The checkpoint stays, so the next sweep lists the same events and more.
+        if (!(e instanceof ProviderError)) throw e;
+        if (await hold(tenantId, e, clock.now())) return null;
+        if (!NO_ANSWER.includes(e.errorClass)) throw e;
+        failures.set(sweepOf(tenantId), (failures.get(sweepOf(tenantId)) ?? 0) + 1);
+        return null;
+      }
+      failures.delete(sweepOf(tenantId));
+      if (refused) {
+        await withTenant(sql, tenantId, (tx) =>
+          tx`update connections set status = 'active' where provider = 'stripe' and status = 'paused_auth'`);
       }
       const now = clock.now();
       const settled = events.filter((e) => now.getTime() - e.created * 1000 >= SWEEP_GRACE_MS);
@@ -736,7 +770,10 @@ export function createSyncEngine(deps: EngineDeps, tenants: TenantId[]): SyncEng
             outOfOrderEvents: fresh.filter((r) => r.out_of_order).map(seen),
             sweepRecovered: fresh.filter((r) => r.disposition === 'recovered' && !r.reason).map(seen),
             expiredLeases: crashed.filter((j) => j.tenant_id === id).map((j) => ({ jobId: j.id, at: now, record: j.object_key })),
-            openCircuits: paused.filter((c) => c.tenant_id === id).map((c) => c.provider),
+            openCircuits: [
+              ...paused.filter((c) => c.tenant_id === id).map((c) => c.provider),
+              ...((failures.get(sweepOf(id)) ?? 0) >= CIRCUIT_AT ? ['stripe' as const] : []),
+            ],
             emailConflicts: [...conflicts],
             givenUp: dead.toSorted((a, b) => Number(a.seq) - Number(b.seq)),
           };
@@ -781,12 +818,15 @@ export function createSyncEngine(deps: EngineDeps, tenants: TenantId[]): SyncEng
           const busy = await tx`select 1 from jobs where tenant_id = ${id} and state in ('ready', 'running') limit 1`;
           if (busy.length) continue;
           // After a new secret the sweep still has to find what was rejected just before it: the same incident, not a second one.
+          // Trouble at Stripe is over when Stripe has answered, not when no call was made since the last tick: the sweep asks.
           await tx`
             update incidents i set state = 'resolved', resolved_at = ${now}, actions = actions || 'Resolved: the cause was no longer seen and no job was waiting.'::text
             where tenant_id = ${id} and state <> 'resolved' and cause <> 'GAVE_UP'
               and not (cause = any(${findings.map((f) => f.cause)}::text[]))
               and not (cause = 'SIGNATURE_MISMATCH' and exists (select 1 from connections c where c.tenant_id = i.tenant_id
-                and c.provider = i.provider and c.webhook_secret_at > ${new Date(now.getTime() - SWEEP_GRACE_MS)}))`;
+                and c.provider = i.provider and c.webhook_secret_at > ${new Date(now.getTime() - SWEEP_GRACE_MS)}))
+              and not (provider = 'stripe' and cause in ('AUTH_EXPIRED', 'PROVIDER_OUTAGE', 'RATE_LIMITED')
+                and coalesce(${lastAtStripe(tx, id)}, '') = any(${['auth', 'rate_limit', ...NO_ANSWER]}::text[]))`;
         }
         // Only where something is remembered, and not while HubSpot may not be called.
         return tx<{ tenant: TenantId; type: string; doc: MappingDoc; oldest: Date }[]>`
@@ -819,7 +859,7 @@ export function createSyncEngine(deps: EngineDeps, tenants: TenantId[]): SyncEng
         await tx`
           update connections set secrets_encrypted = ${seal(deps.secretsKey, merged)},
             webhook_secret_at = case when ${newSecret} then ${clock.now()} else webhook_secret_at end,
-            status = case when status = 'paused_auth' then 'active' else status end
+            status = case when status = 'paused_auth' and ${!!secrets.token} then 'active' else status end
           where provider = ${provider}`;
         await tx`
           update incidents set actions = actions || ${`${provider === 'stripe' ? 'Stripe' : 'HubSpot'} was reconnected with new credentials.`}::text

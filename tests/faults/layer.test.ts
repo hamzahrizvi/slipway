@@ -6,7 +6,7 @@ import type { FaultId, HttpRequest, HttpResponse, HubSpotSimAdmin, StripeSimAdmi
 function setup(seed = 1) {
   const calls: string[] = [];
   let ms = 1_000;
-  const stripe = { rotateWebhookSecret: () => void calls.push('rotate') } as unknown as StripeSimAdmin;
+  const stripe = { rotateWebhookSecret: () => void calls.push('rotate'), rotateApiKey: () => void calls.push('new key') } as unknown as StripeSimAdmin;
   const hubspot = {
     revokeToken: (t: string) => void calls.push(`revoke ${t}`),
     archiveProperty: (o: string, n: string) => void calls.push(`archive ${o}.${n}`),
@@ -229,6 +229,25 @@ describe('seed', () => {
     const traces = new Set<string>();
     for (let s = 1; s <= 5; s++) traces.add(await trace(s));
     expect(traces.size).toBeGreaterThan(1);
+  });
+});
+
+describe('trouble at Stripe itself', () => {
+  it('fails every call to Stripe and none to HubSpot until it is over, and is no fault of the answer key', async () => {
+    const { layer, calls, next, seen } = setup();
+    const said: string[] = [];
+    for (const how of ['server_errors', 'timeouts', 'rate_limit', 'key_refused'] as const) {
+      layer.breakStripe(how);
+      said.push(await outcome(layer.outbound('stripe', next), read));
+      expect(await outcome(layer.outbound('hubspot', next), read)).toBe('200');
+    }
+    expect(said).toEqual(['500', 'timeout', '429', '200']); // a rolled key: Stripe itself refuses the old one
+    expect(calls).toEqual(['new key']);
+    layer.breakStripe('server_errors');
+    layer.breakStripe(null);
+    expect(await outcome(layer.outbound('stripe', next), read)).toBe('200');
+    expect(seen).toHaveLength(6);
+    expect(layer.truth()).toEqual([]);
   });
 });
 
