@@ -183,7 +183,7 @@ test('a refused change keeps its message, and a page that cannot load shows its 
   const alerts = page.getByRole('alert');
   const refuse = (url: string, status = 409) => page.route(url, (r) => r.request().method() === 'GET' ? r.fallback() : r.fulfill({ status, json: { error: 'Refused for the test.' } }));
   const open = (name: string) => page.getByRole('navigation').getByRole('link', { name, exact: true }).click();
-  const incident = { id: 'inc_0001', cause: 'AUTH_EXPIRED', side: 'customer_config', provider: 'hubspot', state: 'open', detectedAt: new Date().toISOString(), resolvedAt: null, summary: 'Test incident.', fix: 'None.', affected: ['cus_1'], actions: [] };
+  const incident = { id: 'inc_0001', cause: 'AUTH_EXPIRED', side: 'customer_config', provider: 'hubspot', state: 'open', detectedAt: new Date().toISOString(), resolvedAt: null, summary: 'Test incident.', fix: 'None.', affected: ['cus_1'], about: {}, actions: [] };
   const gate = (id: string, status: string) => ({ id, status, evidence: 'Test.', details: [], checkedAt: null });
   const ids = ['credentials', 'permissions', 'required_fields', 'mapping', 'dry_run', 'test_run', 'sign_off', 'live'];
   // Both refused changes and fetches that fail are made to wait longer than the slowest page reloads (2 seconds).
@@ -340,7 +340,7 @@ test('a change pressed without a connection says that no answer came, and no pag
 
 test('closing a refusal with the keyboard goes back to the button, or to the heading when that is gone', { timeout: 60_000 }, async () => {
   const { page, button, alerts, goTo, closeByKeyboard, focused } = await (await visitor()).tab('break-it');
-  const incident = (id: string) => ({ id, cause: 'AUTH_EXPIRED', side: 'customer_config', provider: 'hubspot', state: 'open', detectedAt: new Date().toISOString(), resolvedAt: null, summary: 'Test incident.', fix: 'None.', affected: ['cus_1'], actions: [] });
+  const incident = (id: string) => ({ id, cause: 'AUTH_EXPIRED', side: 'customer_config', provider: 'hubspot', state: 'open', detectedAt: new Date().toISOString(), resolvedAt: null, summary: 'Test incident.', fix: 'None.', affected: ['cus_1'], about: {}, actions: [] });
   let incidents = [incident('inc_1')];
   await page.route('**/api/incidents', (r) => r.fulfill({ json: incidents }));
   await page.route(/\/(reconnect|check|replay|rate_limit)$/, (r) => r.fulfill({ status: 409, json: { error: 'Refused for the test.' } }));
@@ -419,4 +419,60 @@ test('Reconnect says which account and when, and it stays, before go-live and wh
   await said('HubSpot').getByText(/still not answering/).waitFor();
   expect(await said('HubSpot').innerText()).not.toBe(before[1]);
   expect(await said('Stripe').innerText()).toBe(before[0]);
+});
+
+test('names what waits as it was typed, and the documents and the score fit a phone', { timeout: 60_000 }, async () => {
+  const { page, button, goTo } = await (await visitor()).tab('go-live');
+  await button('Run the remaining checks').click();
+  await page.getByLabel('Name of the person signing off').fill('Ada Example');
+  await button('Record sign-off').click();
+  await button('Go live').click();
+  await page.locator('main').getByText('Passed', { exact: true }).nth(7).waitFor();
+  await goTo('Break it');
+  await button('HubSpot down: off').click();
+  await button('HubSpot down: on').waitFor();
+  await page.getByRole('textbox', { name: 'Name', exact: true }).fill('<b>x</b>');
+  await button('Add customer').click();
+  await page.getByRole('row').filter({ hasText: '<b>x</b>' }).waitFor();
+  const long = 'N'.repeat(180);
+  await page.getByRole('textbox', { name: 'Name', exact: true }).fill(long);
+  await button('Add customer').click();
+  await page.getByRole('row').filter({ hasText: long }).waitFor();
+  const picker = page.locator('form').filter({ hasText: 'Take a payment' }).getByLabel('Customer');
+  for (const [name, amount] of [['Ilse Brandvold', '49'], ['<b>x</b>', '50'], [long, '51']] as const) {
+    await picker.selectOption({ label: name });
+    await page.getByLabel('Amount in EUR').fill(amount);
+    await button('Take payment').click();
+    await page.getByRole('row').filter({ hasText: `${amount}.00 EUR` }).filter({ hasText: name }).first().waitFor();
+  }
+  await goTo('Incidents');
+  await page.getByRole('link', { name: /^Provider outage/ }).click({ timeout: 30_000 });
+  const lines = page.getByRole('article').locator('li');
+  for (const line of [/^cus_\w+ <b>x<\/b>$/, /^pi_\w+ 49\.00 EUR from Ilse Brandvold$/, /^pi_\w+ 50\.00 EUR from <b>x<\/b>$/, /^pi_\w+ 51\.00 EUR from N{180}$/]) await lines.filter({ hasText: line }).waitFor({ timeout: 30_000 });
+
+  const run = { id: 'run_1', startedAt: '2026-12-26T23:01:32.000Z', seed: 882279200, status: 'failed', faultsInjected: 500, recordsLost: 1, recordsDuplicated: 2, causesCorrect: 499, causesTotal: 500, note: `World 882279200: ${'W'.repeat(120)}` };
+  await page.route('**/api/score/runs', (r) => r.fulfill({ json: [run, { ...run, id: 'run_2', status: 'passed', note: null }] }));
+  /** How far the page, or anything in it that scrolls by itself, goes sideways. */
+  const sideways = () => page.evaluate(`Math.max(...[...document.querySelectorAll('*')].filter((e) => e === document.documentElement || getComputedStyle(e).overflowX !== 'visible').map((e) => e.scrollWidth - e.clientWidth))`);
+  for (const width of [390, 1280]) {
+    await page.setViewportSize({ width, height: 844 });
+    expect(await sideways(), `incident at ${width}`).toBe(0);
+    for (const name of ['mapping', 'test-report', 'runbook']) {
+      await page.goto(new URL(`/api/golive/documents/${name}`, address).href);
+      if (name === 'runbook') await page.getByText(/^Open incident since .*Provider outage/).waitFor();
+      expect(await sideways(), `${name} at ${width}`).toBe(0);
+      // Every column keeps its name: over the table, or in each cell where the table is taken apart.
+      expect(await page.locator('thead').first().isVisible()).toBe(width === 1280);
+      expect(await page.evaluate(`getComputedStyle(document.querySelector('td:last-child'), '::before').content`)).toBe(
+        width === 1280 ? 'none' : { mapping: '"What happens to the value"', 'test-report': '"When"', runbook: '"What to do"' }[name]);
+    }
+    await page.goto(`${address}#/score`);
+    await page.locator('.runs tbody tr').nth(1).waitFor();
+    expect(await sideways(), `score at ${width}`).toBe(0);
+    expect(await page.locator('.runs thead').isVisible()).toBe(width === 1280);
+    const labels = await page.locator('.runs tbody tr').first().locator('td').evaluateAll((all) => (all as unknown[]).map((td) => (globalThis as any).getComputedStyle(td, '::before').content.replaceAll('"', '')));
+    if (width === 390) expect(labels.map((l: string) => l.replace(/ ?:? *$/, ''))).toEqual(['Result', 'Faults injected', 'Records lost', 'Records duplicated', 'Causes identified', 'Note']);
+    await page.goto(`${address}#/incidents`);
+    await page.getByRole('article').waitFor();
+  }
 });

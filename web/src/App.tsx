@@ -521,7 +521,7 @@ function Incidents({ id }: { id: string | undefined }) {
             <ul className="plain">
               {shown.affected.map((r) => (
                 <li key={r}>
-                  <code>{r}</code>
+                  <code>{r}</code> {shown.about[r]}
                 </li>
               ))}
             </ul>
@@ -561,7 +561,7 @@ function Score() {
       </p>
       <Problem error={error} />
       {data?.length === 0 && <p>No nightly run has been recorded yet.</p>}
-      <div className="scroll" hidden={!data?.length}>
+      <div hidden={!data?.length}>
         <table className="runs">
           <thead>
             <tr>
@@ -580,14 +580,14 @@ function Score() {
                 <th scope="row">
                   {new Date(r.startedAt).toLocaleDateString()} <span className="meta">seed {r.seed}</span>
                 </th>
-                <td>{r.status === 'passed' ? <Mark tone="ok">Passed</Mark> : <Mark tone="bad">Failed</Mark>}</td>
-                <td>{r.faultsInjected}</td>
-                <td>{r.recordsLost}</td>
-                <td>{r.recordsDuplicated}</td>
-                <td>
+                <td data-label="Result">{r.status === 'passed' ? <Mark tone="ok">Passed</Mark> : <Mark tone="bad">Failed</Mark>}</td>
+                <td data-label="Faults injected">{r.faultsInjected}</td>
+                <td data-label="Records lost">{r.recordsLost}</td>
+                <td data-label="Records duplicated">{r.recordsDuplicated}</td>
+                <td data-label="Causes identified">
                   {r.causesCorrect} of {r.causesTotal}
                 </td>
-                <td>{r.note ?? ''}</td>
+                <td data-label="Note">{r.note ?? ''}</td>
               </tr>
             ))}
           </tbody>

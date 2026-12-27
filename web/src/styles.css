@@ -115,7 +115,7 @@ thead th { border-bottom: 2px solid var(--ink); }
 .feed li > .meta { display: block; }
 .feed-fault { border-left-color: var(--ink) !important; }
 .feed-recovery { border-left-color: var(--accent) !important; }
-.plain li { padding: 0.15rem 0; }
+.plain li { padding: 0.15rem 0; overflow-wrap: anywhere; }
 ol.plain { list-style: decimal; padding-left: 1.25rem; }
 
 .split { display: grid; gap: 1rem; align-items: start; }
@@ -126,5 +126,13 @@ ol.plain { list-style: decimal; padding-left: 1.25rem; }
 .list a[aria-current] { border: 2px solid var(--accent); }
 .card > button { margin-top: 0.75rem; }
 
-.scroll { overflow-x: auto; }
-.runs { min-width: 46rem; }
+.runs td { overflow-wrap: anywhere; }
+/* Where the table does not fit, each night is a block and each value says its column's name. */
+@media (max-width: 48rem) {
+  .runs thead { display: none; }
+  .runs tr, .runs th, .runs td { display: block; }
+  .runs tr { padding: 0.5rem 0; border-bottom: 1px solid var(--ink); }
+  .runs th, .runs td { padding: 0.15rem 0.6rem; border: 0; }
+  .runs td:empty { display: none; }
+  .runs td::before { content: attr(data-label) ': '; color: var(--muted); }
+}

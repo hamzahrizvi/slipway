@@ -7,6 +7,7 @@ import type { Sql } from '../db/pool.ts';
 import { diagnose } from '../diagnosis/diagnose.ts';
 import { MAX_ATTEMPTS } from '../queue/jobs.ts';
 import { LEASE_MS, PROBE_EVERY_MS, SWEEP_GRACE_MS } from '../sync/engine.ts';
+import { describeRecords } from './records.ts';
 
 /** Names and emails in here come from other people's accounts, so everything goes through this. */
 const h = (v: unknown) => String(v).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
@@ -14,11 +15,14 @@ const when = (d: Date | string) => `${new Date(d).toISOString().slice(0, 16).rep
 const list = (items: string[]) => `<ul>${items.map((i) => `<li>${h(i)}</li>`).join('')}</ul>`;
 const table = (head: string[], rows: string[][]) =>
   `<table><thead><tr>${head.map((c) => `<th scope="col">${h(c)}</th>`).join('')}</tr></thead><tbody>${
-    rows.map((r) => `<tr>${r.map((c) => `<td>${h(c)}</td>`).join('')}</tr>`).join('')}</tbody></table>`;
+    rows.map((r) => `<tr>${r.map((c, i) => `<td data-label="${h(head[i])}">${h(c)}</td>`).join('')}</tr>`).join('')}</tbody></table>`;
 
-const STYLE = `body{font:16px/1.5 system-ui,sans-serif;max-width:60rem;margin:2rem auto;padding:0 1rem;color:#111;background:#fff}
+const STYLE = `body{font:16px/1.5 system-ui,sans-serif;max-width:60rem;margin:2rem auto;padding:0 1rem;color:#111;background:#fff;overflow-wrap:anywhere}
 h2{margin-top:2rem}h3{margin-bottom:.2rem}table{border-collapse:collapse;width:100%}th,td{border:1px solid #999;padding:.4rem .6rem;text-align:left;vertical-align:top;overflow-wrap:break-word}
-th{background:#eee}.meta{color:#555}.draft{border:2px solid #111;padding:.5rem 1rem;font-weight:600}@media print{body{margin:0}h3,tr{break-inside:avoid}}`;
+th{background:#eee}.meta{color:#555}.draft{border:2px solid #111;padding:.5rem 1rem;font-weight:600}@media print{body{margin:0}h3,tr{break-inside:avoid}}
+/* On a phone each row is a block and each cell says its column's name. */
+@media screen and (max-width:40rem){thead{display:none}tr,td{display:block}tr{margin-bottom:1rem;border:1px solid #999}td{border:0}
+td:empty{display:none}td::before{content:attr(data-label);display:block;color:#555;font-size:.85rem}}`;
 
 const CHANGES: Record<Transform, string> = {
   identity: 'Copied as it is',
@@ -103,9 +107,12 @@ interface Now {
   connections: { provider: string; status: string }[];
   open: { cause: Cause; detected_at: Date; affected: string[] }[];
   dead: { object_key: string; last_error: string | null }[];
+  /** Whose records they are, by Stripe id. */
+  about: Record<string, string>;
 }
 
 function runbook(now: Now): string {
+  const named = (id: string) => (now.about[id] ? `${id} (${now.about[id]})` : id);
   const causes = (Object.keys(EXAMPLES) as Cause[]).map((cause) => {
     const f = diagnose({ ...NONE, ...EXAMPLES[cause] }).find((x) => x.cause === cause)!;
     // Whose side a give-up is on follows from its last error, so the example cannot say.
@@ -118,8 +125,8 @@ function runbook(now: Now): string {
     ...now.connections.map((c) => `${c.provider === 'stripe' ? 'Stripe' : 'HubSpot'} connection: ${c.status.replace('_', ', ')}.`),
   ])}
   <h2>What needs attention, as of this document</h2>${now.open.length || now.dead.length ? list([
-    ...now.open.map((i) => `Open incident since ${when(i.detected_at)}: ${CAUSE_TITLES[i.cause]}. Records: ${i.affected.join(', ') || 'none'}.`),
-    ...now.dead.map((j) => `Given up after ${MAX_ATTEMPTS} attempts: ${j.object_key} (${j.last_error ?? 'no error recorded'}).`),
+    ...now.open.map((i) => `Open incident since ${when(i.detected_at)}: ${CAUSE_TITLES[i.cause]}. Records: ${i.affected.map(named).join(', ') || 'none'}.`),
+    ...now.dead.map((j) => `Given up after ${MAX_ATTEMPTS} attempts: ${named(j.object_key)}: ${j.last_error ?? 'no error recorded'}.`),
   ]) : '<p>Nothing.</p>'}
   <h2>When something goes wrong</h2><p>The Incidents page names the cause. What each one looks like and what to do:</p>
   ${table(['Problem', 'What you see, for example', 'Whose side', 'What to do'], causes)}
@@ -147,16 +154,18 @@ export async function renderDocument(sql: Sql, clock: Clock, tenantId: TenantId,
       const runs = await tx<Run[]>`select gate, passed, evidence->>'text' as text, checked_at from gate_results order by id`;
       return ['Test report', testReport(gates, runs), t!] as const;
     }
+    const open = await tx<Now['open']>`select cause, detected_at, affected from incidents where state <> 'resolved' order by detected_at`;
+    // Only while it still matters: a later job for the same record that went through settles it.
+    const dead = await tx<Now['dead']>`
+      select distinct on (object_key) object_key, last_error from jobs d where state = 'dead'
+        and not exists (select 1 from jobs n where n.kind = d.kind and n.object_key = d.object_key and n.seq > d.seq and n.state <> 'dead')
+      order by object_key, seq desc`;
     return ['Runbook', runbook({
       liveAt: t!.live_at,
       accounts: gates.find((g) => g.id === 'credentials' && g.status === 'passed')?.evidence ?? null,
       connections: await tx`select provider, status from connections order by provider desc`,
-      open: await tx`select cause, detected_at, affected from incidents where state <> 'resolved' order by detected_at`,
-      // Only while it still matters: a later job for the same record that went through settles it.
-      dead: await tx`
-        select distinct on (object_key) object_key, last_error from jobs d where state = 'dead'
-          and not exists (select 1 from jobs n where n.kind = d.kind and n.object_key = d.object_key and n.seq > d.seq and n.state <> 'dead')
-        order by object_key, seq desc`,
+      open, dead,
+      about: await describeRecords(tx, [...open.flatMap((i) => i.affected), ...dead.map((j) => j.object_key)]),
     }), t!] as const;
   });
   const draft = tenant.live_at ? '' : '<p class="draft">Draft: this customer has not gone live yet.</p>';

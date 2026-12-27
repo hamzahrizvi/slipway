@@ -53,7 +53,7 @@ every start gives `slipway_app` that password and leaves `slipway_lab` without o
 | `tenants` | One per customer | `id`, `name`, `created_at`, `expires_at` (set on sandbox tenants only, in the insert that makes one), `live_at` (null until go-live passes) |
 | `connections` | One per tenant and provider | `status` (`active`, `paused_auth`, `paused_outage`, `disconnected`), `not_before` (rate-limit pause), encrypted secrets, `webhook_secret_at` (when the signing secret on file was entered), `api_base_url` |
 | `mappings` | Versioned `MappingDoc` per tenant and flow | unique `(tenant_id, flow, version)`, `active` flag, `flow_paused` |
-| `inbox_events` | Every webhook received | unique `(tenant_id, provider, event_id)`; `disposition` (`accepted`, `duplicate`, `rejected`, `recovered`); raw body, of a rejected one only the event id it names |
+| `inbox_events` | Every webhook received, and the events the sweep and the test run found in Stripe's log | unique `(tenant_id, provider, event_id)`; `disposition` (`accepted`, `duplicate`, `rejected`, `recovered`); raw body, of a rejected one only the event id it names |
 | `jobs` | The queue | `kind`, `object_key`, `state` (`ready`, `running`, `done`, `dead`), `run_at`, `attempts`, `locked_by`, `locked_at`, `last_error`, `diagnosed` (a dead job that has raised its incident); unique partial index on `(tenant_id, kind, object_key) where state = 'ready'` |
 | `links` | Stripe id to HubSpot id | unique `(tenant_id, stripe_type, stripe_id)`; `synced_at`; `email_held_by`, the contact that has a customer's email, and `synced_hash`, a hash of the email seen on it then |
 | `attempts` | Every outbound call | the `Attempt` type plus `tenant_id`, `job_id` |
@@ -205,6 +205,9 @@ HubSpot allows one contact per email; Stripe allows any number of customers with
 
 - The mapping document, test report and runbook are HTML pages written from the database at the moment they are
   opened. They are drafts until go-live. The runbook's advice is the answer of the diagnosis rules themselves.
+- The test run also stores what Stripe's event log still has from before the customer connected: customers added and
+  changed, and payments, the newest 100. They are there to name records (see Replay): no job is queued for them, they
+  are no evidence, and they do not count as the last event received. Stripe's log goes back 30 days.
 
 ## Replay
 
@@ -212,6 +215,10 @@ HubSpot allows one contact per email; Stripe allows any number of customers with
   waiting for it.
 - Replaying queues those records again. Each job reads the record from Stripe as it is now and writes to the same HubSpot
   record, so a replay is safe at any time, before the cause is fixed included.
+- The Incidents page and the runbook's "What needs attention" say whose each record is: a payment's amount, currency and
+  customer's name, a customer's name. This comes from the newest event stored about the record (`src/golive/records.ts`),
+  so no provider is called. The amount is what was paid, also after a refund. A payment without a customer says so. A
+  record without a stored event, or a customer without a name, is shown by its code alone.
 
 ## The demo server
 
@@ -257,11 +264,11 @@ TLS adds to the bytes:
 
 | Asked for | Round trips to the database |
 |---|---|
-| Refresh of Connections / Go-live / Incidents / Score | 6 / 8 / 4 / 0 |
+| Refresh of Connections / Go-live / Incidents / Score | 6 / 8 / 4, and up to 2 more once an incident lists a record / 0 |
 | Refresh of Break it | 6 when something happened since the last one, otherwise 0 |
 | A new visitor's customer | 36 |
 | Checks: credentials, permissions, required fields, mapping | 36, 48, 36, 84 |
-| Checks: dry run, test run, sign-off, live | 256, 932, 25, 135 |
+| Checks: dry run, test run, sign-off, live | 256, 949, 25, 135 |
 | One payment | 6 for the request and 68 to bring it to HubSpot |
 
 ## The score

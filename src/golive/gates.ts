@@ -9,6 +9,7 @@ import { withTenant } from '../db/pool.ts';
 import type { Tx } from '../db/pool.ts';
 import { applyMapping, validateMapping } from '../mapping/mapping.ts';
 import { renderDocument } from './documents.ts';
+import { HISTORY } from './records.ts';
 import { clientsFor, createHandlers, HOLDER, OUR_PROPERTIES } from '../sync/engine.ts';
 import type { EngineDeps } from '../sync/engine.ts';
 
@@ -72,6 +73,23 @@ export function createGoLive(deps: EngineDeps): GoLive {
     for (const id of ids) payments.push(await c.stripe.getPaymentIntent(id));
     const page = await c.stripe.listCustomers({ limit: SAMPLE - payments.length });
     return { customers: page.data.reverse(), payments: payments.reverse(), more: page.has_more };
+  }
+
+  /**
+   * Stores what Stripe's log still has from before the customer connected, so an incident about an old customer can name it.
+   * No webhook will bring these and no sweep looks so far back. No job is queued, and diagnosis leaves them alone.
+   */
+  // ponytail: the newest 100, and Stripe's log goes back 30 days. An older customer is shown by its code until it changes.
+  async function keepHistory(c: Clients, tenantId: TenantId): Promise<void> {
+    const { data } = await c.stripe.listEvents({ types: ['customer.created', 'customer.updated', 'payment_intent.succeeded'], limit: 100 });
+    await withTenant(sql, tenantId, async (tx) => {
+      const [conn] = await tx<{ created_at: Date }[]>`select created_at from connections where provider = 'stripe'`;
+      const rows = data.filter((e) => e.created < Math.floor(conn!.created_at.getTime() / 1000)).map((e) => ({
+        tenant_id: tenantId, provider: 'stripe', event_id: e.id, event_type: e.type, event_created: new Date(e.created * 1000),
+        disposition: 'recovered', reason: HISTORY, object_key: String(e.data.object.id), diagnosed: true, body: JSON.stringify(e), received_at: clock.now(),
+      }));
+      if (rows.length) await tx`insert into inbox_events ${tx(rows)} on conflict do nothing`;
+    });
   }
 
   const nothing: Outcome = { passed: false, text: 'Stripe has no customers or payments yet, so there is nothing to try. Add one, then run this check again.' };
@@ -176,6 +194,7 @@ export function createGoLive(deps: EngineDeps): GoLive {
     async test_run(c, tenantId) {
       const s = await sample(c);
       if (!s.customers.length && !s.payments.length) return nothing;
+      await keepHistory(c, tenantId);
       const problems: string[] = [];
       const types: Record<HubSpotObjectType, Map<string, HubSpotProperty['type']>> = { contacts: new Map(), deals: new Map() };
       for (const t of ['contacts', 'deals'] as const) for (const p of await c.hubspot.listProperties(t)) types[t].set(p.name, p.type);
