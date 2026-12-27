@@ -204,6 +204,8 @@ export interface HubSpotProperty {
   fieldType: string;
   groupName: string;
   hasUniqueValue: boolean;
+  /** ISO 8601. HubSpot does not promise it. One that was removed and made again has the later time. */
+  createdAt?: string;
   modificationMetadata?: { readOnlyValue: boolean };
 }
 
@@ -214,13 +216,16 @@ export interface HubSpotClient {
     objectType: HubSpotObjectType,
     p: Pick<HubSpotProperty, 'name' | 'label' | 'type' | 'fieldType' | 'groupName'> & { hasUniqueValue?: boolean },
   ): Promise<HubSpotProperty>;
-  /** Create or update keyed on a unique property. Safe to repeat: the same call twice leaves one record. */
+  /**
+   * Create or update keyed on a unique property. Safe to repeat: the same call twice leaves one record. `properties` is
+   * what the record has after it, as HubSpot answers.
+   */
   upsert(
     objectType: HubSpotObjectType,
     idProperty: string,
     idValue: string,
     properties: Record<string, string>,
-  ): Promise<{ id: string; created: boolean }>;
+  ): Promise<{ id: string; created: boolean; properties: HubSpotObject['properties'] }>;
   update(objectType: HubSpotObjectType, id: string, properties: Record<string, string>): Promise<HubSpotObject>;
   /** Only a few default properties come back unless the others are named. */
   search(objectType: HubSpotObjectType, propertyName: string, value: string, properties?: string[]): Promise<HubSpotObject[]>;

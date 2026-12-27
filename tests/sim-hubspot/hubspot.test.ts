@@ -100,7 +100,7 @@ describe('properties', () => {
   it('creates a property once, then refuses the same name with 409', async () => {
     const created = await call('POST', '/crm/v3/properties/contacts', uniqueProp('stripe_customer_id'));
     expect(created.status).toBe(201);
-    expect(created.json).toEqual(uniqueProp('stripe_customer_id'));
+    expect(created.json).toEqual({ ...uniqueProp('stripe_customer_id'), createdAt: '2030-01-01T00:00:00.000Z' });
     const again = await call('POST', '/crm/v3/properties/contacts', uniqueProp('stripe_customer_id'));
     expect(again.status).toBe(409);
     expect(again.json.category).toBe('CONFLICT');
