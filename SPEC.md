@@ -56,7 +56,7 @@ every start gives `slipway_app` that password and leaves `slipway_lab` without o
 | `inbox_events` | Every webhook received | unique `(tenant_id, provider, event_id)`; `disposition` (`accepted`, `duplicate`, `rejected`, `recovered`); raw body, of a rejected one only the event id it names |
 | `jobs` | The queue | `kind`, `object_key`, `state` (`ready`, `running`, `done`, `dead`), `run_at`, `attempts`, `locked_by`, `locked_at`, `last_error`, `diagnosed` (a dead job that has raised its incident); unique partial index on `(tenant_id, kind, object_key) where state = 'ready'` |
 | `links` | Stripe id to HubSpot id | unique `(tenant_id, stripe_type, stripe_id)`; `synced_at`; `email_held_by`, the contact that has a customer's email, and `synced_hash`, a hash of the email seen on it then; `remembered`, what each side held at the last sync (see Two-way rules) |
-| `attempts` | Every outbound call | the `Attempt` type plus `tenant_id`, `job_id` |
+| `attempts` | Every outbound call, except the regular look at HubSpot's list of fields (see Two-way rules) | the `Attempt` type plus `tenant_id`, `job_id` |
 | `incidents` | Open and past findings | `cause`, `side`, `provider`, `state` (`open`, `recovering`, `resolved`), `detected_at`, `resolved_at`, `summary`, `fix` |
 | `gate_results` | Go-live checklist | `gate`, `passed`, `evidence jsonb`, `checked_at` |
 | `audit_log` | Who did what | append-only: a trigger refuses `UPDATE` and `DELETE` |
@@ -151,9 +151,11 @@ values of a mapping are not in it. Nothing reads it yet.
 - An email that waits for another contact is remembered as each side has it: the new one in Stripe, the old one in HubSpot.
 - Nothing is remembered (null) for a customer that shares another one's contact, for one that was deleted in Stripe, and for
   a link from before this was kept, until its next sync.
-- When HubSpot refuses a write because a field was removed, that field is remembered as empty in HubSpot on every link of
-  that kind, because its values are gone. So nobody takes it for a person emptying the field record by record. A field
-  that is removed and put back while nothing is written to it goes unnoticed.
+- When a mapped field is removed in HubSpot, it is remembered as empty in HubSpot on every link of that kind, because its
+  values are gone. So nobody takes it for a person emptying the field record by record. It is noticed when HubSpot refuses a
+  write for it, and otherwise by the tick, which asks HubSpot every 30 seconds which fields it has. A field that was put back
+  is told by its `createdAt`: a link synced before that has lost its value. That look makes no `attempts` row and no
+  incident, waits while the connection is paused, and is not made for a customer with nothing remembered.
 
 | Setting | `base` | Stripe / HubSpot against `base` | Write | Remember |
 |---|---|---|---|---|

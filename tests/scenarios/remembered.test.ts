@@ -84,6 +84,78 @@ it('a field that was removed in HubSpot is remembered as empty there on every re
   expect(now[p.id]).toEqual(before[p.id]);
 }, 60_000);
 
+const quiet: [string, (w: World, customer: string) => void][] = [
+  ['nothing happens', () => {}],
+  ['a customer is added', (w) => { w.stripe.admin.createCustomer({ email: 'new@example.test', name: 'New One' }); }],
+  ['a payment without a description is taken', (w, customer) => { w.stripe.admin.createSucceededPayment({ customer, amount: 900, currency: 'eur' }); }],
+];
+for (const minutes of [0, 2]) {
+  it.each(quiet)(`a field removed for ${minutes} minutes in which no write is refused is remembered as empty on every deal: %s`, async (_, meanwhile) => {
+    const clock = createManualClock();
+    const w = await createWorld({ sql: db.sql, clock, seed: 51 });
+    const s = w.stripe.admin;
+    const c = s.createCustomer({ email: 'ada@example.test', name: 'Ada Plain' });
+    const p = s.createSucceededPayment({ customer: c.id, amount: 4_900, currency: 'eur', description: 'Order 1' });
+    await w.settle();
+    expect((await remembered(db, w))[p.id]!.hubspot.dealname).toBe('Order 1');
+
+    w.faults.inject('schema_drift');
+    meanwhile(w, c.id);
+    if (minutes) {
+      await w.settle(); // while the field is still away
+      expect(await remembered(db, w)).toEqual(held(w));
+      clock.advance(minutes * 60_000);
+    }
+    await w.cure('schema_drift');
+    const after = s.createSucceededPayment({ customer: c.id, amount: 1_900, currency: 'eur', description: 'Order 2' });
+    await w.settle();
+    const now = await remembered(db, w);
+    expect(now).toEqual(held(w));
+    expect(now[p.id]).toMatchObject({ stripe: { dealname: 'Order 1' }, hubspot: { dealname: '' } });
+    expect(now[after.id]!.hubspot.dealname).toBe('Order 2');
+    expect(await db.admin`select 1 from attempts where error_class is not null`).toHaveLength(0);
+    expect(await db.admin`select 1 from incidents`).toHaveLength(0);
+  }, 60_000);
+}
+
+it('a value that a person empties stays remembered, because the field is still there', async () => {
+  const w = await world(52);
+  const c = w.stripe.admin.createCustomer({ email: 'ada@example.test', name: 'Ada Plain', phone: '555-0101' });
+  await w.settle();
+  const before = await remembered(db, w);
+  w.hubspot.admin.updateContact(contactOf(w, c.id).id, { phone: '' });
+  await w.settle();
+  expect(await remembered(db, w)).toEqual(before);
+}, 60_000);
+
+it('looking for removed fields leaves no trace, a refused look included, and is done again when HubSpot answers', async () => {
+  const w = await world(53);
+  const lists: number[] = [];
+  const real = w.hubspot.handle;
+  w.hubspot.handle = async (req, o) => {
+    const res = await real(req, o);
+    if (req.method === 'GET' && req.url.includes('/properties/')) lists.push(res.status);
+    return res;
+  };
+  const c = w.stripe.admin.createCustomer({ email: 'ada@example.test', name: 'Ada Plain' });
+  const p = w.stripe.admin.createSucceededPayment({ customer: c.id, amount: 4_900, currency: 'eur', description: 'Order 1' });
+  await w.settle();
+  const calls = () => db.admin`select route from attempts where provider = 'hubspot' order by id`;
+  const before = [...await calls()];
+  w.faults.inject('auth_expired');
+  await w.settle();
+  expect(lists).toContain(401);
+  expect([...await calls()]).toEqual(before);
+  expect(await db.admin`select 1 from incidents`).toHaveLength(0);
+
+  w.faults.inject('schema_drift');
+  await w.cure('schema_drift');
+  await w.cure('auth_expired');
+  await w.settle();
+  expect(lists.at(-1)).toBe(200);
+  expect((await remembered(db, w))[p.id]!.hubspot.dealname).toBe('');
+}, 60_000);
+
 for (const fault of Object.keys(FAULT_TRUTH) as FaultId[]) {
   it(`${fault}: once it is over, what is remembered is what the two sides hold`, async () => {
     const clock = createManualClock();

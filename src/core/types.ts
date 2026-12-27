@@ -204,6 +204,8 @@ export interface HubSpotProperty {
   fieldType: string;
   groupName: string;
   hasUniqueValue: boolean;
+  /** ISO 8601. HubSpot does not promise it. One that was removed and made again has the later time. */
+  createdAt?: string;
   modificationMetadata?: { readOnlyValue: boolean };
 }
 

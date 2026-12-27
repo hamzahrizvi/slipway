@@ -23,6 +23,8 @@ const FLOW_RETRY_MS = 60_000;
 export const SWEEP_GRACE_MS = 30_000;
 const TIMEOUT_VERDICT_MS = 60_000;
 const KEEP_REJECTED_MS = 24 * 60 * 60_000;
+/** How often HubSpot is asked which fields it has. */
+const FIELDS_EVERY_MS = 30_000;
 
 export interface EngineDeps {
   sql: Sql;
@@ -212,6 +214,19 @@ interface Remembered { stripe: Record<string, string>; hubspot: Record<string, s
 const ODD_TEXT = String.raw`\\u(0000|d[89a-f])`; // how JSON.stringify writes a zero character and half an emoji
 const emailHash = (email: string | null | undefined) => (email ? createHash('sha256').update(email.toLowerCase()).digest('hex') : null);
 
+/**
+ * Remembers a field as empty in HubSpot on every link of this type: when a field is removed, its value is gone from every
+ * record. Not remembering that would make it look as if a person had emptied it on each of them. With `before`, only on
+ * links synced earlier than that.
+ */
+// Postgres cannot look into json with a zero character or half an emoji in it: such a link forgets everything.
+const forgetField = (tx: Tx, stripeType: string, field: string, before: Date | null) => tx`
+  update links set remembered = case when remembered::text !~ ${ODD_TEXT}
+    then jsonb_set(remembered::jsonb, array['hubspot', ${field}], '""', false)::json end
+  where stripe_type = ${stripeType} and (${before}::timestamptz is null or synced_at < ${before})
+    and case when remembered::text !~ ${ODD_TEXT}
+      then remembered::jsonb #>> array['hubspot', ${field}] <> '' else remembered is not null end`;
+
 /** What the call answers, or undefined when the provider no longer has the record. */
 async function unlessGone<T>(call: Promise<T>): Promise<T | undefined> {
   try {
@@ -261,21 +276,11 @@ export function createHandlers(deps: EngineDeps) {
     return { stripe: all(props), hubspot: all(has) };
   };
 
-  /**
-   * For a write that HubSpot refused because a field no longer exists: with the field, its value is gone from every record.
-   * Not remembering that would make it look as if a person had emptied it on each of them. Always throws `e` again.
-   */
+  /** For a write that HubSpot refused because a field no longer exists. Always throws `e` again. */
   // ponytail: reads all of the customer's links of this type each time such a write is refused, once a minute for a job.
   const fieldGone = (tenantId: TenantId, stripeType: string) => async (e: unknown): Promise<never> => {
     const field = e instanceof ProviderError && e.code === 'PROPERTY_DOESNT_EXIST' ? (e.detail as { property: string | null }).property : null;
-    if (field) {
-      // Postgres cannot look into json with a zero character or half an emoji in it: such a link forgets everything.
-      await withTenant(sql, tenantId, (tx) => tx`
-        update links set remembered = case when remembered::text !~ ${ODD_TEXT}
-          then jsonb_set(remembered::jsonb, array['hubspot', ${field}], '""', false)::json end
-        where stripe_type = ${stripeType} and case when remembered::text !~ ${ODD_TEXT}
-          then remembered::jsonb #>> array['hubspot', ${field}] <> '' else remembered is not null end`);
-    }
+    if (field) await withTenant(sql, tenantId, (tx) => forgetField(tx, stripeType, field, null));
     throw e;
   };
 
@@ -486,6 +491,8 @@ export function createSyncEngine(deps: EngineDeps, tenants: TenantId[]): SyncEng
   // ponytail: failures in a row are counted in memory, per process. Move to the connections row when
   // more than one worker process shares a tenant.
   const failures = new Map<string, number>();
+  /** When each customer's HubSpot was last asked which fields it has, in ms. */
+  const lookedAt = new Map<TenantId, number>();
 
   const flowOf = (kind: string): Flow | null =>
     kind === 'customer' ? 'customer_to_contact' : kind === 'payment' ? 'payment_to_deal' : null;
@@ -508,6 +515,27 @@ export function createSyncEngine(deps: EngineDeps, tenants: TenantId[]): SyncEng
       select 1 from jobs where tenant_id = ${tenantId} and kind = 'probe' and object_key = ${provider} and state in ('ready', 'running')`;
     if (!open.length) await enqueue(tx, { tenantId, kind: 'probe', objectKey: provider, runAt: new Date(now.getTime() + PROBE_EVERY_MS), bypassHold: true }, now);
   };
+
+  /**
+   * Finds the fields that were removed in HubSpot since a link was synced, also when no write was refused for it. One that
+   * was put back is a new field: it is younger than the link. The calls are not kept in `attempts`: they are no work for a
+   * record, and what is wrong with the connection is told by the calls that are.
+   */
+  // ponytail: compares HubSpot's clock with ours, so a field removed and put back within moments of a record's sync can
+  // go unnoticed on that record until its next sync. Keep the time in HubSpot's answer to the write if that ever matters.
+  async function lookForRemoved(tenantId: TenantId, flows: { type: string; doc: MappingDoc; oldest: Date }[]): Promise<void> {
+    const { token = '' } = (await secretsFor(deps, tenantId)).hubspot;
+    const hubspot = createHubSpotClient({ transport: deps.transportFor(tenantId, 'hubspot'), token, clock, onAttempt: () => {} });
+    for (const { type, doc, oldest } of flows) {
+      const asked = clock.now();
+      const has = new Map((await hubspot.listProperties(type === 'customer' ? 'contacts' : 'deals')).map((p) => [p.name, p]));
+      for (const { to } of doc.fields) {
+        const field = has.get(to);
+        const goneBefore = field ? field.createdAt && new Date(field.createdAt) : asked;
+        if (goneBefore && goneBefore > oldest) await withTenant(sql, tenantId, (tx) => forgetField(tx, type, to, goneBefore));
+      }
+    }
+  }
 
   async function onError(job: Job, workerId: string, e: unknown): Promise<void> {
     const now = clock.now();
@@ -652,7 +680,8 @@ export function createSyncEngine(deps: EngineDeps, tenants: TenantId[]): SyncEng
     async tick() {
       const now = clock.now();
       const reaped = await reapExpired(sql, tenants, now, LEASE_MS);
-      await withSystem(sql, async (tx) => {
+      const due = tenants.filter((id) => now.getTime() - (lookedAt.get(id) ?? 0) >= FIELDS_EVERY_MS);
+      const toLook = await withSystem(sql, async (tx) => {
         const crashed = reaped.length
           ? await tx<{ id: string; tenant_id: string; object_key: string }[]>`select id, tenant_id, object_key from jobs where id = any(${reaped}::uuid[])`
           : [];
@@ -759,7 +788,23 @@ export function createSyncEngine(deps: EngineDeps, tenants: TenantId[]): SyncEng
               and not (cause = 'SIGNATURE_MISMATCH' and exists (select 1 from connections c where c.tenant_id = i.tenant_id
                 and c.provider = i.provider and c.webhook_secret_at > ${new Date(now.getTime() - SWEEP_GRACE_MS)}))`;
         }
+        // Only where something is remembered, and not while HubSpot may not be called.
+        return tx<{ tenant: TenantId; type: string; doc: MappingDoc; oldest: Date }[]>`
+          select l.tenant_id as tenant, l.stripe_type as type, m.doc, min(l.synced_at) as oldest
+          from links l
+          join mappings m on m.tenant_id = l.tenant_id and m.active
+            and m.flow = case l.stripe_type when 'customer' then 'customer_to_contact' else 'payment_to_deal' end
+          join connections c on c.tenant_id = l.tenant_id and c.provider = 'hubspot'
+          where l.tenant_id = any(${due}::uuid[]) and l.remembered is not null
+            and c.status = 'active' and (c.not_before is null or c.not_before <= ${now})
+          group by l.tenant_id, l.stripe_type, m.id`;
       });
+      for (const [tenantId, flows] of Map.groupBy(toLook, (r) => r.tenant)) {
+        lookedAt.set(tenantId, now.getTime());
+        await lookForRemoved(tenantId, flows).catch((e) => {
+          if (!(e instanceof ProviderError)) throw e; // no answer: it is asked again next time
+        });
+      }
     },
 
     async reconnect(tenantId, provider, secrets) {

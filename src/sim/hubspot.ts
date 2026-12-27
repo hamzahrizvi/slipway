@@ -229,6 +229,7 @@ export function createHubSpotSim(opts: { clock: Clock; seed: number }): HubSpotS
         fieldType: String(body.fieldType ?? 'text'),
         groupName: String(body.groupName ?? ''),
         hasUniqueValue: body.hasUniqueValue === true,
+        createdAt: clock.now().toISOString(),
       };
       list.push(created);
       return json(201, created);

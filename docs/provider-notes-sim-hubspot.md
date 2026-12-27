@@ -42,6 +42,11 @@ Order of checks on every call: token (401), rate limit (429), then the route.
 - **A refused write changes nothing**, but a batch is not atomic: with several inputs, the ones before the
   refused input stay written.
 
+- **A property made through the API has `createdAt`.** Slipway tells by it that a field was removed and made again. The
+  reference lists it for every property but does not require it
+  (https://developers.hubspot.com/docs/api-reference/legacy/crm/properties/get-properties); the default ones here have none.
+  Nothing found says what HubSpot does with the values, or with `createdAt`, when a removed property is restored in its
+  settings instead: look at this with the first real account.
 - **Upsert and PATCH answer with every property the record has.** Slipway remembers from that answer what HubSpot holds. The
   real API may answer with little more than the properties that were written: look at this with the first real account.
 - **Search returns only the default properties** (email and names for contacts) plus those named in `properties`, as
