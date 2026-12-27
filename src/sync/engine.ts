@@ -1,5 +1,5 @@
 // The sync engine: receiver, job handlers, sweep, connection health and the incident book-keeping.
-import { createCipheriv, createDecipheriv, randomBytes, randomUUID } from 'node:crypto';
+import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } from 'node:crypto';
 import { ProviderError } from '../core/types.ts';
 import type {
   Attempt, Clock, Evidence, Flow, HubSpotClient, HubSpotObject, HttpResponse, MappingDoc, Provider, StripeClient,
@@ -195,14 +195,25 @@ interface Link {
   contactId: string | null;
 }
 /**
- * Where a customer ended up. `emailHeldBy` is the other contact that has its email. `behind` is the customer whose
- * contact it shares although the email they have in common is not on that contact yet.
+ * Where a customer ended up. `emailHeldBy` is the other contact that has its email, and `held` the email seen on that
+ * one. `behind` is the customer whose contact it shares although the email they have in common is not on that contact
+ * yet. `email` is what its own contact has now, when that is known.
  */
-interface Place { id: string; shared: boolean; emailHeldBy?: string; behind?: string }
+interface Place { id: string; shared: boolean; emailHeldBy?: string; held?: string | null; behind?: string; email?: string | null }
 /** What we need to know about a contact to tell whose it is. */
 export const HOLDER = ['email', 'stripe_customer_id', 'stripe_customer_deleted'];
 /** The most customers with one email whose contact is looked for in HubSpot by their Stripe id: a call each. */
 const LOOK_UP_MAX = 10;
+const emailHash = (email: string | null | undefined) => (email ? createHash('sha256').update(email.toLowerCase()).digest('hex') : null);
+
+/** What the call answers, or undefined when the provider no longer has the record. */
+async function unlessGone<T>(call: Promise<T>): Promise<T | undefined> {
+  try {
+    return await call;
+  } catch (e) {
+    if (!(e instanceof ProviderError) || e.errorClass !== 'not_found') throw e;
+  }
+}
 
 /** What a job does for one record. The go-live test run uses these too, so it proves the real path. */
 export function createHandlers(deps: EngineDeps) {
@@ -221,22 +232,25 @@ export function createHandlers(deps: EngineDeps) {
   };
   const saveLink = (
     tx: Tx, tenantId: TenantId, stripeType: string, stripeId: string, hubspotType: string,
-    l: { id: string; shared?: boolean; emailHeldBy?: string | null; contactId?: string | null },
+    l: { id: string; shared?: boolean; emailHeldBy?: string | null; held?: string | null; contactId?: string | null },
   ) => tx`
-    insert into links (tenant_id, stripe_type, stripe_id, hubspot_type, hubspot_id, shared, email_held_by, contact_id, synced_at)
+    insert into links (tenant_id, stripe_type, stripe_id, hubspot_type, hubspot_id, shared, email_held_by, synced_hash, contact_id, synced_at)
     values (${tenantId}, ${stripeType}, ${stripeId}, ${hubspotType}, ${l.id}, ${l.shared ?? false}, ${l.emailHeldBy ?? null},
-      ${l.contactId ?? null}, ${clock.now()})
+      ${emailHash(l.held)}, ${l.contactId ?? null}, ${clock.now()})
     on conflict (tenant_id, stripe_type, stripe_id) do update set hubspot_id = excluded.hubspot_id, shared = excluded.shared,
-      email_held_by = excluded.email_held_by, contact_id = excluded.contact_id, synced_at = excluded.synced_at`;
+      email_held_by = excluded.email_held_by, synced_hash = excluded.synced_hash, contact_id = excluded.contact_id,
+      synced_at = excluded.synced_at`;
 
   /**
-   * Everyone else whose place depends on this contact looks again: customers sharing it, and customers whose
-   * email it holds. Run after its owner changed or was deleted, because the email may be free now.
+   * Everyone else whose place depends on this contact looks again: customers sharing it, and customers whose email it
+   * held. Run after its owner was worked on, was deleted or lost it. While the contact still has the email that a
+   * customer saw on it (`email`, when known), that one is left alone: two that wait for each other would never rest.
    */
-  const wakeOthers = (tx: Tx, tenantId: TenantId, contactId: string, id: string) =>
+  const wakeOthers = (tx: Tx, tenantId: TenantId, contactId: string, id: string, email?: string | null) =>
     enqueueAll(tx, tenantId, 'customer', tx<{ stripe_id: string }[]>`
       select stripe_id from links where stripe_type = 'customer' and stripe_id <> ${id}
-        and ((hubspot_id = ${contactId} and shared) or email_held_by = ${contactId})`);
+        and ((hubspot_id = ${contactId} and shared) or (email_held_by = ${contactId}
+          and (${emailHash(email)}::text is null or synced_hash is distinct from ${emailHash(email)})))`);
   const enqueueAll = async (tx: Tx, tenantId: TenantId, kind: string, rows: PromiseLike<{ stripe_id: string }[]>) => {
     for (const r of await rows) await enqueue(tx, { tenantId, kind, objectKey: r.stripe_id }, clock.now());
   };
@@ -250,13 +264,8 @@ export function createHandlers(deps: EngineDeps) {
    * lost or the worker stopped. It carries the customer's Stripe id. Read by that id and not searched for, because the
    * search does not show a contact made seconds ago.
    */
-  async function ownContact(c: Clients, id: string): Promise<HubSpotObject | undefined> {
-    try {
-      return await c.hubspot.get('contacts', id, HOLDER, 'stripe_customer_id');
-    } catch (e) {
-      if (!(e instanceof ProviderError) || e.errorClass !== 'not_found') throw e;
-    }
-  }
+  const ownContact = (c: Clients, id: string): Promise<HubSpotObject | undefined> =>
+    unlessGone(c.hubspot.get('contacts', id, HOLDER, 'stripe_customer_id'));
 
   /**
    * Puts a customer on the contact that already has its email. When that contact is the copy of another live
@@ -266,7 +275,7 @@ export function createHandlers(deps: EngineDeps) {
     const { stripe_customer_id: owner, stripe_customer_deleted: gone } = holder.properties;
     if (owner && owner !== id && gone !== 'true') return { id: holder.id, shared: true };
     await c.hubspot.update('contacts', holder.id, gone === 'true' ? { ...props, stripe_customer_deleted: 'false' } : props);
-    return { id: holder.id, shared: false };
+    return { id: holder.id, shared: false, email: props.email };
   }
 
   /**
@@ -277,23 +286,25 @@ export function createHandlers(deps: EngineDeps) {
   // ponytail: Stripe matches the email exactly, so two spellings (Pat@ and pat@) are not seen as one here and
   // still end as an EMAIL_CONFLICT. Only the newest 100 customers with the email are looked at, and of those without a
   // contact of their own on file only LOOK_UP_MAX.
-  async function shareWithChanged(c: Clients, tenantId: TenantId, id: string, email: string, on: string | null): Promise<Place | null> {
+  async function shareWithChanged(
+    c: Clients, tenantId: TenantId, id: string, email: string, on: string | null, props: Record<string, string>,
+  ): Promise<Place | null> {
     const same = (await c.stripe.listCustomers({ email, limit: 100 })).data.map((x) => x.id).filter((x) => x !== id);
-    const links = await withTenant(sql, tenantId, (tx) => tx<{ customer: string; contact: string; shared: boolean }[]>`
-      select stripe_id as customer, hubspot_id as contact, shared from links
+    const links = await withTenant(sql, tenantId, (tx) => tx<{ customer: string; contact: string; shared: boolean; heldBy: string | null; held: string | null }[]>`
+      select stripe_id as customer, hubspot_id as contact, shared, email_held_by as "heldBy", synced_hash as held from links
       where stripe_type = 'customer' and stripe_id = any(${same}::text[]) order by synced_at, stripe_id`);
-    const share = (customer: string, contact: string, { properties }: HubSpotObject): Place => {
-      // The email may be there already and only the search behind. Then nothing is left to do for the other customer.
-      const written = properties.email?.toLowerCase() === email.toLowerCase();
-      return { id: contact, shared: true, behind: written ? undefined : customer };
-    };
-    for (const { customer, contact } of links.filter((l) => !l.shared && (!on || l.contact === on))) {
-      try {
-        return share(customer, contact, await c.hubspot.get('contacts', contact, HOLDER));
-      } catch (e) {
-        // Someone removed or merged that contact in HubSpot. There is nothing to share, and the new customer goes on without it.
-        if (!(e instanceof ProviderError) || e.errorClass !== 'not_found') throw e;
-      }
+    // The email may be there already and only the search behind. Then nothing is left to do for the other customer.
+    const written = (contact: HubSpotObject | undefined) => contact?.properties.email?.toLowerCase() === email.toLowerCase();
+    const share = (customer: string, contact: string, at: HubSpotObject): Place =>
+      ({ id: contact, shared: true, behind: written(at) ? undefined : customer });
+    for (const { customer, contact, heldBy, held } of links.filter((l) => !l.shared && (!on || l.contact === on))) {
+      const at = await unlessGone(c.hubspot.get('contacts', contact, HOLDER));
+      if (!at) continue; // someone removed or merged it in HubSpot: nothing to share, the new customer goes on without it
+      const holder = heldBy && !written(at) ? await unlessGone(c.hubspot.get('contacts', heldBy, HOLDER)) : undefined;
+      if (holder && written(holder)) return useHolder(c, id, holder, props);
+      // That customer still waits for an email itself, and nothing has changed there: asking it again would only make it ask back.
+      if (holder && emailHash(holder.properties.email) === held) return { id: contact, shared: true };
+      return share(customer, contact, at);
     }
     const never = same.filter((x) => !links.some((l) => l.customer === x));
     for (const customer of [...never, ...links.filter((l) => l.shared).map((l) => l.customer)].slice(0, LOOK_UP_MAX)) {
@@ -315,47 +326,34 @@ export function createHandlers(deps: EngineDeps) {
       if (email && (!link || link.shared)) {
         const [hit] = await c.hubspot.search('contacts', 'email', email);
         // HubSpot's search lags behind its records, so the contact itself has the last word.
-        const holder = hit && (await c.hubspot.get('contacts', hit.id, HOLDER));
+        const holder = hit && (await unlessGone(c.hubspot.get('contacts', hit.id, HOLDER)));
         let at: Place | null;
         if (holder?.properties.email?.toLowerCase() === email) {
           holderId = holder.id;
           at = await useHolder(c, id, holder, props);
-        } else at = await shareWithChanged(c, tenantId, id, customer.email!, link?.id ?? null);
+        } else at = await shareWithChanged(c, tenantId, id, customer.email!, link?.id ?? null, props);
         // A customer with a contact of its own does not leave it for another one's.
         if (at && !(at.shared && (await ownContact(c, id)))) return at;
       }
-      return { id: (await c.hubspot.upsert('contacts', 'stripe_customer_id', id, props)).id, shared: false };
+      return { id: (await c.hubspot.upsert('contacts', 'stripe_customer_id', id, props)).id, shared: false, email: props.email };
     } catch (e) {
       if (!email || !(e instanceof ProviderError) || e.errorClass !== 'conflict') throw e;
       holderId ??= (e.detail as { existingId?: string } | undefined)?.existingId;
       if (!holderId) throw e;
       const own = await ownContact(c, id);
-      if (!own) return useHolder(c, id, await c.hubspot.get('contacts', holderId, HOLDER), props);
+      const holder = await unlessGone(c.hubspot.get('contacts', holderId, HOLDER));
+      if (!holder) throw e; // removed this very moment: the next try finds the email free
+      if (!own) return useHolder(c, id, holder, props);
       // Two contacts exist and only a person can say whether they are one. Everything but the email is written.
       const { email: _, ...rest } = props;
       await c.hubspot.update('contacts', own.id, rest);
-      return { id: own.id, shared: false, emailHeldBy: holderId };
+      return { id: own.id, shared: false, emailHeldBy: holderId, held: holder.properties.email, email: own.properties.email };
     }
   }
 
-  /** Resolves where the customer is now, or null for a deleted customer we never synced. */
-  async function syncCustomer(c: Clients, tenantId: TenantId, id: string): Promise<Place | null> {
-    const customer = await c.stripe.getCustomer(id);
-    const link = await linkOf(tenantId, 'customer', id);
-    if (customer.deleted) {
-      const own = link && !link.shared ? link : await ownContact(c, id);
-      if (!own) return link ?? null; // it never had one, or shares another customer's: leave that alone
-      await c.hubspot.update('contacts', own.id, { stripe_customer_deleted: 'true' });
-      await withTenant(sql, tenantId, async (tx) => {
-        if (own !== link) await saveLink(tx, tenantId, 'customer', id, 'contacts', { id: own.id });
-        await wakeOthers(tx, tenantId, own.id, id);
-        if (link && link.id !== own.id) await moveDeals(tx, tenantId, link.id);
-      });
-      return { id: own.id, shared: false };
-    }
-    const doc = await activeDoc(tenantId, 'customer_to_contact');
-    const at = await place(c, tenantId, customer, link, doc);
-    await withTenant(sql, tenantId, async (tx) => {
+  /** Stores where a customer is now, and queues everything that depends on it. */
+  const note = (tenantId: TenantId, id: string, link: Link | undefined, at: Place) =>
+    withTenant(sql, tenantId, async (tx) => {
       await saveLink(tx, tenantId, 'customer', id, 'contacts', at);
       // Its job may be done, waiting, or lost with its event. Once it has run, it wakes this customer again.
       if (at.behind) await enqueue(tx, { tenantId, kind: 'customer', objectKey: at.behind }, clock.now());
@@ -363,10 +361,38 @@ export function createHandlers(deps: EngineDeps) {
         // It owns the contact now, so a customer that owned it before (deleted since) no longer does.
         await tx`
           update links set shared = true where stripe_type = 'customer' and hubspot_id = ${at.id} and stripe_id <> ${id} and not shared`;
-        await wakeOthers(tx, tenantId, at.id, id);
+        await wakeOthers(tx, tenantId, at.id, id, at.email);
       }
-      if (link && link.id !== at.id) await moveDeals(tx, tenantId, link.id);
+      if (!link || link.id === at.id) return;
+      if (!link.shared) {
+        // Its own contact was removed in HubSpot. Who shared that goes along, a customer deleted in Stripe included.
+        await wakeOthers(tx, tenantId, link.id, id);
+        await tx`update links set hubspot_id = ${at.id} where stripe_type = 'customer' and hubspot_id = ${link.id} and shared`;
+      }
+      await moveDeals(tx, tenantId, link.id);
     });
+
+  /** Resolves where the customer is now, or null for a deleted customer that has no contact. */
+  async function syncCustomer(c: Clients, tenantId: TenantId, id: string): Promise<Place | null> {
+    const customer = await c.stripe.getCustomer(id);
+    const link = await linkOf(tenantId, 'customer', id);
+    if (customer.deleted) {
+      const own = await ownContact(c, id);
+      if (own) {
+        await c.hubspot.update('contacts', own.id, { stripe_customer_deleted: 'true' });
+        await note(tenantId, id, link, { id: own.id, shared: false });
+        return { id: own.id, shared: false };
+      }
+      // It never had one, or uses another customer's: that is left alone. A contact that was removed is not made again.
+      if (!link || (await unlessGone(c.hubspot.get('contacts', link.id, HOLDER)))) return link ?? null;
+      await withTenant(sql, tenantId, async (tx) => {
+        await tx`delete from links where stripe_type = 'customer' and stripe_id = ${id}`;
+        await wakeOthers(tx, tenantId, link.id, id);
+      });
+      return null;
+    }
+    const at = await place(c, tenantId, customer, link, await activeDoc(tenantId, 'customer_to_contact'));
+    await note(tenantId, id, link, at);
     return at;
   }
 
@@ -381,16 +407,28 @@ export function createHandlers(deps: EngineDeps) {
     if (pi.status !== 'succeeded') return;
     const props = await dealProps(c, tenantId, pi);
     const dealId = (await c.hubspot.upsert('deals', 'stripe_payment_intent_id', id, props)).id;
-    const before = (await linkOf(tenantId, 'payment_intent', id))?.contactId ?? null;
+    let on = (await linkOf(tenantId, 'payment_intent', id))?.contactId ?? null;
     const save = (contactId: string | null) =>
       withTenant(sql, tenantId, (tx) => saveLink(tx, tenantId, 'payment_intent', id, 'deals', { id: dealId, contactId }));
-    await save(before);
+    await save(on);
     if (!pi.customer) return;
-    const contactId = (await linkOf(tenantId, 'customer', pi.customer))?.id ?? (await syncCustomer(c, tenantId, pi.customer))?.id;
-    if (!contactId) return;
-    await c.hubspot.associateDealToContact(dealId, contactId);
-    if (before && before !== contactId) await c.hubspot.detachDealFromContact(dealId, before);
-    await save(contactId);
+    /** The new contact is noted before the call, so a deal is on no contact we do not know of, also when the answer is lost. */
+    const attach = async (to: string) => {
+      if (on && on !== to) await unlessGone(c.hubspot.detachDealFromContact(dealId, on));
+      await save(on = to);
+      await c.hubspot.associateDealToContact(dealId, to);
+      return true;
+    };
+    let contactId = (await linkOf(tenantId, 'customer', pi.customer))?.id ?? (await syncCustomer(c, tenantId, pi.customer))?.id;
+    if (contactId && !(await unlessGone(attach(contactId)))) {
+      // The contact was removed in HubSpot. It is made again, with the details of the customer it belonged to.
+      const [owner] = await withTenant(sql, tenantId, (tx) => tx<{ id: string }[]>`
+        select stripe_id as id from links
+        where stripe_type = 'customer' and hubspot_id = ${contactId!} and not shared and stripe_id <> ${pi.customer}`);
+      if (owner) await syncCustomer(c, tenantId, owner.id);
+      contactId = (await syncCustomer(c, tenantId, pi.customer))?.id;
+      if (contactId) await attach(contactId);
+    }
   }
 
   return { activeDoc, linkOf, dealProps, syncCustomer, syncPayment };

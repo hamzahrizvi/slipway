@@ -75,6 +75,26 @@ it('when the first one changes email, the second gets its own contact and its de
   expect(checkWorld(w)).toEqual(CLEAN);
 }, 60_000);
 
+it('the answer that its deal is on the shared contact is lost, then the second one changes email: the deal is on its own contact only', async () => {
+  add('Pat First');
+  const second = add('Pat Second');
+  await w.settle();
+  const real = w.hubspot.handle;
+  let lose = true;
+  w.hubspot.handle = async (req, o) => {
+    const res = await real(req, o);
+    if (!lose || req.method !== 'PUT') return res;
+    lose = false;
+    return { status: 500, headers: {}, body: '' };
+  };
+  const p = pay(second.id);
+  while (lose) await w.step();
+  w.stripe.admin.updateCustomer(second.id, { email: 'pat.new@example.test' });
+  await w.settle();
+  expect(contactOf(p.id)).toEqual([contacts().find((c) => c.properties.stripe_customer_id === second.id)!.id]);
+  expect(checkWorld(w)).toEqual(CLEAN);
+}, 60_000);
+
 it('when the first one is deleted, the second takes the contact over', async () => {
   const first = add('Pat First');
   const second = add('Pat Second');

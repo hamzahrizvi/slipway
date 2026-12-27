@@ -55,7 +55,7 @@ every start gives `slipway_app` that password and leaves `slipway_lab` without o
 | `mappings` | Versioned `MappingDoc` per tenant and flow | unique `(tenant_id, flow, version)`, `active` flag, `flow_paused` |
 | `inbox_events` | Every webhook received | unique `(tenant_id, provider, event_id)`; `disposition` (`accepted`, `duplicate`, `rejected`, `recovered`); raw body, of a rejected one only the event id it names |
 | `jobs` | The queue | `kind`, `object_key`, `state` (`ready`, `running`, `done`, `dead`), `run_at`, `attempts`, `locked_by`, `locked_at`, `last_error`, `diagnosed` (a dead job that has raised its incident); unique partial index on `(tenant_id, kind, object_key) where state = 'ready'` |
-| `links` | Stripe id to HubSpot id | unique `(tenant_id, stripe_type, stripe_id)`; `synced_hash`, `synced_at` |
+| `links` | Stripe id to HubSpot id | unique `(tenant_id, stripe_type, stripe_id)`; `synced_at`; `email_held_by`, the contact that has a customer's email, and `synced_hash`, a hash of the email seen on it then |
 | `attempts` | Every outbound call | the `Attempt` type plus `tenant_id`, `job_id` |
 | `incidents` | Open and past findings | `cause`, `side`, `provider`, `state` (`open`, `recovering`, `resolved`), `detected_at`, `resolved_at`, `summary`, `fix` |
 | `gate_results` | Go-live checklist | `gate`, `passed`, `evidence jsonb`, `checked_at` |
@@ -95,8 +95,16 @@ expired", whether it failed or read a customer with no rows left. When a server 
 - Customer to contact: upsert keyed on the unique property `stripe_customer_id`. If no link exists and the
   mapping says `matchBy: 'email'`, adopt an existing contact with that email first.
 - Payment to deal: only `succeeded` payment intents. Upsert keyed on `stripe_payment_intent_id`, stage
-  `closedwon`, then associate the deal to the customer's contact. A refund updates the deal.
+  `closedwon`, then associate the deal to the customer's contact. A refund updates the deal. A deal that moves is taken off
+  the old contact first, and the new one is noted before the call, so a lost answer never leaves it on two.
 - A deleted Stripe customer marks the contact; it does not delete it.
+- A contact that someone deleted in HubSpot is made again while its customer is in Stripe: at that customer's next change,
+  payment or refund, or at the next payment or refund of a customer that shared it. The earlier deals are put on the new
+  contact and no incident is raised. Made again for a payment or refund, it has the details of the customer it belonged to.
+  When a customer that shared it, or a new one with the email, changes first, that one's details are on the contact and the
+  other then shares it. Until one of these comes, the contact stays away: nothing tells Slipway that it was deleted. A
+  customer deleted in Stripe gets no new one.
+- Contacts that were merged in HubSpot are not settled yet: Slipway does not follow a contact to the one it was merged into.
 - `auth` errors pause the connection and hold its jobs. `rate_limit` sets `not_before`. Repeated `server` or
   `timeout` errors open the circuit (`paused_outage`) and a single probe job closes it: a failed probe is let go of and the next one planned in one transaction, and the
   tick plans one for any paused connection that has none waiting or running. A `validation` error
@@ -172,8 +180,16 @@ HubSpot allows one contact per email; Stripe allows any number of customers with
   customer takes an email that such a customer has in Stripe too (ten of them at most), and when such a customer is
   deleted, so that its contact is marked. A deleted customer that never reached HubSpot gets no contact and raises no
   incident.
+- When the customer that changes email was itself sharing a contact, it gets one of its own, and it does not go first: if a
+  new customer has the new email too, the one whose job runs first has its details on the contact and the other shares it. So
+  whose details stand can depend on the order of the jobs, and a fault can change that order.
 - When a customer that has its own contact changes to an email another contact has, only a person can say whether the
-  two are one. Everything but the email is synced and an `EMAIL_CONFLICT` incident stays open until it is settled.
+  two are one. Everything but the email is synced, payments go to the customer's own contact, and an `EMAIL_CONFLICT`
+  incident stays open until it is settled.
+- Two customers that swap emails, or more that pass theirs round, all wait like that, in one incident that names them all.
+  A waiting customer is looked at again when the contact it waits for no longer has the email it had then, and not each time
+  that contact's customer is worked on, so they do not keep waking each other. When one of them changes to a free email, the
+  others get theirs one after the other and the incident closes by itself.
 
 ## Go-live rules
 
