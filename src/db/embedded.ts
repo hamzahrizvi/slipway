@@ -28,7 +28,7 @@ async function answers(): Promise<boolean> {
 
 // pg_ctl detaches the server and sends its output to a log file. Nothing is inherited from us:
 // a postgres.exe child holding our stdout pipe is what made an earlier probe hang.
-async function pgCtl(args: string[]): Promise<number | null> {
+export async function pgCtl(args: string[]): Promise<number | null> {
   const bin: { pg_ctl: string } = await import(`@embedded-postgres/${process.platform === 'win32' ? 'windows' : process.platform}-${process.arch}`);
   return spawnSync(bin.pg_ctl, args, { stdio: 'ignore', windowsHide: true }).status;
 }

@@ -7,9 +7,9 @@ import { createServer } from 'node:net';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import EmbeddedPostgres from 'embedded-postgres';
 import postgres from 'postgres';
 import { expect, onTestFinished, test } from 'vitest';
+import { pgCtl } from '../../src/db/embedded.ts';
 import { copyEmptyCluster } from '../helpers/empty-cluster.ts';
 
 const ROOT = path.resolve(import.meta.dirname, '../..');
@@ -26,11 +26,15 @@ async function freePort(): Promise<number> {
 test('set up online, the product signs in with its own password and those of the first migration are refused', { timeout: 120_000 }, async () => {
   const databaseDir = mkdtempSync(path.join(tmpdir(), 'slipway-hosted-'));
   const port = await freePort();
+  const data = path.join(databaseDir, 'data');
+  copyEmptyCluster(data);
+  onTestFinished(async () => {
+    // Not the package's own stop(): it kills process by process, and a child the server starts meanwhile stays behind and keeps the folder.
+    await pgCtl(['stop', '-w', '-m', 'immediate', '-D', data]);
+    rmSync(databaseDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+  });
+  expect(await pgCtl(['start', '-w', '-D', data, '-l', path.join(databaseDir, 'server.log'), '-o', `-p ${port}`])).toBe(0);
   // As on RDS: the admin is not a superuser, it may only make databases and roles.
-  const cluster = new EmbeddedPostgres({ databaseDir: path.join(databaseDir, 'data'), port, user: 'postgres', password: 'postgres', persistent: true, onLog: () => {}, onError: () => {} });
-  copyEmptyCluster(path.join(databaseDir, 'data'));
-  await cluster.start();
-  onTestFinished(async () => { await cluster.stop(); rmSync(databaseDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); });
   const root = postgres(`postgres://postgres:postgres@127.0.0.1:${port}/postgres`, { max: 1 });
   await root`create role slipway_admin login createdb createrole password 'admin-for-this-test'`;
   await root`create database slipway owner slipway_admin`;
