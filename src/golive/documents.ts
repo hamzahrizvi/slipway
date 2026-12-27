@@ -12,7 +12,8 @@ import { describeRecords } from './records.ts';
 /** Names and emails in here come from other people's accounts, so everything goes through this. */
 const h = (v: unknown) => String(v).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 const when = (d: Date | string) => `${new Date(d).toISOString().slice(0, 16).replace('T', ' ')} UTC`;
-const list = (items: string[]) => `<ul>${items.map((i) => `<li>${h(i)}</li>`).join('')}</ul>`;
+const ul = (html: string[]) => `<ul>${html.map((i) => `<li>${i}</li>`).join('')}</ul>`;
+const list = (items: string[]) => ul(items.map(h));
 const table = (head: string[], rows: string[][]) =>
   `<table><thead><tr>${head.map((c) => `<th scope="col">${h(c)}</th>`).join('')}</tr></thead><tbody>${
     rows.map((r) => `<tr>${r.map((c, i) => `<td data-label="${h(head[i])}">${h(c)}</td>`).join('')}</tr>`).join('')}</tbody></table>`;
@@ -20,6 +21,9 @@ const table = (head: string[], rows: string[][]) =>
 const STYLE = `body{font:16px/1.5 system-ui,sans-serif;max-width:60rem;margin:2rem auto;padding:0 1rem;color:#111;background:#fff;overflow-wrap:anywhere}
 h2{margin-top:2rem}h3{margin-bottom:.2rem}table{border-collapse:collapse;width:100%}th,td{border:1px solid #999;padding:.4rem .6rem;text-align:left;vertical-align:top;overflow-wrap:break-word}
 th{background:#eee}.meta{color:#555}.draft{border:2px solid #111;padding:.5rem 1rem;font-weight:600}@media print{body{margin:0}h3,tr{break-inside:avoid}}
+/* A name that turns the direction of writing turns only itself. As a box of its own: some characters close a plain bdi.
+   The span keeps the brackets with it. */
+bdi,span{display:inline-block}
 /* On a phone each row is a block and each cell says its column's name. */
 @media screen and (max-width:40rem){thead{display:none}tr,td{display:block}tr{margin-bottom:1rem;border:1px solid #999}td{border:0}
 td:empty{display:none}td::before{content:attr(data-label);display:block;color:#555;font-size:.85rem}}`;
@@ -112,7 +116,8 @@ interface Now {
 }
 
 function runbook(now: Now): string {
-  const named = (id: string) => (now.about[id] ? `${id} (${now.about[id]})` : id);
+  /** As HTML. */
+  const named = (id: string) => (now.about[id] ? `${h(id)} <span>(<bdi>${h(now.about[id])}</bdi>)</span>` : h(id));
   const causes = (Object.keys(EXAMPLES) as Cause[]).map((cause) => {
     const f = diagnose({ ...NONE, ...EXAMPLES[cause] }).find((x) => x.cause === cause)!;
     // Whose side a give-up is on follows from its last error, so the example cannot say.
@@ -124,9 +129,9 @@ function runbook(now: Now): string {
     now.accounts ?? 'The accounts have not been checked yet.',
     ...now.connections.map((c) => `${c.provider === 'stripe' ? 'Stripe' : 'HubSpot'} connection: ${c.status.replace('_', ', ')}.`),
   ])}
-  <h2>What needs attention, as of this document</h2>${now.open.length || now.dead.length ? list([
-    ...now.open.map((i) => `Open incident since ${when(i.detected_at)}: ${CAUSE_TITLES[i.cause]}. Records: ${i.affected.map(named).join(', ') || 'none'}.`),
-    ...now.dead.map((j) => `Given up after ${MAX_ATTEMPTS} attempts: ${named(j.object_key)}: ${j.last_error ?? 'no error recorded'}.`),
+  <h2>What needs attention, as of this document</h2>${now.open.length || now.dead.length ? ul([
+    ...now.open.map((i) => `Open incident since ${when(i.detected_at)}: ${h(CAUSE_TITLES[i.cause])}. Records: ${i.affected.map(named).join(', ') || 'none'}.`),
+    ...now.dead.map((j) => `Given up after ${MAX_ATTEMPTS} attempts: ${named(j.object_key)}: ${h(j.last_error ?? 'no error recorded')}.`),
   ]) : '<p>Nothing.</p>'}
   <h2>When something goes wrong</h2><p>The Incidents page names the cause. What each one looks like and what to do:</p>
   ${table(['Problem', 'What you see, for example', 'Whose side', 'What to do'], causes)}

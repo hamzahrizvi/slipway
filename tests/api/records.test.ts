@@ -13,7 +13,7 @@ beforeAll(async () => { db = await createTestDb(); }, 60_000);
 afterEach(() => db.clear());
 afterAll(() => db?.drop());
 
-const text = (html: string) => html.replace(/<style>.*?<\/style>/s, '').replace(/<[^>]+>/g, ' ').replace(/&#(\d+);/g, (_, n) => String.fromCharCode(n));
+const text = (html: string) => html.replace(/<style>.*?<\/style>/s, '').replace(/<\/?(bdi|span)>/g, '').replace(/<[^>]+>/g, ' ').replace(/&#(\d+);/g, (_, n) => String.fromCharCode(n));
 
 /** The server with its visitors, each a live customer with a history from before it connected. */
 async function demo() {

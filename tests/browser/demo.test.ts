@@ -475,4 +475,24 @@ test('names what waits as it was typed, and the documents and the score fit a ph
     await page.goto(`${address}#/incidents`);
     await page.getByRole('article').waitFor();
   }
+
+  // A name that turns the direction of writing (U+202E) turns nothing but itself, also when it first closes the space it
+  // is kept in (U+2069). Put into the page here, because the database of a Windows PC cannot store these characters.
+  const runbook = await (await page.request.get(new URL('/api/golive/documents/runbook', address).href)).text();
+  for (const name of ['\u202eevil rtl', '\u2069\u202eevil rtl']) {
+    await page.setContent(runbook.replaceAll('&#60;b&#62;x&#60;/b&#62;', name));
+    const backwards = await page.locator('li').filter({ hasText: /^Open incident since .*Provider outage/ }).evaluate((li: any) => {
+      const { document, NodeFilter } = globalThis as any;
+      const walk = document.createTreeWalker(li, NodeFilter.SHOW_TEXT);
+      const found: string[] = [];
+      let codes = 0;
+      for (let node; (node = walk.nextNode());) for (const m of node.data.matchAll(/(pi|cus)_\w+|EUR/g)) {
+        const left = (i: number) => { const r = document.createRange(); r.setStart(node, i); r.setEnd(node, i + 1); return r.getBoundingClientRect().left; };
+        codes++;
+        if (left(m.index) >= left(m.index + 1)) found.push(m[0]);
+      }
+      return codes < 6 ? ['too few records to tell'] : found;
+    });
+    expect(backwards, JSON.stringify(name)).toEqual([]);
+  }
 });
