@@ -20,7 +20,7 @@ events whose webhook never arrived.
 | `src/db` | product | Postgres start-up for dev and tests, migrations runner, tenant-scoped transactions |
 | `src/queue` | product | Job table access: enqueue (coalescing), claim, complete, fail with backoff, lease reaper |
 | `src/providers` | product | Stripe and HubSpot clients over a `Transport`, the `Transport` over the network (`fetchTransport`; nothing uses it yet), webhook signature checks, error classification |
-| `src/mapping` | product | Apply and validate a `MappingDoc`; `reconcile`, the two-way write rule |
+| `src/mapping` | product | Apply, turn back and validate a `MappingDoc`; `reconcile`, the two-way write rule |
 | `src/diagnosis` | product | `diagnose(evidence)`: coded rules from evidence to findings |
 | `src/sync` | product | Receiver, job handlers, sweep, connection health (built after the above) |
 | `src/golive` | product | The eight go-live gates, checked by code, and the three hand-over documents |
@@ -142,6 +142,24 @@ database. Each field has a setting (`stripe` owns it, `hubspot` owns it, or `bot
 policy (`stripe_wins`, `hubspot_wins`, `ask`). `base` is what both sides held at the last sync. A side that still holds
 `base` is unchanged, so our own write coming back is no change. `''` is an empty value. Nothing uses the function yet.
 
+- **Not read is not emptied.** A field that is missing from one side's values was not read: it is written to neither side and
+  what was remembered stays. `applyMapping` leaves empty fields out, so whoever calls this puts `''` in for them first.
+- **One value in two forms is one value:** an email in capitals and in small letters, because HubSpot keeps small ones, and
+  half an emoji and the replacement sign (U+FFFD) that is sent to Stripe for it.
+
+`turnBack(mapping, contact, customer)` in `src/mapping/mapping.ts` turns a contact's values, all or only the changed ones, into
+the change to make to the Stripe customer. Nothing uses it yet either.
+
+- It can change a customer's name, email, phone, city and country. Our own id fields, fixed values and everything of a payment
+  never flow back.
+- A value that the mapping gives already is no change, so capitals in an email and double spaces in a name stay in Stripe.
+- First and last name are joined with a space; an empty one is left out. The mapping splits at the first space, so of a
+  first name "Mary Ann" the "Ann" comes back as part of the last name. When only the first name is given and Stripe's name
+  begins with it already, nothing changes: otherwise "Ann" would be added again at every sync.
+- `validateMapping` takes the settings too, and reports each field that may flow back and cannot be turned back: a first name
+  without a last name or with another setting than the last name, a value that the mapping changes (an amount, capitals), two
+  fields that flow into one, and a field that Slipway does not change in Stripe.
+
 What each side held is kept with every link, in `links.remembered`: for each field of the mapping the value Stripe had, as
 the mapping gives it, and the value HubSpot has, from its answer to the write. Both are always there, `''` when empty; the fixed
 values of a mapping are not in it. Nothing reads it yet.
@@ -159,9 +177,15 @@ values of a mapping are not in it. Nothing reads it yet.
 
 | Setting | `base` | Stripe / HubSpot against `base` | Write | Remember |
 |---|---|---|---|---|
-| any | none | Stripe has a value | Stripe's value to HubSpot | Stripe's value |
-| any | none | Stripe is empty, HubSpot has a value | nothing (nothing is ever written to Stripe now) | nothing |
-| any | none | both are empty | nothing | the empty value, so a value filled in later counts as a change |
+| any | any | one side was not read | nothing | `base`, or nothing if there is none |
+| any | none | both hold the same, or both are empty | nothing | that value; an empty one too, so a value filled in later counts as a change |
+| `stripe` | none | Stripe has a value | Stripe's value to HubSpot, if HubSpot differs | Stripe's value |
+| `stripe` | none | Stripe is empty, HubSpot has a value | nothing: an empty value wipes nothing | nothing |
+| `hubspot` | none | HubSpot has a value | HubSpot's value to Stripe, if Stripe differs | HubSpot's value |
+| `hubspot` | none | HubSpot is empty, Stripe has a value | nothing: an empty value wipes nothing | nothing |
+| `both` | none | only one side has a value | that value to the empty side | that value |
+| `both` | none | two different values, `stripe_wins` or `hubspot_wins` | the winner's value to the other side | the winner's value |
+| `both` | none | two different values, `ask` | nothing; the field is returned with both values | nothing (it clashes again until a person decides) |
 | `stripe` | set | any | Stripe's value to HubSpot, if HubSpot differs (a change on HubSpot is put back) | Stripe's value |
 | `hubspot` | set | any | HubSpot's value to Stripe, if Stripe differs (a change on Stripe is put back) | HubSpot's value |
 | `both` | set | neither changed | nothing | `base` |

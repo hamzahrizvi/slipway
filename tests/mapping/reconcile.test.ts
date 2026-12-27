@@ -79,15 +79,34 @@ describe('reconcile: a field one side owns', () => {
 });
 
 describe('reconcile: nothing remembered yet', () => {
-  it("Stripe's value goes to HubSpot, whoever owns the field", () => {
-    for (const owner of ['stripe', 'hubspot', 'both'] as const) {
-      const r = one(owner, undefined, 's', 'h');
-      expect(r).toEqual({ toStripe: {}, toHubspot: { f: 's' }, remember: { f: 's' }, ask: [] });
+  const nothing = { toStripe: {}, toHubspot: {}, remember: {}, ask: [] };
+
+  it("the owner's value goes to the other side, whatever the policy", () => {
+    for (const policy of ['stripe_wins', 'hubspot_wins', 'ask'] as const) {
+      expect(one('stripe', undefined, 's', 'h', policy)).toEqual({ ...nothing, toHubspot: { f: 's' }, remember: { f: 's' } });
+      expect(one('hubspot', undefined, 's', 'h', policy)).toEqual({ ...nothing, toStripe: { f: 'h' }, remember: { f: 'h' } });
+      expect(one('stripe', undefined, 's', '', policy)).toEqual({ ...nothing, toHubspot: { f: 's' }, remember: { f: 's' } });
+      expect(one('hubspot', undefined, '', 'h', policy)).toEqual({ ...nothing, toStripe: { f: 'h' }, remember: { f: 'h' } });
     }
   });
 
-  it('an empty value in Stripe wipes nothing HubSpot has, and nothing is remembered', () => {
-    expect(one('both', undefined, '', 'h')).toEqual({ toStripe: {}, toHubspot: {}, remember: {}, ask: [] });
+  it("an owner's empty value wipes nothing, and nothing is remembered, so it wipes nothing the next time either", () => {
+    expect(one('stripe', undefined, '', 'h')).toEqual(nothing);
+    expect(one('hubspot', undefined, 's', '')).toEqual(nothing);
+  });
+
+  it('in a field both may change, the filled side fills the empty one, whatever the policy', () => {
+    for (const policy of ['stripe_wins', 'hubspot_wins', 'ask'] as const) {
+      expect(one('both', undefined, 's', '', policy)).toEqual({ ...nothing, toHubspot: { f: 's' }, remember: { f: 's' } });
+      expect(one('both', undefined, '', 'h', policy)).toEqual({ ...nothing, toStripe: { f: 'h' }, remember: { f: 'h' } });
+    }
+  });
+
+  it('in a field both may change, two different values follow the policy, and one value on both sides is only remembered', () => {
+    expect(one('both', undefined, 's', 'h', 'stripe_wins')).toEqual({ ...nothing, toHubspot: { f: 's' }, remember: { f: 's' } });
+    expect(one('both', undefined, 's', 'h', 'hubspot_wins')).toEqual({ ...nothing, toStripe: { f: 'h' }, remember: { f: 'h' } });
+    expect(one('both', undefined, 's', 'h', 'ask')).toEqual({ ...nothing, ask: [{ field: 'f', stripe: 's', hubspot: 'h' }] });
+    expect(one('both', undefined, 'v', 'v', 'ask')).toEqual({ ...nothing, remember: { f: 'v' } });
   });
 
   it('empty on both sides is remembered as empty, so what is filled in later counts as a change', () => {
@@ -107,26 +126,76 @@ describe('reconcile: nothing remembered yet', () => {
     });
   });
 
-  it('nothing is ever written to Stripe', () => {
-    fc.assert(
-      fc.property(fc.constantFrom('stripe', 'hubspot', 'both'), fc.string(), fc.string(), (owner, s, h) => {
-        expect(one(owner, undefined, s, h).toStripe).toEqual({});
-      }),
+  it('an empty value never wipes a filled one', async () => {
+    await fc.assert(
+      fc.property(fc.constantFrom<Owner>('stripe', 'hubspot', 'both'), fc.constantFrom<Policy>('stripe_wins', 'hubspot_wins', 'ask'),
+        fc.constantFrom('', 'a', 'b'), fc.constantFrom('', 'a', 'b'), (owner, policy, s, h) => {
+          const r = one(owner, undefined, s, h, policy);
+          expect([...Object.values(r.toStripe), ...Object.values(r.toHubspot)]).not.toContain('');
+        }),
     );
   });
 });
 
+describe('reconcile: a field that was not read', () => {
+  it('is written to neither side and keeps what was remembered, for every setting', () => {
+    for (const owner of ['stripe', 'hubspot', 'both'] as const) {
+      for (const [stripe, hubspot] of [[{}, { f: 'b' }], [{ f: 'b' }, {}], [{}, { f: '' }], [{ f: '' }, {}], [{}, {}]] as Record<string, string>[][]) {
+        const nothing = { toStripe: {}, toHubspot: {}, ask: [] };
+        expect(reconcile({ f: owner }, { f: 'a' }, stripe!, hubspot!, 'ask')).toEqual({ ...nothing, remember: { f: 'a' } });
+        expect(reconcile({ f: owner }, {}, stripe!, hubspot!, 'ask')).toEqual({ ...nothing, remember: {} });
+      }
+    }
+  });
+
+  it('does not hold back the others, and an empty value that is there still empties the other side', () => {
+    const r = reconcile({ f: 'both', g: 'both' }, { f: 'a', g: 'a' }, { f: 'a', g: 'a' }, { g: '' }, 'ask');
+    expect(r).toEqual({ toStripe: { g: '' }, toHubspot: {}, remember: { f: 'a', g: '' }, ask: [] });
+  });
+
+  it.each(['constructor', 'toString', 'valueOf'])('a field named %s is treated like any other', (f) => {
+    const nothing = { toStripe: {}, toHubspot: {}, remember: {}, ask: [] };
+    expect(reconcile({ [f]: 'both' }, {}, {}, { [f]: 'h' }, 'ask')).toEqual(nothing); // not read
+    expect(reconcile({ [f]: 'both' }, {}, { [f]: 's' }, {}, 'ask')).toEqual(nothing);
+    expect(reconcile({ [f]: 'both' }, {}, { [f]: '' }, { [f]: 'h' }, 'ask')).toEqual({ ...nothing, toStripe: { [f]: 'h' }, remember: { [f]: 'h' } });
+    expect(reconcile({ [f]: 'both' }, { [f]: 'a' }, { [f]: 'b' }, { [f]: 'a' }, 'ask')).toEqual({ ...nothing, toHubspot: { [f]: 'b' }, remember: { [f]: 'b' } });
+  });
+});
+
+describe('reconcile: one value in two forms', () => {
+  const same = (field: string, stripe: string, hubspot: string) => {
+    for (const owner of ['stripe', 'hubspot', 'both'] as const) {
+      for (const base of [{}, { [field]: stripe }, { [field]: hubspot }] as Record<string, string>[]) {
+        const r = reconcile({ [field]: owner }, base, { [field]: stripe }, { [field]: hubspot }, 'ask');
+        expect([r.toStripe, r.toHubspot, r.ask]).toEqual([{}, {}, []]);
+      }
+    }
+  };
+
+  it('an email in capitals and in small letters is one email, and another email is still a change', () => {
+    same('email', 'Pat@Example.test', 'pat@example.test');
+    const r = reconcile({ email: 'both' }, { email: 'Pat@Example.test' }, { email: 'Pat@Example.test' }, { email: 'sam@example.test' }, 'ask');
+    expect(r.toStripe).toEqual({ email: 'sam@example.test' });
+    expect(one('both', 'a', 'a', 'A').toStripe).toEqual({ f: 'A' }); // in any other field capitals count
+  });
+
+  it('half an emoji and the sign it is sent to Stripe as are one value, so it is not written again and again', () => {
+    same('firstname', 'Half\ufffd', 'Half\ud83d');
+  });
+});
+
 describe('reconcile: doing what it says and asking again', () => {
-  const val = fc.constantFrom('', 'a', 'b', 'c');
+  /** What one side holds, or what is remembered. Without the field: not read, or nothing remembered. */
+  const held = fc.constantFrom<Record<string, string>[]>({}, { f: '' }, { f: 'a' }, { f: 'b' }, { f: 'c' });
   const owner = fc.constantFrom<Owner>('stripe', 'hubspot', 'both');
   const policy = fc.constantFrom<Policy>('stripe_wins', 'hubspot_wins', 'ask');
 
-  it('gives nothing to write over 10,000 random cases, except fields that wait for a person', () => {
-    fc.assert(
-      fc.property(owner, fc.option(val, { nil: undefined }), val, val, policy, (o, base, stripe, hubspot, p) => {
-        const first = one(o, base, stripe, hubspot, p);
-        const s = { f: first.toStripe.f ?? stripe };
-        const h = { f: first.toHubspot.f ?? hubspot };
+  it('gives nothing to write over 10,000 random cases, except fields that wait for a person', async () => {
+    await fc.assert(
+      fc.property(owner, held, held, held, policy, (o, base, stripe, hubspot, p) => {
+        const first = reconcile({ f: o }, base, stripe, hubspot, p);
+        const s = { ...stripe, ...first.toStripe };
+        const h = { ...hubspot, ...first.toHubspot };
         const again = reconcile({ f: o }, first.remember, s, h, p);
         expect(again.toStripe).toEqual({});
         expect(again.toHubspot).toEqual({});
