@@ -102,6 +102,20 @@ test('in the demo too a rate limit stays on until it is switched off, and its li
   expect(feed.filter((l) => l.incidentId === incident!.id).map((l) => l.kind)).toEqual(['recovery', 'effect']);
 });
 
+test('in the demo too the last change comes first, and Activity names the payment and its customer', async () => {
+  vi.useFakeTimers();
+  const demo = createDemoApi();
+  await demo.editCustomer('cus_1002', { name: 'Joren New' });
+  const [id] = (await demo.takePayment({ customerId: 'cus_1001', amount: 5100 })).changed;
+  await vi.advanceTimersByTimeAsync(5_000);
+  const { feed, changed } = await demo.lab();
+  vi.useRealTimers();
+  expect(changed).toEqual([id, 'cus_1002']);
+  const named = `51.00 EUR (${id}) from Ilse Brandvold (cus_1001)`;
+  expect(feed.filter((l) => l.text.includes(named)).map((l) => l.kind)).toEqual(['effect', 'action']);
+  expect(feed.filter((l) => l.text.includes('Joren New (cus_1002)')).map((l) => l.kind)).toEqual(['effect', 'action']);
+});
+
 test('when no answer of the server\'s comes, a change and a page each say so in plain words', async () => {
   const lost: Record<string, () => Promise<Response>> = {
     'no connection': async () => { throw new TypeError('Failed to fetch'); },

@@ -42,6 +42,8 @@ export interface LabState {
   activeFaults: FaultId[];
   /** False until the go-live checklist has passed: events are stored and wait. */
   live: boolean;
+  /** Ids of the customers and payments the visitor added, edited or took, the last one first. */
+  changed: string[];
   /** Newest first, at most 50. */
   feed: FeedEntry[];
 }
@@ -217,6 +219,7 @@ export function createDemoApi(): Api {
   hubSeq = 5505;
 
   const feed: FeedEntry[] = [];
+  let changed: string[] = [];
   const faults = new Set<FaultId>();
   const jobs: Job[] = [];
   const rejected: Job[] = []; // webhooks refused for a bad signature, waiting for the sweep
@@ -234,8 +237,13 @@ export function createDemoApi(): Api {
     },
   ];
 
+  const nameOf = (id: string) => customers.find((c) => c.id === id)?.name;
+  /** As the server's Activity does: each with its code beside it. */
+  const named = (id: string): string => {
+    const p = payments.find((x) => x.id === id);
+    return p ? `${(p.amount / 100).toFixed(2)} ${p.currency.toUpperCase()} (${id}) from ${named(p.customerId)}` : `${nameOf(id)} (${id})`;
+  };
   const withNames = (inc: Omit<Incident, 'about'>): Incident => {
-    const nameOf = (id: string) => customers.find((c) => c.id === id)?.name;
     return { ...inc, about: Object.fromEntries(inc.affected.map((id) => {
       const p = payments.find((x) => x.id === id);
       return [id, p ? `${(p.amount / 100).toFixed(2)} ${p.currency.toUpperCase()} from ${nameOf(p.customerId)}` : nameOf(id) ?? ''];
@@ -288,7 +296,8 @@ export function createDemoApi(): Api {
   const emit = (kind: Job['kind'], id: string, type: string) => {
     const evt = `evt_${++seq}`;
     const job: Job = { kind, id, runAt: Date.now() + 900, held: null, retry: null };
-    say('action', `Stripe: ${type} for ${id}. Webhook ${evt} sent.`);
+    changed = [id, ...changed.filter((x) => x !== id)];
+    say('action', `Stripe: ${type} for ${named(id)}. Webhook ${evt} sent.`);
     if (faults.has('bad_signature')) {
       rejected.push(job);
       const inc = openIncident('bad_signature', id);
@@ -395,13 +404,13 @@ export function createDemoApi(): Api {
       }
       const record = job.kind === 'customer' ? customers.find((c) => c.id === id) : payments.find((p) => p.id === id);
       if (record) record.sync = 'in_sync';
-      say('effect', `HubSpot: ${result} from ${id}. In sync.`);
+      say('effect', `HubSpot: ${result} from ${named(id)}. In sync.`);
       jobs.splice(jobs.indexOf(job), 1);
     }
   };
   setInterval(tick, 300);
 
-  const lab = (): Promise<LabState> => out({ stripe: { customers, payments }, hubspot: { contacts, deals }, activeFaults: [...faults], live: true, feed });
+  const lab = (): Promise<LabState> => out({ stripe: { customers, payments }, hubspot: { contacts, deals }, activeFaults: [...faults], live: true, changed, feed });
 
   return {
     connections: () => out(Object.values(conns)),

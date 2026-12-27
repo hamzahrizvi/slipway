@@ -6,7 +6,7 @@
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import path from 'node:path';
-import { type Browser, chromium } from 'playwright-core';
+import { type Browser, chromium, type Locator } from 'playwright-core';
 import { afterAll, beforeAll, expect, onTestFailed, onTestFinished, test } from 'vitest';
 import { GATE_TITLES } from '../../src/core/types.ts';
 import { startDb } from '../../src/db/embedded.ts';
@@ -264,8 +264,8 @@ test('a refused change keeps its message, and a page that cannot load shows its 
 });
 
 // The answers to a press, on a slow or lost connection, with the keyboard, and in two tabs. Each part has a visitor of its own.
-const visitor = async () => {
-  const context = await browser.newContext();
+const visitor = async (viewport = { width: 1280, height: 800 }) => {
+  const context = await browser.newContext({ viewport });
   onTestFinished(() => context.close());
   const tab = async (hash: string) => {
     const page = await context.newPage();
@@ -363,11 +363,17 @@ test('closing a refusal with the keyboard goes back to the button, or to the hea
   await closeByKeyboard();
   expect(await focused()).toBe('BUTTON Take payment');
 
-  // The button is gone. On Incidents the same place now holds the button of another incident, which is not the one that was pressed.
+  // A new incident leaves the details that are open, so their button is still there.
   await goTo('Incidents');
   await refused('Replay affected records');
   incidents = [incident('inc_2'), ...incidents];
   await page.getByText(/^inc_2/).waitFor();
+  await closeByKeyboard();
+  expect(await focused()).toBe('BUTTON Replay affected records');
+  // The button is gone: with another incident open the same place holds the button of that one, which is not the one that was pressed.
+  await refused('Replay affected records');
+  await page.getByRole('link', { name: /inc_2/ }).click();
+  await page.locator('#replay-inc_2').waitFor();
   await closeByKeyboard();
   expect(await focused()).toBe('H1 Incidents');
   await goTo('Connections');
@@ -494,5 +500,253 @@ test('names what waits as it was typed, and the documents and the score fit a ph
       return codes < 6 ? ['too few records to tell'] : found;
     });
     expect(backwards, JSON.stringify(name)).toEqual([]);
+  }
+});
+
+// ---------- what was just changed stays in view ----------
+
+/** Whether the top and the bottom of an element can be seen: inside the window, and not under or outside anything that scrolls. */
+const inView = (it: Locator): Promise<boolean> => it.evaluate((e: any) => {
+  const box = e.getBoundingClientRect();
+  return [box.top + 3, box.bottom - 3].every((y) => e.contains((globalThis as any).document.elementFromPoint(box.left + box.width / 2, y)));
+});
+/** What is expected may take a moment on a busy PC. */
+const soon = { timeout: 10_000 };
+const LONG = 'N'.repeat(180);
+/** How far the page, or anything in it that scrolls by itself, goes sideways. */
+const SIDEWAYS = `Math.max(...[...document.querySelectorAll('*')].filter((e) => e === document.documentElement || getComputedStyle(e).overflowX !== 'visible').map((e) => e.scrollWidth - e.clientWidth))`;
+
+/** A visitor who is live, on Break it, with this many customers and payments in all, everything in sync. */
+async function live(viewport: { width: number; height: number }, customers: number, payments: number) {
+  const tab = await (await visitor(viewport)).tab('break-it');
+  const { page } = tab;
+  const send = async (url: string, data: object = {}) => {
+    for (;;) {
+      const res = await page.request.post(new URL(url, address).href, { data });
+      if (res.ok()) return res.json();
+      expect(res.status(), url).toBe(429); // too many changes in ten seconds
+      await page.waitForTimeout(1_000);
+    }
+  };
+  for (const gate of Object.keys(GATE_TITLES)) await send(`/api/golive/${gate}/check`, { signedOffBy: 'Ada Example' });
+  const { stripe } = await (await page.request.get(new URL('/api/lab', address).href)).json();
+  for (let n = stripe.customers.length; n < customers; n++) await send('/api/lab/customers', { name: `Extra Number${n}`, email: `extra.${n}@example.test` });
+  for (let n = stripe.payments.length; n < payments; n++) await send('/api/lab/payments', { customerId: stripe.customers[0].id, amount: 1_000 + n });
+  await page.waitForTimeout(10_000); // so the presses below are not among too many changes
+  const rows = page.locator('.sync tr:has(td)');
+  await expect.poll(() => rows.count(), { timeout: 10_000 }).toBe(customers + payments);
+  const settled = () => page.locator('.sync').getByText('Pending', { exact: true }).first().waitFor({ state: 'detached', timeout: 30_000 });
+  await settled();
+  /** Each row's code and how far down it is. */
+  const places = () => rows.evaluateAll((all) => (all as any[]).map((tr) => `${tr.querySelector('code').textContent} ${tr.offsetTop}`));
+  /** Switches "HubSpot down" off: what was held arrives, and every row stays where it is. */
+  const arrive = async () => {
+    const before = await places();
+    await tab.button('HubSpot down: on').click();
+    await tab.button('HubSpot down: off').waitFor();
+    const seen: string[][] = [];
+    const watching = setInterval(() => void places().then((p) => seen.push(p), () => {}), 100);
+    onTestFinished(() => clearInterval(watching));
+    await settled();
+    clearInterval(watching);
+    expect(seen.length).toBeGreaterThan(5);
+    for (const now of [...seen, await places()]) expect(now).toEqual(before);
+    return before;
+  };
+  return { ...tab, send, places, arrive, rows, settled, newest: page.locator('.feed li').first(), picker: (form: string) => page.locator('form').filter({ hasText: form }).getByLabel('Customer') };
+}
+
+test('with 20 customers and 20 payments, the record just changed is on the screen with the button, and no row moves by itself', { timeout: 120_000 }, async () => {
+  const { page, button, rows, places, arrive, newest, picker, focused } = await live({ width: 1280, height: 800 }, 20, 20);
+  const top = rows.first();
+  const together = async (name: string, what: string) => {
+    await top.getByText(what, { exact: true }).first().waitFor();
+    await expect.poll(async () => [await inView(top), await inView(button(name)), await focused()], { ...soon, message: name }).toEqual([true, true, `BUTTON ${name}`]);
+  };
+
+  await button('HubSpot down: off').click();
+  await button('HubSpot down: on').waitFor();
+  await picker('Take a payment').selectOption({ index: 14 });
+  await page.getByLabel('Amount in EUR').fill('51');
+  await button('Take payment').click();
+  await together('Take payment', '51.00 EUR');
+  await top.getByText('No deal yet').waitFor();
+  const payment = await top.locator('code').first().innerText();
+
+  // The button at the lower edge of the screen: the row is brought in, and the button stays.
+  await picker('Edit a customer').selectOption({ index: 16 });
+  await button('Save edit').evaluate((b: any) => { b.ownerDocument.documentElement.style.paddingTop = '600px'; b.scrollIntoView({ block: 'end' }); });
+  await button('Save edit').click();
+  await together('Save edit', 'Renamed Customer');
+  await page.evaluate(`document.documentElement.style.paddingTop = ''; scrollTo(0, 0)`);
+  await page.getByRole('textbox', { name: 'Name', exact: true }).fill(LONG);
+  await button('Add customer').click();
+  await together('Add customer', LONG);
+  expect(await rows.count()).toBe(42);
+
+  const before = await arrive();
+  expect(before[2]).toContain(payment);
+  await rows.nth(2).locator('code', { hasText: /^deal / }).waitFor();
+  expect(await focused()).toMatch(/^BUTTON HubSpot down/);
+
+  // It is still there after a look at another page.
+  await page.goto(`${address}#/score`);
+  await page.goto(`${address}#/break-it`);
+  await rows.first().waitFor();
+  expect(await places()).toEqual(before);
+
+  // Without a fault too, and with the longest name.
+  await picker('Take a payment').selectOption({ label: LONG });
+  await page.getByLabel('Amount in EUR').fill('52');
+  await button('Take payment').click();
+  await together('Take payment', `from ${LONG}`);
+  await top.locator('code', { hasText: /^deal / }).waitFor();
+  await together('Take payment', `from ${LONG}`);
+  const code = await top.locator('code').first().innerText();
+  await newest.getByText(new RegExp(`HubSpot: deal Order \\d+ \\(\\d+\\) is up to date with Stripe payment of 52\\.00 EUR \\(${code}\\) from ${LONG} \\(cus_\\w+\\)\\.$`)).waitFor();
+  for (const width of [390, 1280]) {
+    await page.setViewportSize({ width, height: 844 });
+    expect(await page.evaluate(SIDEWAYS), `Break it at ${width}`).toBe(0);
+  }
+  // Side by side: the records, the faults, Activity.
+  const left = async (it: Locator) => (await it.boundingBox())!.x;
+  const columns = [await left(page.locator('.sync')), await left(page.getByRole('heading', { name: 'Faults' })), await left(page.getByRole('heading', { name: 'Activity' }))];
+  expect(columns).toEqual([...new Set(columns)].sort((a, b) => a - b));
+});
+
+test('no row moves when its copy in HubSpot gets longer or shorter by itself', { timeout: 180_000 }, async () => {
+  for (const viewport of [{ width: 1280, height: 800 }, { width: 390, height: 844 }]) {
+    const { page, button, rows, send, settled, arrive } = await live(viewport, 12, 9);
+    const row = (name: string) => rows.filter({ has: page.locator('td:first-child strong').getByText(name, { exact: true }) });
+    const { changed: [id] } = await send('/api/lab/customers', { name: `Anna ${LONG}`, email: 'anna@example.test' });
+    await row(`Anna ${LONG}`).getByText('In sync').waitFor(soon);
+    await settled();
+    await button('HubSpot down: off').click();
+    await button('HubSpot down: on').waitFor();
+    // Longer: whoever of these two comes second shares the contact of the first, and its row says so.
+    await send('/api/lab/customers', { name: 'Bert Twin', email: 'twin@example.test' });
+    await send('/api/lab/customers', { name: 'Maximiliana Featherstonehaugh-Cholmondeley', email: 'twin@example.test' });
+    // Shorter: the old name goes. Until then it can be read, and the row says that it waits.
+    expect((await page.request.patch(new URL(`/api/lab/customers/${id}`, address).href, { data: { name: 'Anna Short' } })).ok()).toBe(true);
+    const old = row('Anna Short').getByText(LONG);
+    await old.waitFor();
+    await row('Anna Short').scrollIntoViewIfNeeded();
+    expect(await inView(row('Anna Short').getByText('Pending', { exact: true }))).toBe(true);
+    await arrive();
+    expect(await old.count()).toBe(0);
+    await rows.getByText(/ was not copied\.$/).waitFor();
+    // Nothing that arrived is cut off.
+    expect(await rows.locator('td:last-child, td:last-child > *').evaluateAll((all) => (all as any[]).filter((e) => e.scrollHeight > e.clientHeight).map((e) => e.innerText))).toEqual([]);
+  }
+});
+
+test('on a phone the newest line of Activity is on the screen after a payment and after a fault is switched on', { timeout: 120_000 }, async () => {
+  const { page, button, settled, newest, picker, focused } = await live({ width: 390, height: 844 }, 12, 9);
+  await page.getByRole('textbox', { name: 'Name', exact: true }).fill(LONG);
+  await button('Add customer').click();
+  await newest.getByText(LONG).waitFor();
+  expect(await inView(newest)).toBe(true);
+  // Also when the visitor was reading older lines.
+  const feed = page.locator('.feed');
+  await feed.evaluate((e: any) => { e.scrollTop = 200; });
+  await button('Take payment').click();
+  await newest.getByText(/49\.00 EUR .* from Ilse Brandvold/).waitFor();
+  await expect.poll(() => inView(newest), soon).toBe(true);
+  expect(await focused()).toBe('BUTTON Take payment');
+  await picker('Take a payment').selectOption({ label: LONG });
+  await button('Take payment').click();
+  await newest.getByText(new RegExp(`49\\.00 EUR .* from ${LONG}`)).waitFor();
+  await expect.poll(() => inView(newest), soon).toBe(true);
+  await settled(); // the lines about what arrives have come
+  // Every fault, the last one too, with nothing over its button when the keyboard gets there.
+  const faults = page.locator('.faults button');
+  for (const n of [0, await faults.count() - 1]) {
+    await faults.nth(n).focus();
+    expect(await inView(faults.nth(n))).toBe(true);
+    await page.keyboard.press('Enter');
+    await newest.getByText(/Fault switched on: /).waitFor();
+    expect(await inView(newest)).toBe(true);
+    await faults.nth(n).click();
+    await newest.getByText(/Fault switched off: /).waitFor();
+  }
+  expect(await page.evaluate(SIDEWAYS)).toBe(0);
+});
+
+test('an incident opens where it can be seen, leads back to the list, and stays when a new one arrives', { timeout: 60_000 }, async () => {
+  const { page, button, focused, goTo } = await (await visitor({ width: 390, height: 844 })).tab('break-it');
+  const incident = (n: number) => ({
+    id: `inc_${n}`, cause: 'AUTH_EXPIRED', side: 'customer_config', provider: 'hubspot', state: 'open', detectedAt: new Date().toISOString(), resolvedAt: null,
+    summary: `Summary ${n} ${LONG}`, fix: 'None.', affected: [`cus_${n}`], about: { [`cus_${n}`]: LONG }, actions: [LONG],
+  });
+  let incidents = [8, 7, 6, 5, 4, 3, 2, 1].map(incident);
+  await page.route('**/api/incidents', (r) => r.fulfill({ json: incidents }));
+  const link = (n: number) => page.getByRole('link', { name: new RegExp(`inc_${n}`) });
+  const heading = page.getByRole('article').getByRole('heading', { level: 2 });
+  const state = page.getByRole('article').locator('.mark');
+  const opened = async (n: number) => {
+    await heading.getByText(`Summary ${n} `).waitFor();
+    await expect.poll(async () => [await inView(heading), await inView(state)], soon).toEqual([true, true]);
+    expect(await focused()).toMatch(new RegExp(`^H2 Summary ${n} `));
+  };
+
+  await goTo('Incidents');
+  await link(6).click();
+  await opened(6);
+  expect(await page.evaluate(SIDEWAYS)).toBe(0);
+  await button('Back to the list').click();
+  await expect.poll(() => inView(link(6)), soon).toBe(true);
+  expect(await focused()).toMatch(/^A .*inc_6/);
+  // The same one again, and another with the keyboard alone.
+  await page.keyboard.press('Enter');
+  await opened(6);
+  await button('Back to the list').click();
+  await page.keyboard.press('Tab');
+  await page.keyboard.press('Enter');
+  await opened(5);
+
+  // A new one arrives: the details stay, on the screen too.
+  incidents = [incident(9), ...incidents];
+  await link(9).waitFor();
+  await opened(5);
+  // The same when none was opened, and next to the list on a wide screen.
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await goTo('Break it');
+  await goTo('Incidents');
+  await heading.getByText('Summary 9 ').waitFor();
+  incidents = [incident(10), ...incidents];
+  await link(10).waitFor();
+  await heading.getByText('Summary 9 ').waitFor();
+  await page.locator('#replay-inc_9').waitFor();
+  expect(await page.locator('.list li').count()).toBe(10);
+  await link(7).click();
+  await opened(7);
+  expect((await page.getByRole('article').boundingBox())!.x).toBeGreaterThan((await link(7).boundingBox())!.x + (await link(7).boundingBox())!.width);
+  expect(await button('Back to the list').isVisible()).toBe(false);
+  expect(await page.evaluate(SIDEWAYS)).toBe(0);
+});
+
+test('a slow answer from before a change does not take the changed record off the page again', { timeout: 60_000 }, async () => {
+  const { page, button } = await (await visitor()).tab('break-it');
+  const first = page.locator('.sync tr:has(td)').first();
+  let old = 0;
+  await page.route('**/api/lab', async (r) => {
+    if (old++) return r.fallback();
+    const response = await r.fetch();
+    await new Promise((done) => setTimeout(done, 3_000));
+    await r.fulfill({ response });
+    old = 100;
+  });
+  await expect.poll(() => old, soon).toBeGreaterThan(1); // the slow one has its answer on the way
+  await page.waitForTimeout(500);
+  await page.getByLabel('Amount in EUR').fill('51');
+  await button('Take payment').click();
+  await first.getByText('51.00 EUR', { exact: true }).waitFor();
+  while (old < 100) {
+    expect(await first.innerText()).toContain('51.00 EUR');
+    await page.waitForTimeout(20);
+  }
+  for (let n = 0; n < 20; n++) {
+    expect(await first.innerText()).toContain('51.00 EUR');
+    await page.waitForTimeout(20);
   }
 });
