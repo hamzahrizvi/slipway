@@ -22,6 +22,7 @@ const FLOW_RETRY_MS = 60_000;
 /** An event younger than this may still be on its way as a webhook, so the sweep does not call it missed yet. */
 export const SWEEP_GRACE_MS = 30_000;
 const TIMEOUT_VERDICT_MS = 60_000;
+const KEEP_REJECTED_MS = 24 * 60 * 60_000;
 
 export interface EngineDeps {
   sql: Sql;
@@ -171,6 +172,19 @@ async function storeEvent(
     returning (xmax = 0) as fresh`;
   if (row!.fresh && target) await enqueue(tx, { tenantId, kind: target.kind, objectKey: target.key }, now);
   return row!.fresh;
+}
+
+/**
+ * All that is kept of a request we turned away: the event id it names, which the sweep compares with Stripe's own log.
+ * The rest is the sender's to choose, its size included. '' when it names nothing that looks like an id.
+ */
+function namedEvent(body: string): string {
+  try {
+    const id = (JSON.parse(body) as { id?: unknown } | null)?.id;
+    return typeof id === 'string' && /^\w{1,255}$/.test(id) ? id : ''; // Stripe's ids have at most 255 characters
+  } catch {
+    return '';
+  }
 }
 
 interface Link {
@@ -486,7 +500,7 @@ export function createSyncEngine(deps: EngineDeps, tenants: TenantId[]): SyncEng
       if (reason || !event) {
         await withTenant(sql, tenantId, (tx) => tx`
           insert into inbox_events (tenant_id, provider, disposition, reason, body, received_at)
-          values (${tenantId}, 'stripe', 'rejected', ${reason}, ${body}, ${now})`);
+          values (${tenantId}, 'stripe', 'rejected', ${reason}, ${namedEvent(body)}, ${now})`);
         return answer(400, reason ?? 'malformed');
       }
       const accepted = event;
@@ -541,6 +555,7 @@ export function createSyncEngine(deps: EngineDeps, tenants: TenantId[]): SyncEng
         for (const event of settled.reverse()) {
           if ((await tx`select 1 from inbox_events where provider = 'stripe' and event_id = ${event.id}`).length) continue;
           // It did come and we turned it away. Only Stripe knows its event ids, so this is what tells it from a stranger's.
+          // `body` is the event id it named, or the whole request in a row stored before only the id was kept.
           const rejected = await tx`
             select 1 from inbox_events
             where disposition = 'rejected' and reason = 'bad_signature' and position(${event.id}::text in body) > 0 limit 1`;
@@ -571,6 +586,9 @@ export function createSyncEngine(deps: EngineDeps, tenants: TenantId[]): SyncEng
             from attempts a left join jobs j on j.id = a.job_id where a.tenant_id = ${id} and not a.diagnosed`;
           const attempts = unread.filter((a) => !undecided(unread, a.provider, now));
           await tx`update attempts set diagnosed = true where id = any(${attempts.map((a) => a.id)}::bigint[])`;
+          await tx`
+            delete from inbox_events where tenant_id = ${id} and disposition = 'rejected'
+              and received_at < ${new Date(now.getTime() - KEEP_REJECTED_MS)}`;
           const inbox = await tx<{
             provider: Provider; event_id: string | null; disposition: string; reason: string | null;
             out_of_order: boolean; received_at: Date; dupes: number; diagnosed: boolean; object_key: string | null;
