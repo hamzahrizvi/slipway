@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { FormEvent, MouseEvent, ReactNode } from 'react';
 import { CAUSE_TITLES, FAULTS, GATE_TITLES, SIDE_TITLES } from '../../src/core/types.ts';
 import { api, DEMO } from './api.ts';
-import type { FaultId, FeedEntry, Provider } from './api.ts';
+import type { FaultId, FeedEntry, LabCustomer, LabPayment, LabState, Provider } from './api.ts';
 
 // ---------- small shared pieces ----------
 
@@ -14,6 +14,8 @@ const money = (amount: number, currency = 'eur') => `${(amount / 100).toFixed(2)
 /** A change that was refused. `n` counts them. `button` is what was pressed, and `buttonId` the id it had then: the page can give the same button to another record. */
 interface Refusal { text: string; n: number; button: HTMLElement; buttonId: string }
 type Press = MouseEvent<HTMLButtonElement> | FormEvent<HTMLFormElement>;
+/** The button that was pressed, or the one that sent the form. */
+const buttonOf = (press: Press) => ((press.nativeEvent as SubmitEvent).submitter ?? press.currentTarget) as HTMLElement;
 
 /**
  * Load once, optionally keep polling, and run actions that reload afterwards. Two kinds of message, kept apart:
@@ -28,17 +30,24 @@ function useData<T>(load: () => Promise<T>, pollMs = 0) {
   const loadRef = useRef(load);
   loadRef.current = load;
   const say = (e: unknown) => (e instanceof Error ? e.message : String(e));
-  const reload = useCallback(
-    () =>
-      loadRef.current().then(
-        (d) => {
-          setData(d);
-          setError(null);
-        },
-        (e) => setError(say(e)),
-      ),
-    [],
-  );
+  // An answer that comes after the answer to a later question is old: it would take back what the page already shows.
+  const asked = useRef(0);
+  const answeredLast = useRef(0);
+  const reload = useCallback(() => {
+    const n = ++asked.current;
+    const unlessOld = (show: () => void) => {
+      if (n < answeredLast.current) return;
+      answeredLast.current = n;
+      show();
+    };
+    return loadRef.current().then(
+      (d) => unlessOld(() => {
+        setData(d);
+        setError(null);
+      }),
+      (e) => unlessOld(() => setError(say(e))),
+    );
+  }, []);
   useEffect(() => void reload(), [reload]);
   // A page that loads only once keeps trying while it cannot, or its message would never go.
   const every = pollMs || (error ? 2000 : 0);
@@ -48,7 +57,7 @@ function useData<T>(load: () => Promise<T>, pollMs = 0) {
     return () => clearInterval(timer);
   }, [reload, every]);
   const act = (p: Promise<unknown>, press: Press) => {
-    const button = ((press.nativeEvent as SubmitEvent).submitter ?? press.currentTarget) as HTMLElement;
+    const button = buttonOf(press);
     const buttonId = button.id;
     // An answer clears the refusals that were there when its button was pressed. One that came since is about a later press.
     const seen = count.current;
@@ -266,15 +275,33 @@ function BreakIt() {
   const addForm = useRef<HTMLFormElement>(null);
   const customerCount = data?.stripe.customers.length;
   useEffect(() => addForm.current?.reset(), [customerCount]);
+  // The server's answer to the visitor's last change, until the page shows it, and the button when that changed a record.
+  const answered = useRef<{ state: LabState; button?: HTMLElement } | null>(null);
+  const feed = useRef<HTMLOListElement>(null);
+  const firstRow = useRef<HTMLTableRowElement>(null);
+  useEffect(() => {
+    const { state, button } = answered.current ?? {};
+    if (!state || !data?.feed.some((f) => f.id === state.feed[0]?.id)) return;
+    answered.current = null;
+    if (feed.current) feed.current.scrollTop = 0; // the newest line, also when older ones were being read
+    if (!button || !firstRow.current) return;
+    // The record is on top of the table, under the forms. It is brought in only when the button can stay in view too:
+    // on a phone it often cannot, and there Activity says what happened.
+    const room = innerHeight - (parseFloat(getComputedStyle(document.documentElement).scrollPaddingBottom) || 0);
+    if (firstRow.current.getBoundingClientRect().bottom - button.getBoundingClientRect().top < room) firstRow.current.scrollIntoView({ block: 'nearest' });
+  }, [data]);
   if (!data) return <Problem error={error} />;
   const { customers, payments } = data.stripe;
   const { contacts, deals } = data.hubspot;
+  const { changed } = data;
   const person = NEW_PEOPLE[customers.length % NEW_PEOPLE.length]!;
   const nameOf = (id: string) => customers.find((c) => c.id === id)?.name ?? id;
 
-  const submit = (run: (f: FormData) => Promise<unknown>) => (e: FormEvent<HTMLFormElement>) => {
+  const change = (p: Promise<LabState>, press: Press, button?: HTMLElement) =>
+    act(p.then((state) => void (answered.current = { state, button })), press);
+  const submit = (run: (f: FormData) => Promise<LabState>) => (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
-    act(run(new FormData(e.currentTarget)), e);
+    change(run(new FormData(e.currentTarget)), e, buttonOf(e));
   };
   const picker = (
     <label>
@@ -289,6 +316,56 @@ function BreakIt() {
     </label>
   );
   const sync = (mark: 'in_sync' | 'pending') => (mark === 'in_sync' ? <Mark tone="ok">In sync</Mark> : <Mark tone="wait">Pending</Mark>);
+  const customerRow = (c: LabCustomer) => {
+    const h = contacts.find((x) => (c.sharedContactId ? x.id === c.sharedContactId : x.stripeCustomerId === c.id));
+    return (
+      <tr key={c.id} ref={c.id === changed[0] ? firstRow : undefined}>
+        <td>
+          <strong>{c.name}</strong>
+          <span>{c.email}</span>
+          <code>{c.id}</code>
+        </td>
+        <td>
+          {h ? (
+            <>
+              <strong>{h.name}</strong>
+              <span>{h.email}</span>
+              <code>contact {h.id}</code>
+              {c.sharedContactId && <span>shared with {nameOf(h.stripeCustomerId)}: same email</span>}
+              {c.note && <span>{c.note}</span>}
+            </>
+          ) : (
+            <span>No contact yet</span>
+          )}
+          {sync(c.sync)}
+        </td>
+      </tr>
+    );
+  };
+  const paymentRow = (p: LabPayment) => {
+    const d = deals.find((x) => x.stripePaymentId === p.id);
+    return (
+      <tr key={p.id} ref={p.id === changed[0] ? firstRow : undefined}>
+        <td>
+          <strong>{money(p.amount, p.currency)}</strong>
+          <span>from {nameOf(p.customerId)}</span>
+          <code>{p.id}</code>
+        </td>
+        <td>
+          {d ? (
+            <>
+              <strong>{money(d.amount, p.currency)}</strong>
+              <span>{d.contactId ? `linked to contact ${d.contactId}` : 'not linked to a contact'}</span>
+              <code>deal {d.id}</code>
+            </>
+          ) : (
+            <span>No deal yet</span>
+          )}
+          {sync(p.sync)}
+        </td>
+      </tr>
+    );
+  };
 
   return (
     <section>
@@ -353,38 +430,27 @@ function BreakIt() {
               <th scope="col">HubSpot (simulated)</th>
             </tr>
           </thead>
+          {changed.length > 0 && (
+            <tbody>
+              <tr>
+                <th colSpan={2} scope="rowgroup" className="group">
+                  What you changed, newest first
+                </th>
+              </tr>
+              {changed.map((id) => {
+                const c = customers.find((x) => x.id === id);
+                const p = payments.find((x) => x.id === id);
+                return c ? customerRow(c) : p && paymentRow(p);
+              })}
+            </tbody>
+          )}
           <tbody>
             <tr>
               <th colSpan={2} scope="rowgroup" className="group">
                 Customers and their contacts
               </th>
             </tr>
-            {customers.map((c) => {
-              const h = contacts.find((x) => (c.sharedContactId ? x.id === c.sharedContactId : x.stripeCustomerId === c.id));
-              return (
-                <tr key={c.id}>
-                  <td>
-                    <strong>{c.name}</strong>
-                    <span>{c.email}</span>
-                    <code>{c.id}</code>
-                  </td>
-                  <td>
-                    {h ? (
-                      <>
-                        <strong>{h.name}</strong>
-                        <span>{h.email}</span>
-                        <code>contact {h.id}</code>
-                        {c.sharedContactId && <span>shared with {nameOf(h.stripeCustomerId)}: same email</span>}
-                        {c.note && <span>{c.note}</span>}
-                      </>
-                    ) : (
-                      <span>No contact yet</span>
-                    )}
-                    {sync(c.sync)}
-                  </td>
-                </tr>
-              );
-            })}
+            {customers.filter((c) => !changed.includes(c.id)).map(customerRow)}
           </tbody>
           <tbody>
             <tr>
@@ -392,30 +458,7 @@ function BreakIt() {
                 Payments and their deals
               </th>
             </tr>
-            {payments.map((p) => {
-              const d = deals.find((x) => x.stripePaymentId === p.id);
-              return (
-                <tr key={p.id}>
-                  <td>
-                    <strong>{money(p.amount, p.currency)}</strong>
-                    <span>from {nameOf(p.customerId)}</span>
-                    <code>{p.id}</code>
-                  </td>
-                  <td>
-                    {d ? (
-                      <>
-                        <strong>{money(d.amount, p.currency)}</strong>
-                        <span>{d.contactId ? `linked to contact ${d.contactId}` : 'not linked to a contact'}</span>
-                        <code>deal {d.id}</code>
-                      </>
-                    ) : (
-                      <span>No deal yet</span>
-                    )}
-                    {sync(p.sync)}
-                  </td>
-                </tr>
-              );
-            })}
+            {payments.filter((p) => !changed.includes(p.id)).map(paymentRow)}
           </tbody>
         </table>
 
@@ -432,7 +475,7 @@ function BreakIt() {
                     className={on ? 'on' : 'quiet'}
                     aria-pressed={on}
                     aria-describedby={`fault-${n}`}
-                    onClick={(e) => act(on ? api.clearFault(id) : api.injectFault(id), e)}
+                    onClick={(e) => change(on ? api.clearFault(id) : api.injectFault(id), e)}
                   >
                     {FAULTS[id].title}: {on ? 'on' : 'off'}
                   </button>
@@ -443,10 +486,10 @@ function BreakIt() {
           </ul>
         </div>
 
-        <div>
+        <div className="activity">
           <h2>Activity</h2>
           <p className="meta">Newest first. Every cause is followed by its effect.</p>
-          <ol className="feed" aria-live="polite">
+          <ol className="feed" aria-live="polite" ref={feed}>
             {data.feed.length === 0 && <li>Nothing has happened yet. Add a customer to start.</li>}
             {data.feed.map((f) => (
               <li key={f.id} className={`feed-${f.kind}`}>
@@ -469,7 +512,22 @@ const STATES = { open: ['bad', 'Open'], recovering: ['wait', 'Recovering'], reso
 
 function Incidents({ id }: { id: string | undefined }) {
   const { data, error, refusals, close, act } = useData(api.incidents, 2000);
-  const shown = data?.find((i) => i.id === id) ?? data?.[0];
+  // The one that is open, else the one that was on the screen already: a new incident does not take its place.
+  const kept = useRef<string>(undefined);
+  const shown = data?.find((i) => i.id === id) ?? data?.find((i) => i.id === kept.current) ?? data?.[0];
+  kept.current = shown?.id;
+  const details = useRef<HTMLElement>(null);
+  /** Focus goes to the heading. The page moves only when the details start below the middle of the screen or above it, as on a phone. */
+  const goToDetails = () => {
+    const heading = details.current?.querySelector('h2');
+    heading?.focus({ preventScroll: true });
+    const box = heading?.parentElement?.getBoundingClientRect();
+    if (box && (box.top < 0 || box.bottom > innerHeight / 2)) details.current?.scrollIntoView({ block: 'start' });
+  };
+  const opened = shown?.id === id ? id : undefined;
+  useEffect(() => {
+    if (opened) goToDetails();
+  }, [opened]);
   return (
     <section>
       <h1 tabIndex={-1}>Incidents</h1>
@@ -483,7 +541,8 @@ function Incidents({ id }: { id: string | undefined }) {
         <ul className="list">
           {data?.map((i) => (
             <li key={i.id}>
-              <a href={`#/incidents/${i.id}`} aria-current={i === shown ? 'true' : undefined}>
+              {/* The address does not change when the open one is pressed again, so that is answered here. */}
+              <a href={`#/incidents/${i.id}`} aria-current={i === shown ? 'true' : undefined} onClick={() => i.id === opened && goToDetails()}>
                 <strong>{CAUSE_TITLES[i.cause]}</strong>
                 <span className="meta">
                   {i.id}, {when(i.detectedAt)}
@@ -494,9 +553,12 @@ function Incidents({ id }: { id: string | undefined }) {
           ))}
         </ul>
         {shown && (
-          <article className="card">
+          <article className="card" ref={details}>
+            <button type="button" className="quiet back" onClick={() => document.querySelector<HTMLElement>('.list [aria-current]')?.focus()}>
+              Back to the list
+            </button>
             <div className="row">
-              <h2>{shown.summary}</h2>
+              <h2 tabIndex={-1}>{shown.summary}</h2>
               <Mark tone={STATES[shown.state][0]}>{STATES[shown.state][1]}</Mark>
             </div>
             <dl>

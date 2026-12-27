@@ -43,6 +43,8 @@ interface Sandbox {
   said: Set<string>;
   /** Records changed on the page and not in HubSpot yet, with the time of the last change. */
   waiting: Map<string, number>;
+  /** Records added, edited or paid on the page, the last one first. The page shows them on top, in this order. */
+  changed: string[];
   /** When a fault that raises no incident was last switched on. */
   since: Map<FaultId, number>;
   /** The last time each account was reconnected, and whether it was still down then. */
@@ -189,6 +191,21 @@ export function buildServer(opts: ServerOptions) {
     };
   };
 
+  /** A record in words, each with its code beside it: "Ada Example (cus_1)", "49.00 EUR (pi_1) from Ada Example (cus_1)". */
+  const named = ({ customers, payments }: ReturnType<typeof records>['stripe'], id: string): string => {
+    const p = payments.find((x) => x.id === id);
+    if (p) return `${(p.amount / 100).toFixed(2)} ${p.currency.toUpperCase()} (${id}) from ${named({ customers, payments: [] }, p.customerId)}`;
+    const name = customers.find((c) => c.id === id)?.name;
+    return name ? `${name} (${id})` : id;
+  };
+
+  /** The visitor changed a record: it goes to the top of the page, and Activity says so and waits for it to arrive. */
+  const change = (s: Sandbox, id: string, line: (record: string) => string) => {
+    s.waiting.set(id, clock.now().getTime());
+    s.changed = [id, ...s.changed.filter((x) => x !== id)];
+    say(s, 'action', line(named(records(s).stripe, id)));
+  };
+
   const activeFaults = (s: Sandbox) =>
     [...new Set(s.world.faults.truth().filter((t) => t.endedAt === null).map((t) => t.faultId))];
 
@@ -239,14 +256,14 @@ export function buildServer(opts: ServerOptions) {
       const contact = `contact ${hubspot.contacts.find((c) => c.id === l.hubspot_id)?.name} (${l.hubspot_id})`;
       const deal = `deal ${s.world.hubspot.admin.snapshot().deals.find((d) => d.id === l.hubspot_id)?.properties.dealname} (${l.hubspot_id})`;
       say(s, 'effect', customer?.sharedContactId
-        ? `HubSpot: Stripe customer ${id} shares ${contact}, which has the same email.${customer.note ? ` ${customer.note}` : ''}`
-        : `HubSpot: ${customer ? contact : deal} is up to date with Stripe ${customer ? 'customer' : 'payment'} ${id}.`, null, at);
+        ? `HubSpot: Stripe customer ${named(stripe, id)} shares ${contact}, which has the same email.${customer.note ? ` ${customer.note}` : ''}`
+        : `HubSpot: ${customer ? contact : deal} is up to date with Stripe ${customer ? `customer ${id}` : `payment of ${named(stripe, id)}`}.`, null, at);
     }
   };
 
   const labState = async (s: Sandbox) => {
     await catchUp(s);
-    return { ...records(s), live: s.live, activeFaults: activeFaults(s), feed: s.feed };
+    return { ...records(s), live: s.live, activeFaults: activeFaults(s), changed: s.changed, feed: s.feed };
   };
   /** The same for a page that only looks: the answer it got last time, unless there is news. */
   const lookAtLab = (s: Sandbox) => {
@@ -310,7 +327,7 @@ export function buildServer(opts: ServerOptions) {
     const s: Sandbox = {
       seenAt: clock.now().getTime(), changedAt: 0,
       world: undefined as never, expiresAt, feed: [], feedSeq: 0, live: false, expired: false,
-      said: new Set(), waiting: new Map(), since: new Map(), reconnected: new Map(),
+      said: new Set(), waiting: new Map(), changed: [], since: new Map(), reconnected: new Map(),
     };
     sandboxes.set(id, s);
     try {
@@ -418,8 +435,7 @@ export function buildServer(opts: ServerOptions) {
     // Saved in two steps, as a sign-up form does. "Events out of order" needs two events about one record to have
     // something to reorder. The tag is not mapped, so HubSpot is the same either way.
     s.world.stripe.admin.updateCustomer(c.id, { metadata: { signup: 'demo' } });
-    s.waiting.set(c.id, clock.now().getTime());
-    say(s, 'action', `Stripe: customer ${c.id} added.`);
+    change(s, c.id, (customer) => `Stripe: customer ${customer} added.`);
     return labState(s);
   });
 
@@ -433,12 +449,11 @@ export function buildServer(opts: ServerOptions) {
     if (body.email !== undefined) patch.email = text(body.email, 'An email address');
     await catchUp(s); // an earlier change that has arrived gets its line before this one takes its place
     s.world.stripe.admin.updateCustomer(id, patch);
-    s.waiting.set(id, clock.now().getTime());
     // Saved in two steps too. Stripe stamps its events in whole seconds, so two updates can only be told apart, and seen
     // to be out of order, when the second is a second later.
     void clock.sleep(1_100).then(() => s.world.stripe.admin.updateCustomer(id, { metadata: { edited: 'demo' } }))
       .catch((err) => app.log.error(err, 'the second step of an edit failed'));
-    say(s, 'action', `Stripe: customer ${id} edited.`);
+    change(s, id, (customer) => `Stripe: customer ${customer} edited.`);
     return labState(s);
   });
 
@@ -451,8 +466,7 @@ export function buildServer(opts: ServerOptions) {
     // The description becomes the deal's name in HubSpot. The numbers go on from the company's history.
     const description = `Order ${1040 + s.world.stripe.admin.snapshot().paymentIntents.length}`;
     const p = s.world.stripe.admin.createSucceededPayment({ customer: customerId as string, amount, currency: 'eur', description });
-    s.waiting.set(p.id, clock.now().getTime());
-    say(s, 'action', `Stripe: payment ${p.id} taken for ${customerId as string}.`);
+    change(s, p.id, (payment) => `Stripe: payment of ${payment} taken.`);
     return labState(s);
   });
 

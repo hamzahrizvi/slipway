@@ -76,6 +76,7 @@ interface LabState {
   };
   activeFaults: FaultId[];
   live: boolean;                // false until go-live passes: changes are stored and wait
+  changed: string[];            // ids of the customers and payments the visitor added, edited or took, the last one first
   // newest first by `at`, at most 50. incidentId: the incident the line is about, when it is about one
   feed: { id: number; at: string; kind: 'action' | 'fault' | 'effect' | 'recovery'; text: string; incidentId: string | null }[];
 }
@@ -123,6 +124,11 @@ interface NightlyRun {
   as a sign-up that saves in two steps: `out_of_order` needs two events about one record. A customer edited through
   `PATCH /api/lab/customers/:id` is tagged too, a second later, because Stripe's event times are whole seconds. A payment taken through
   `POST /api/lab/payments` gets the description `Order <number>`, which is the deal's name.
+- The records in `changed` are shown on top of the table, in that order, and the others below in the order they come in. The
+  list changes only with `POST /api/lab/customers`, `PATCH /api/lab/customers/:id` and `POST /api/lab/payments`, so nothing
+  that arrives by itself moves a row.
+- `feed` names a customer as "Ada Example (cus_1)" and a payment as "49.00 EUR (pi_1) from Ada Example (cus_1)", when it was
+  added, edited or taken and when it arrived. When a customer arrives, the name is that of its contact in HubSpot.
 - `feed` entries are full sentences. The UI adds nothing to them but the time and the kind, and makes an entry with an
   `incidentId` a link to that incident.
 - Besides what the visitor did, `feed` says once: that Slipway noticed an incident and that it was resolved; that events

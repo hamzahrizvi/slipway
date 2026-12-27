@@ -216,7 +216,14 @@ it('Activity: a customer added, edited and paid for gets one line each, when Hub
     added,
     added.replace('Dara Whitlock', 'Dara First'),
     added.replace('Dara Whitlock', 'Dara Second'),
-    `HubSpot: deal ${payment.description} (${deal.id}) is up to date with Stripe payment ${payment.id}.`,
+    `HubSpot: deal ${payment.description} (${deal.id}) is up to date with Stripe payment of 49.00 EUR (${payment.id}) from Dara Second (${customer}).`,
+  ]);
+  // What the visitor did goes by name and amount too, with the codes beside them.
+  expect((await feed(v)).filter((l) => l.text.startsWith('Stripe: ')).map((l) => l.text).reverse()).toEqual([
+    `Stripe: customer Dara Whitlock (${customer}) added.`,
+    `Stripe: customer Dara First (${customer}) edited.`,
+    `Stripe: customer Dara Second (${customer}) edited.`,
+    `Stripe: payment of 49.00 EUR (${payment.id}) from Dara Second (${customer}) taken.`,
   ]);
   const lines = await feed(v);
   expect(lines.filter((l) => l.incidentId)).toHaveLength(2);
@@ -268,9 +275,27 @@ it("a renamed customer that shares another one's contact is told its name was no
   await v.wait(10_000);
   const about = (await feed(v)).filter((l) => l.text.startsWith('HubSpot: '));
   expect(about.map((l) => l.text)).toEqual([
-    `HubSpot: Stripe customer ${second.id} shares contact Joren Akintola (${second.sharedContactId}), which has the same email. ${note}`,
+    `HubSpot: Stripe customer Someone Else (${second.id}) shares contact Joren Akintola (${second.sharedContactId}), which has the same email. ${note}`,
   ]);
   expect((await row(await firstCustomer(v))).note).toBeNull();
+}, 60_000);
+
+it('what the visitor changed is listed newest first, each record once, and nothing else moves the list', async () => {
+  const v = await visitor();
+  const changed = async () => (await v.call('GET', '/api/lab')).changed;
+  expect(await changed()).toEqual([]);
+  const old = await firstCustomer(v);
+  await v.call('POST', '/api/lab/faults/provider_down');
+  const payment = await v.pay(old);
+  const added = await v.addCustomer();
+  expect((await rename(v, old)).changed).toEqual([old, added, payment.id]);
+  await v.wait(10_000);
+  await v.call('DELETE', '/api/lab/faults/provider_down');
+  await v.wait(60_000); // what was held arrives
+  expect(await v.unsynced()).toEqual([]);
+  expect(await changed()).toEqual([old, added, payment.id]);
+  await rename(v, added, 'Dara Again');
+  expect(await changed()).toEqual([added, old, payment.id]);
 }, 60_000);
 
 it('a payment is refunded once: the second time is refused with a sentence that says so', async () => {
