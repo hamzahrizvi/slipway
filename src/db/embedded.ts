@@ -13,14 +13,14 @@ const PORT_FILE = path.join(ROOT, '.pgport');
 export const PORT = existsSync(PORT_FILE) ? Number(readFileSync(PORT_FILE, 'utf8')) : 54329;
 const LOCAL_URL = `postgres://postgres:postgres@127.0.0.1:${PORT}/postgres`;
 
-// "Answers" means it runs a query: a port that is open while the server is still starting does not count.
-async function answers(): Promise<boolean> {
+// "Up" means it runs a query. "Busy" is a server that is there but is still starting, or has no time for us now.
+async function look(): Promise<'up' | 'busy' | 'stopped'> {
   const sql = postgres(LOCAL_URL, { max: 1, connect_timeout: 2 });
   try {
     await sql`select 1`;
-    return true;
-  } catch {
-    return false;
+    return 'up';
+  } catch (e) {
+    return (e as { code?: string }).code === 'ECONNREFUSED' ? 'stopped' : 'busy';
   } finally {
     await sql.end({ timeout: 1 });
   }
@@ -36,7 +36,20 @@ export async function pgCtl(args: string[]): Promise<number | null> {
 /** Starts the server if needed and returns the superuser URL. Safe to call repeatedly and from several processes. */
 export async function startDb(): Promise<string> {
   if (process.env.DATABASE_URL_ADMIN) return process.env.DATABASE_URL_ADMIN;
-  if (await answers()) return LOCAL_URL;
+  const found = await look();
+  if (found === 'up') return LOCAL_URL;
+  // Only a stopped server is started: beside a busy one, pg_ctl holds this whole process for 45 seconds and then fails.
+  if (found === 'busy' || !(await start())) {
+    // Or another process is starting it at this moment: wait for that one to come up.
+    for (let i = 0; (await look()) !== 'up'; i++) {
+      if (i === 300) throw new Error(`postgres did not start, see ${path.join(DATA_DIR, 'server.log')} (a half-made ${DATA_DIR} can be deleted)`);
+      await new Promise((r) => setTimeout(r, 200));
+    }
+  }
+  return LOCAL_URL;
+}
+
+async function start(): Promise<boolean> {
   let created = false;
   try {
     mkdirSync(DATA_DIR); // atomic: of several processes starting at once, exactly one gets to run initdb
@@ -50,14 +63,7 @@ export async function startDb(): Promise<string> {
     }).initialise();
   }
   const status = await pgCtl(['start', '-w', '-D', DATA_DIR, '-l', path.join(DATA_DIR, 'server.log'), '-o', `-p ${PORT} -c max_connections=200`]);
-  if (status !== 0) {
-    // Most likely another process is starting it at this moment: wait for that one to come up.
-    for (let i = 0; !(await answers()); i++) {
-      if (i === 300) throw new Error(`postgres did not start, see ${path.join(DATA_DIR, 'server.log')} (a half-made ${DATA_DIR} can be deleted)`);
-      await new Promise((r) => setTimeout(r, 200));
-    }
-  }
-  return LOCAL_URL;
+  return status === 0;
 }
 
 export async function stopDb(): Promise<void> {

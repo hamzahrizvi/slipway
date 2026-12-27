@@ -13,6 +13,9 @@ What was found out while building `src/db` and `src/queue`, so nobody has to fin
 - npm 11 did not run the package's postinstall (symlink hydration). On Windows the server starts without it.
 - With `DATABASE_URL_ADMIN` set (CI service container) nothing is started or stopped; that server is used.
 - `startDb()` is safe to call from several processes at once: the loser of the start race sees the port answer.
+- `pg_ctl start -w` beside a server that is already up returns after 45 seconds with status 1 and writes nothing to
+  `server.log`. So `startDb()` starts one only when the port refuses; a busy server that takes over 2 seconds to answer
+  is asked again.
 - The test helper calls `startDb()`, so `npm test` leaves the server running. `npm run db:stop` stops it.
 
 ## Row-level security
