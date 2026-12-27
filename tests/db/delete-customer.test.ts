@@ -34,7 +34,7 @@ it('deleting a customer never reads the whole list of calls', async () => {
 
 it('a database from before the index gets it at the next start and keeps its rows', async () => {
   await db.admin`drop index attempts_by_job`;
-  await db.admin`delete from schema_migrations where name >= '010'`;
+  await db.admin`delete from schema_migrations where name = '010_attempts_by_job.sql'`;
   await busyCustomer();
   const rows = () => db.admin`select * from attempts order by id`;
   const before = [...(await rows())];

@@ -35,7 +35,7 @@ export function createHubSpotClient(opts: {
         rejects: (d) => !(d as Result | undefined)?.results?.[0],
       });
       const o = r.results![0]!;
-      return { id: o.id, created: o.new === true };
+      return { id: o.id, created: o.new === true, properties: o.properties };
     },
     update: (t, id, properties) => json('PATCH', `/crm/v3/objects/${t}/:id`, { properties }, { id }),
     // ponytail: first 10 matches only, no paging. Enough to find a contact by email; page on `total` if a caller needs all.
