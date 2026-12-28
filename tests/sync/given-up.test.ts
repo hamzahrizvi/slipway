@@ -26,8 +26,8 @@ async function refused(seed: number) {
     bad.add(id);
     return id;
   };
-  const incidents = async () => [...await db.admin<{ id: string; cause: string; side: string; provider: string | null; state: string; summary: string; affected: string[]; actions: string[] }[]>`
-    select id, cause, side, provider, state, summary, affected, actions from incidents where tenant_id = ${w.tenantId} order by detected_at, affected`];
+  const incidents = async () => [...await db.admin<{ id: string; cause: string; side: string; provider: string | null; state: string; summary: string; fix: string; affected: string[]; actions: string[] }[]>`
+    select id, cause, side, provider, state, summary, fix, affected, actions from incidents where tenant_id = ${w.tenantId} order by detected_at, affected`];
   return { clock, w, add, incidents, mend: () => bad.clear() };
 }
 
@@ -80,7 +80,29 @@ it('replaying the incident queues the record again, and it closes once the recor
   expect(checkWorld(w)).toEqual({ lost: [], duplicated: [], mismatched: [] });
 }, 60_000);
 
-it('a job given up on because its worker kept dying raises one too', async () => {
+it.each([
+  ['a status we have no class for, with a code', { status: 423, headers: {}, body: '{"category":"LOCKED"}' }, 'provider', 'HubSpot refused the call (423 LOCKED)'],
+  ['a status we have no class for, without one', { status: 402, headers: {}, body: 'Payment Required' }, 'provider', 'HubSpot refused the call (402)'],
+  ['a 207 with no record in it', { status: 207, headers: {}, body: '{"results":[],"errors":[{"category":"OBJECT_LOCKED"}]}' }, 'provider', 'HubSpot refused the call (207)'],
+  ['an answer that is no JSON', { status: 200, headers: {}, body: '<html>' }, 'provider', 'HubSpot gave an answer that could not be read'],
+  ['a call that never went out', null, 'platform', 'Slipway itself failed: the call to HubSpot was never sent'],
+] as const)('the incident says what it was: %s', async (_name, answer, side, why) => {
+  const { w, add, incidents } = await refused(24);
+  const real = w.hubspot.handle;
+  w.hubspot.handle = async (req, o) => {
+    if (!req.url.endsWith('/batch/upsert')) return real(req, o);
+    if (!answer) throw new Error('the request cannot be sent');
+    return { ...answer };
+  };
+  const id = add('one');
+  await w.settle();
+  expect(await incidents()).toMatchObject([{
+    cause: 'GAVE_UP', side, provider: side === 'platform' ? null : 'hubspot', affected: [id],
+    summary: `Slipway gave up on ${id} after ${MAX_ATTEMPTS} tries; the last error was that ${why}.`,
+  }]);
+}, 60_000);
+
+it('a job given up on because its worker kept dying raises one too, and no incident says it was run again', async () => {
   const { clock, w, incidents } = await refused(23);
   await db.admin`insert into jobs (tenant_id, kind, object_key, state, run_at, attempts, locked_by, locked_at, created_at)
     values (${w.tenantId}, 'customer', 'cus_stuck', 'running', ${clock.now()}, ${MAX_ATTEMPTS}, 'dead-worker', ${clock.now()}, ${clock.now()})`;
@@ -92,4 +114,8 @@ it('a job given up on because its worker kept dying raises one too', async () =>
     side: 'platform', provider: null, state: 'open', affected: ['cus_stuck'],
     summary: `Slipway gave up on cus_stuck after ${MAX_ATTEMPTS} tries; the last error was that the worker stopped or hung while working on it.`,
   }]);
+  const [crash] = (await incidents()).filter((i) => i.cause === 'WORKER_CRASH');
+  expect(crash!.affected).toEqual(['cus_stuck']);
+  expect(crash!.fix).not.toMatch(/was run again/);
+  expect(crash!.fix).toContain('unless that was its last try');
 }, 60_000);

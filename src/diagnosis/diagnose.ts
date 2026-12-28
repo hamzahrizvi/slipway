@@ -17,11 +17,17 @@ const REFUSALS: Record<ErrorClass, [Side, string]> = {
   unknown: ['provider', 'gave an answer that could not be read'],
 };
 
-/** A job's last error in plain words. A provider's refusal reads "hubspot validation CODE" (ProviderError's message). */
+/** The classes of a call that shows nothing of the provider being up: no answer, an error of its own, or one we cannot read. */
+const NOT_UP: (ErrorClass | null)[] = ['server', 'connection', 'timeout', 'unknown'];
+
+/**
+ * A job's last error in plain words. A provider's refusal reads "hubspot validation CODE" (ProviderError's message). One with
+ * a status we have no class for reads "hubspot unknown 423 CODE", and an answer that could not be read "hubspot unknown".
+ */
 function lastError(error: string): { side: Side; provider: Provider | null; why: string } {
-  const [, provider, errorClass, code] = /^(stripe|hubspot) (\w+)(?: (\S+))?$/.exec(error) ?? [];
+  const [, provider, errorClass, code] = /^(stripe|hubspot) (\w+)(?: (.+))?$/.exec(error) ?? [];
   if (errorClass && Object.hasOwn(REFUSALS, errorClass)) {
-    const [side, what] = REFUSALS[errorClass as ErrorClass];
+    const [side, what] = errorClass === 'unknown' && code ? ['provider' as const, 'refused the call'] : REFUSALS[errorClass as ErrorClass];
     return { side, provider: provider as Provider, why: `${NAMES[provider as Provider]} ${what}${code ? ` (${code})` : ''}` };
   }
   const why = error.startsWith('lease expired') ? 'the worker stopped or hung while working on it' : `Slipway itself failed: ${error}`;
@@ -91,13 +97,14 @@ export function diagnose(evidence: Evidence): Finding[] {
     const reads = provider === 'stripe';
     const down = [...failed('server'), ...failed('connection'), ...(reads ? failed('timeout') : [])];
     const timeouts = reads ? [] : failed('timeout');
-    // An outage can show up as nothing but timeouts: it is one when no call in the window succeeded at all.
-    // ponytail: a run of timeouts after an earlier success in the same window stays AMBIGUOUS_TIMEOUT, because
+    // An outage can show up as nothing but timeouts: it is one when no call in the window was answered at all. A refusal is
+    // an answer, "not found" included: only a provider that is up gives one.
+    // ponytail: a run of timeouts beside an earlier answer in the same window stays AMBIGUOUS_TIMEOUT, because
     // parallel jobs that each lose one answer look the same; telling them apart needs per-job evidence.
-    const ok = attempts.filter((a) => a.errorClass === null).length;
+    const up = attempts.some((a) => !NOT_UP.includes(a.errorClass));
     // An open circuit means the failures in a row were already counted, perhaps over several windows.
     const open = evidence.openCircuits.includes(provider) && down.length > 0;
-    const outage = open || down.length >= OUTAGE_AT || (ok === 0 && down.length + timeouts.length >= OUTAGE_AT);
+    const outage = open || down.length >= OUTAGE_AT || (!up && down.length + timeouts.length >= OUTAGE_AT);
     add('PROVIDER_OUTAGE', 'provider', provider, 'incident', outage ? [...down, ...timeouts] : [],
       `${n(down.length + timeouts.length, 'call')} to ${name} failed with a server error, a connection error or a timeout.`,
       `Nothing to do: Slipway keeps asking ${name}, and syncs everything that changed meanwhile once it answers.`);
@@ -114,7 +121,7 @@ export function diagnose(evidence: Evidence): Finding[] {
   const crashed = evidence.expiredLeases;
   add('WORKER_CRASH', 'platform', null, 'incident', crashed,
     `A worker stopped while running ${n(crashed.length, 'job')}.`,
-    'Nothing to do: each job returned to the queue when its lease ran out and was run again.');
+    'Nothing to do: a job goes back to the queue when its lease runs out and is run again, unless that was its last try, which has an incident of its own.');
 
   // The newest error of each record.
   for (const g of new Map(evidence.givenUp.map((x) => [x.record, x])).values()) {
