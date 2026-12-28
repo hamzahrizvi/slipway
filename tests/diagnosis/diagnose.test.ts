@@ -127,6 +127,17 @@ const cases: [string, Partial<Evidence>, Partial<Finding>[]][] = [
     [{ cause: 'AMBIGUOUS_TIMEOUT', provider: 'hubspot', evidenceCount: 3 }],
   ],
   [
+    'timeouts at Stripe with a success between them are an outage, because reading leaves no write in doubt',
+    { attempts: [attempt('timeout', null, 'stripe'), attempt(null, null, 'stripe'), attempt('timeout', null, 'stripe'), attempt('timeout', null, 'stripe')] },
+    [{ cause: 'PROVIDER_OUTAGE', side: 'provider', provider: 'stripe', severity: 'incident', evidenceCount: 3 }],
+  ],
+  ['one timeout at Stripe is no incident', { attempts: [attempt('timeout', null, 'stripe')] }, []],
+  [
+    'one timeout at Stripe is an outage once several calls in a row have failed',
+    { attempts: [attempt('timeout', null, 'stripe')], openCircuits: ['stripe'] },
+    [{ cause: 'PROVIDER_OUTAGE', provider: 'stripe', severity: 'incident', evidenceCount: 1 }],
+  ],
+  [
     'a crashed worker',
     { expiredLeases: [{ jobId: 'job_1', at }] },
     [{ cause: 'WORKER_CRASH', side: 'platform', provider: null, severity: 'incident', evidenceCount: 1 }],

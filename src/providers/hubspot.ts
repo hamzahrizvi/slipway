@@ -25,7 +25,13 @@ export function createHubSpotClient(opts: {
 
   return {
     getTokenInfo: () => json('POST', '/oauth/v2/private-apps/get/access-token-info', { tokenKey: token() }),
-    listProperties: async (t) => (await json<{ results: HubSpotProperty[] }>('GET', `/crm/v3/properties/${t}`)).results,
+    listProperties: async (t) =>
+      (
+        await call<{ results: HubSpotProperty[] }>(api, 'GET', `/crm/v3/properties/${t}`, {
+          // A 200 without a list says nothing about the fields.
+          rejects: (d) => !Array.isArray((d as { results?: unknown } | null | undefined)?.results),
+        })
+      ).results,
     createProperty: (t, p) => json('POST', `/crm/v3/properties/${t}`, { hasUniqueValue: false, ...p }),
     upsert: async (t, idProperty, idValue, properties) => {
       type Result = { results?: (HubSpotObject & { new?: boolean })[] };

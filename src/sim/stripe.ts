@@ -63,7 +63,7 @@ export function createStripeSim(opts: { clock: Clock; seed: number; retrySchedul
   };
   const nowSec = () => Math.floor(clock.now().getTime() / 1000);
 
-  const apiKey = newId('sk_test_', 24);
+  let apiKey = newId('sk_test_', 24);
   const accountId = newId('acct_');
   // All oldest first. A deleted customer stays here with its fields plus deleted: true.
   const customers: StripeCustomer[] = [];
@@ -101,6 +101,7 @@ export function createStripeSim(opts: { clock: Clock; seed: number; retrySchedul
 
   const admin: StripeSimAdmin = {
     apiKey: () => apiKey,
+    rotateApiKey() { apiKey = newId('sk_test_', 24); },
 
     createCustomer(input) {
       const customer: StripeCustomer = structuredClone({
