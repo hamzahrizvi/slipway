@@ -96,6 +96,7 @@ for (const [how, putBack] of BACK) {
       h.createContact({ email: 'p5@example.test', phone: '555-0195' });
       const plain = add(1);
       const phoned = add(2, { phone: '555-0102' });
+      const typed = add(6);
       const odd = add(3, { name: 'Odd\ud83d Nul\u0000l', phone: '555-0103\ud83d' });
       const pays = [plain, phoned, odd].map((c, i) => s.createSucceededPayment({ customer: c.id, amount: 900 + i, currency: 'eur', description: i ? `Order ${i} \\ "removed":["dealname"]` : undefined }));
       await w.settle();
@@ -103,6 +104,8 @@ for (const [how, putBack] of BACK) {
       const before = await remembered(db, w);
       clock.advance(60_000);
 
+      // A person fills it in, so the link still remembers it as empty when the field goes.
+      h.updateContact(h.snapshot().contacts.find((c) => c.properties.stripe_customer_id === typed.id)!.id, { phone: '555-0196' });
       h.archiveProperty('contacts', 'phone');
       h.archiveProperty('deals', 'dealname');
       if (noticed === 'by a refused write') {
@@ -114,7 +117,8 @@ for (const [how, putBack] of BACK) {
         expect(await remembered(db, w)).toEqual(held(w));
       }
       // Writes that do not name the field get through while it is away, and one of them takes over a contact that has it.
-      if (noticed !== 'not at all') add(5);
+      const taken = add(5);
+      s.updateCustomer(typed.id, { name: 'Renamed Typed' });
       s.updateCustomer(plain.id, { name: 'Renamed Person' });
       s.refund(pays[0]!.id, 100);
       if (noticed === 'by a look') await w.settle();
@@ -129,6 +133,8 @@ for (const [how, putBack] of BACK) {
       const now = await remembered(db, w);
       const kept = how === 'restored';
       expect(now[plain.id]!.hubspot).toMatchObject({ phone: kept ? '555-0199' : '', lastname: 'Person', city: 'Oldtown' });
+      expect(now[taken.id]!.hubspot.phone).toBe(kept ? '555-0195' : '');
+      expect(now[typed.id]!.hubspot).toMatchObject({ phone: kept ? '555-0196' : '', lastname: 'Typed' });
       expect(now[phoned.id]).toEqual(kept ? before[phoned.id] : { ...before[phoned.id], hubspot: { ...before[phoned.id]!.hubspot, phone: '' } });
       expect(now[odd.id]!.hubspot.phone).toBe(kept ? '555-0103\ud83d' : '');
       expect(now[pays[1]!.id]!.hubspot.dealname).toBe(kept ? 'Order 1 \\ "removed":["dealname"]' : '');
@@ -136,6 +142,68 @@ for (const [how, putBack] of BACK) {
     }, 60_000);
   }
 }
+
+it('a deal without a name that a person named, refunded while the field is away for a moment: the name is remembered', async () => {
+  const { w, s, h, clock, admin } = await start(68);
+  const p = s.createSucceededPayment({ customer: null, amount: 4_900, currency: 'eur' });
+  await w.settle();
+  await admin.update('deals', h.snapshot().deals[0]!.id, { dealname: 'Typed by hand' });
+  clock.advance(1_000);
+  h.archiveProperty('deals', 'dealname');
+  s.refund(p.id, 900);
+  for (let i = 0; i < 100 && (await w.step()); i++);
+  clock.advance(1_000);
+  h.restoreProperty('deals', 'dealname');
+  await w.settle();
+  await allKnown(w);
+  expect((await remembered(db, w))[p.id]).toMatchObject({ stripe: { dealname: '', amount: '40.00' }, hubspot: { dealname: 'Typed by hand', amount: '40.00' } });
+}, 60_000);
+
+it('an empty field is told from a missing one by asking HubSpot for its fields: what a person fills in after our write is not taken for ours', async () => {
+  const { w, s, h, clock } = await start(69);
+  let lists = 0;
+  let refuse = false;
+  let afterWrite = () => {};
+  const real = w.hubspot.handle;
+  w.hubspot.handle = async (req, o) => {
+    if (req.method === 'GET' && req.url.includes('/properties/')) {
+      lists++;
+      if (refuse) return { status: 503, headers: {}, body: '' };
+    }
+    const res = await real(req, o);
+    if (req.url.endsWith('/upsert')) afterWrite();
+    return res;
+  };
+  const work = async () => { lists = 0; for (let i = 0; i < 100 && (await w.step()); i++); return lists; };
+  const contact = () => h.snapshot().contacts[0]!.id;
+  const kept = () => db.admin`select route from attempts where route like '%/properties/%'`;
+  const c = s.createCustomer({ email: 'ada@example.test', name: 'Ada Plain' });
+  expect(await work()).toBe(0); // the contact is new: it had nothing before
+  const before = (await kept()).length;
+
+  afterWrite = () => h.updateContact(contact(), { phone: '555-0111' });
+  s.updateCustomer(c.id, { name: 'Ada Renamed' });
+  expect(await work()).toBe(1);
+  expect((await raw(db, w))[c.id]).not.toHaveProperty('removed');
+  await w.settle();
+  expect((await raw(db, w))[c.id]!.hubspot.phone).toBe('');
+
+  // Without an answer it cannot tell, so the fields are read later. The write itself went through.
+  afterWrite = () => {};
+  clock.advance(1_000);
+  h.archiveProperty('contacts', 'phone');
+  refuse = true;
+  s.updateCustomer(c.id, { name: 'Ada Again' });
+  expect(await work()).toBe(1);
+  refuse = false;
+  clock.advance(1_000);
+  h.restoreProperty('contacts', 'phone');
+  await w.settle();
+  await allKnown(w);
+  expect((await raw(db, w))[c.id]!.hubspot).toMatchObject({ lastname: 'Again', phone: '555-0111' });
+  expect(await kept()).toHaveLength(before);
+  expect(await db.admin`select 1 from jobs where last_error is not null`).toHaveLength(0);
+}, 60_000);
 
 it('one of two removed fields comes back, then the other, and one is removed a second time after it was made anew', async () => {
   const x = await start(65);
