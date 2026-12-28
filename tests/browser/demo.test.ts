@@ -56,8 +56,9 @@ beforeAll(async () => {
   cleanups.push(() => browser.close());
 }, 240_000);
 
-// Last in, first out, and every one runs even if an earlier one throws.
-afterAll(async () => { for (const undo of cleanups.reverse()) await Promise.resolve(undo()).catch(() => {}); });
+// Last in, first out, and every one runs even if an earlier one throws. As long as the start may take: on a full
+// processor Edge is still there up to 50 seconds after it is told to close, also without a page of ours.
+afterAll(async () => { for (const undo of cleanups.reverse()) await Promise.resolve(undo()).catch(() => {}); }, 240_000);
 
 // The time limit is part of what is promised: the walk itself stays under a minute.
 test('a visitor takes the customer live, breaks the connection, puts it right and replays the incident', { timeout: 60_000 }, async () => {
