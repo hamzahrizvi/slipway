@@ -18,6 +18,8 @@ import type { Job } from '../queue/jobs.ts';
 export const LEASE_MS = 60_000;
 export const CIRCUIT_AT = 3; // failures in a row before the circuit opens
 const NO_ANSWER: ErrorClass[] = ['server', 'connection', 'timeout'];
+/** How a call fails when the account does not take our calls at the moment. */
+const NOT_TAKEN: ErrorClass[] = ['auth', 'rate_limit', ...NO_ANSWER];
 export const PROBE_EVERY_MS = 15_000;
 const FLOW_RETRY_MS = 60_000;
 /** An event younger than this may still be on its way as a webhook, so the sweep does not call it missed yet. */
@@ -553,13 +555,15 @@ export function createSyncEngine(deps: EngineDeps, tenants: TenantId[]): SyncEng
   /**
    * Finds the fields that were removed in HubSpot since a link was synced, also when no write was refused for it. One that
    * was put back is a new field: it is younger than the link. The calls are not kept in `attempts`: they are no work for a
-   * record, and what is wrong with the connection is told by the calls that are.
+   * record, and what is wrong with the connection is told by the calls that are. Only while the newest of those failed
+   * (`failing`) they are kept too, or nothing would tell a customer without changes that HubSpot answers again.
    */
   // ponytail: compares HubSpot's clock with ours, so a field removed and put back within moments of a record's sync can
   // go unnoticed on that record until its next sync. Keep the time in HubSpot's answer to the write if that ever matters.
-  async function lookForRemoved(tenantId: TenantId, flows: { type: string; doc: MappingDoc; oldest: Date }[]): Promise<void> {
+  async function lookForRemoved(tenantId: TenantId, flows: { type: string; doc: MappingDoc; oldest: Date; failing: boolean }[]): Promise<void> {
     const { token = '' } = (await secretsFor(deps, tenantId)).hubspot;
-    const hubspot = createHubSpotClient({ transport: deps.transportFor(tenantId, 'hubspot'), token, clock, onAttempt: () => {} });
+    const { hubspot } = flows[0]!.failing ? await clientsFor(deps, tenantId, null, true)
+      : { hubspot: createHubSpotClient({ transport: deps.transportFor(tenantId, 'hubspot'), token, clock, onAttempt: () => {} }) };
     for (const { type, doc, oldest } of flows) {
       const asked = clock.now();
       const has = new Map((await hubspot.listProperties(type === 'customer' ? 'contacts' : 'deals')).map((p) => [p.name, p]));
@@ -871,11 +875,13 @@ export function createSyncEngine(deps: EngineDeps, tenants: TenantId[]): SyncEng
               and not (cause = 'SIGNATURE_MISMATCH' and exists (select 1 from connections c where c.tenant_id = i.tenant_id
                 and c.provider = i.provider and c.webhook_secret_at > ${new Date(now.getTime() - SWEEP_GRACE_MS)}))
               and not (provider = 'stripe' and cause in ('AUTH_EXPIRED', 'PROVIDER_OUTAGE', 'RATE_LIMITED')
-                and coalesce(${lastAtStripe(tx, id)}, '') = any(${['auth', 'rate_limit', ...NO_ANSWER]}::text[]))`;
+                and coalesce(${lastAtStripe(tx, id)}, '') = any(${NOT_TAKEN}::text[]))`;
         }
         // Only where something is remembered, and not while HubSpot may not be called.
-        return tx<{ tenant: TenantId; type: string; doc: MappingDoc; oldest: Date }[]>`
-          select l.tenant_id as tenant, l.stripe_type as type, m.doc, min(l.synced_at) as oldest
+        return tx<{ tenant: TenantId; type: string; doc: MappingDoc; oldest: Date; failing: boolean }[]>`
+          select l.tenant_id as tenant, l.stripe_type as type, m.doc, min(l.synced_at) as oldest, coalesce((
+            select a.error_class from attempts a where a.tenant_id = l.tenant_id and a.provider = 'hubspot'
+            order by a.at desc, a.id desc limit 1) = any(${NOT_TAKEN}::text[]), false) as failing
           from links l
           join mappings m on m.tenant_id = l.tenant_id and m.active
             and m.flow = case l.stripe_type when 'customer' then 'customer_to_contact' else 'payment_to_deal' end

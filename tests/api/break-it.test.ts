@@ -145,6 +145,19 @@ function setOffBy(fault: FaultId): (keyof typeof CHANGES)[] {
   throw new Error(`the text of ${fault} does not name what sets it off`);
 }
 
+const SLOW: Partial<Record<FaultId, string>> = {
+  dropped_webhook: ' Slipway notices after about half a minute.',
+  bad_signature: ' Slipway notices after about half a minute.',
+  worker_crash: ' The worker stops as it starts its next job. Slipway notices after about a minute.',
+};
+it('only the three faults that take longer to be noticed say so under their button', () => {
+  for (const fault of Object.keys(FAULT_TRUTH) as FaultId[]) {
+    if (SLOW[fault]) expect(` ${FAULTS[fault].simulates}`).toContain(SLOW[fault].split('. ').at(-1));
+    else expect(FAULTS[fault].simulates).not.toMatch(/notices/);
+  }
+  expect(FAULTS.worker_crash.simulates).toContain('The worker stops as it starts its next job.');
+});
+
 for (const fault of Object.keys(FAULT_TRUTH) as FaultId[]) {
   for (const change of setOffBy(fault)) {
     it(`Activity, ${fault} set off by ${change}: one line when it is noticed, one when it is resolved, and its text is true`, async () => {
@@ -176,8 +189,8 @@ for (const fault of Object.keys(FAULT_TRUTH) as FaultId[]) {
       }
       expect(lines.filter((l) => l.text.startsWith('HubSpot: '))).toHaveLength(1); // the change itself arrived
       expect(lines.map((l) => l.at)).toEqual(lines.map((l) => l.at).toSorted().reverse());
-      // Faults go by the name on their button.
-      expect(lines.map((l) => l.text)).toContain(`Fault switched on: ${FAULTS[fault].title}.`);
+      // Faults go by the name on their button, and one that takes longer to be noticed says so.
+      expect(lines.map((l) => l.text)).toContain(`Fault switched on: ${FAULTS[fault].title}.${SLOW[fault] ?? ''}`);
       for (const code of [...Object.keys(FAULT_TRUTH), ...Object.values(FAULT_TRUTH).map((t) => t.cause)]) {
         expect(lines.filter((l) => l.text.includes(code)), code).toEqual([]);
       }
