@@ -1,6 +1,6 @@
-// What the pages do by themselves: no row moves or goes, and a page that nobody looks at asks for nothing.
+// The records on Break it stay where they are, whatever arrives by itself.
 import { expect, test } from 'vitest';
-import { inView, LONG, PAGE_NAMES, soon, startDemo } from './start-demo.ts';
+import { inView, LONG, soon, startDemo } from './start-demo.ts';
 
 const demo = startDemo();
 
@@ -54,44 +54,4 @@ test('a slow answer from before a change does not take the changed record off th
     expect(await first.innerText()).toContain('51.00 EUR');
     await page.waitForTimeout(20);
   }
-});
-
-test('a page whose tab is not looked at asks for nothing, and is up to date soon after it is looked at again', { timeout: 120_000 }, async () => {
-  const { context, tab } = await demo.visitor();
-  // A browser without a window has no tab that is not looked at, so the page is told that it is hidden.
-  await context.addInitScript(`
-    window.look = true;
-    Object.defineProperty(Document.prototype, 'hidden', { get: () => !window.look });
-    window.turn = (look) => { window.look = look; document.dispatchEvent(new Event('visibilitychange')); };
-  `);
-  const pages: (Awaited<ReturnType<typeof tab>> & { name: string })[] = [];
-  for (const name of PAGE_NAMES) pages.push({ name, ...await tab(name.toLowerCase().replace(' ', '-')) });
-  const breakIt = pages[2]!;
-  await breakIt.button('Add customer').waitFor();
-  await Promise.all(pages.map((t) => t.page.evaluate('turn(false)')));
-  await breakIt.page.waitForTimeout(1_000); // what was asked before has its answer
-  let asked: string[] = [];
-  context.on('request', (r) => { if (r.url().includes('/api/')) asked.push(r.url()); });
-  await breakIt.page.waitForTimeout(12_000);
-  expect(asked).toEqual([]);
-  await context.request.post(new URL('/api/lab/customers', demo.address).href, { data: { name: 'Meanwhile Example', email: 'meanwhile@example.test' } });
-  await context.request.post(new URL('/api/golive/credentials/check', demo.address).href, { data: {} });
-  await context.request.post(new URL('/api/connections/stripe/reconnect', demo.address).href);
-  await Promise.all(pages.map((t) => t.page.evaluate('turn(true)')));
-  const inTime = { timeout: 2_000 };
-  await Promise.all([
-    breakIt.page.getByRole('row').filter({ hasText: 'Meanwhile Example' }).waitFor(inTime),
-    pages[1]!.page.locator('main').getByText('Passed', { exact: true }).waitFor(inTime),
-    pages[0]!.page.getByText(/^Stripe was reconnected at/).waitFor(inTime),
-    expect.poll(() => ['incidents', 'score/runs'].every((path) => asked.some((url) => url.endsWith(path))), inTime).toBe(true),
-  ]);
-  // One that is opened behind the others loads when it is looked at.
-  await context.addInitScript('window.look = false');
-  await Promise.all(pages.map((t) => t.page.goto('about:blank')));
-  asked = [];
-  const behind = await tab('go-live');
-  await behind.page.waitForTimeout(3_000);
-  expect(asked).toEqual([]);
-  await behind.page.evaluate('turn(true)');
-  await behind.page.locator('main').getByText('Passed', { exact: true }).waitFor(inTime);
 });

@@ -14,6 +14,8 @@ import { createTestDb, type TestDb } from '../helpers/db.ts';
 
 const ROOT = path.resolve(import.meta.dirname, '../..');
 
+/** What every page says while the server cannot be reached. */
+export const AWAY = 'Problem: The demo cannot be reached just now. It may be being updated. Try again in a few minutes.';
 export const PAGE_NAMES = ['Connections', 'Go-live', 'Break it', 'Incidents', 'Score'];
 /** Whether the top and the bottom of an element can be seen: inside the window, and not under or outside anything that scrolls. */
 export const inView = (it: Locator): Promise<boolean> => it.evaluate((e: any) => {

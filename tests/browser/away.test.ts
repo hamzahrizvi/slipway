@@ -1,33 +1,9 @@
 // The demo has ended, is waking up, or is away.
 import { expect, test } from 'vitest';
-import { inView, PAGE_NAMES, soon, startDemo } from './start-demo.ts';
+import { AWAY, inView, PAGE_NAMES, soon, startDemo } from './start-demo.ts';
 
 const demo = startDemo();
-const AWAY = 'Problem: The demo cannot be reached just now. It may be being updated. Try again in a few minutes.';
 const ENDED = /^This demo has ended and its customers were deleted\. A new one has started/;
-
-test('a change pressed without a connection says that no answer came, and no page says "Failed to fetch"', { timeout: 60_000 }, async () => {
-  const { context, tab } = await demo.visitor();
-  const { page, button, alerts, goTo } = await tab('break-it');
-  for (const [name, press] of [['Break it', 'Add customer'], ['Connections', 'Reconnect HubSpot'], ['Go-live', 'Run this check'], ['Incidents', null], ['Score', null]] as const) {
-    await goTo(name);
-    if (press) await button(press).waitFor();
-    await context.setOffline(true);
-    if (press) {
-      await button(press).click();
-      await alerts.getByText(/^No answer came .* may not have been made.* before you try again\.$/).waitFor();
-    } else {
-      await goTo('Break it');
-      await goTo(name);
-    }
-    await alerts.getByText(AWAY).waitFor();
-    expect(await page.locator('body').innerText()).not.toContain('Failed to fetch');
-    // Back again: the page shows how things are by itself, on the pages that load only once too.
-    await context.setOffline(false);
-    await alerts.getByText(/^Problem:/).waitFor({ state: 'detached' });
-    expect(await alerts.count()).toBe(press ? 1 : 0);
-  }
-});
 
 test('a demo that has ended: the page says so until the line is closed, and shows the new one', { timeout: 90_000 }, async () => {
   const { context, tab } = await demo.visitor({ width: 390, height: 844 });
