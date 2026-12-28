@@ -178,6 +178,11 @@ side. A side that still holds its own is unchanged, so our own write coming back
   neither side and what was remembered stays.
 - **An empty field wipes nothing unless it was emptied.** A field that is empty, and was empty at the last sync or has nothing
   remembered, leaves the other side's value alone, whoever owns the field.
+- **Nor does a last name that Stripe did not have.** While Stripe's name is one word, the same as at the last sync, the last name
+  beside it in HubSpot is not emptied: it goes to Stripe with the first name, or stays only in HubSpot when the name is Stripe's.
+  Then only the first name is put back, and it is emptied instead when the last name already has Stripe's word, in capitals or
+  not, so that no word is doubled. When the last name was removed in Stripe ("Mira Van Oost" is now "Mira"), the name changed
+  there or nothing is remembered, the name goes across as a whole, and Stripe's empties the last name where Stripe's wins.
 - **A name is one value.** First and last name are joined with a space, an empty one left out, and compared with Stripe's name as a
   whole. When one half was not read, the name was not read. While the whole is the same, HubSpot keeps its split: "Mary Ann" and
   "Smith", or an empty first name and "Van Oost". A new name from Stripe is split at the first space, and only a half that differs
@@ -225,6 +230,8 @@ missing for one side or both. A name counts as one field.
 | `hubspot`, `both` | none, or Stripe empty | Stripe is empty, HubSpot has a value | HubSpot's value to Stripe | HubSpot's value |
 | `hubspot` | none, or HubSpot empty | HubSpot is empty, Stripe has a value | nothing: an empty value wipes nothing | as before |
 | `stripe`, `both` | none, or HubSpot empty | HubSpot is empty, Stripe has a value | Stripe's value to HubSpot | Stripe's value |
+| `stripe` | Stripe's name the same single word as now | HubSpot has a last name, the names differ | Stripe's first name to HubSpot; the last name there stays | what each side holds then |
+| `hubspot`, `both` | Stripe's name the same single word as now | HubSpot has a last name, the names differ | HubSpot's name to Stripe | HubSpot's name |
 | `stripe` | any | different | Stripe's value to HubSpot, emptying included (a change on HubSpot is put back) | Stripe's value |
 | `hubspot` | a different value on each side | HubSpot did not change | nothing: its old value waits to be replaced | as before |
 | `hubspot` | any | different | HubSpot's value to Stripe, emptying included (a change on Stripe is put back) | HubSpot's value |

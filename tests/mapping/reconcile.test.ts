@@ -320,6 +320,57 @@ describe('reconcile: a name is one value', () => {
     }
   });
 
+  it("a last name typed beside 'Mira', which is Stripe's whole name, is not wiped, also when the name is Stripe's", () => {
+    for (const owner of OWNERS) {
+      for (const policy of POLICIES) {
+        const { at, look } = accounts(owner, policy, withName('Mira'), named('Mira', ''));
+        look();
+        at.contact = named('Mira', 'Van Oost');
+        expect(look()).toEqual(owner === 'stripe' ? QUIET : { ...QUIET, toStripe: { name: 'Mira Van Oost' } });
+        for (let i = 0; i < 3; i++) expect(look()).toEqual(QUIET);
+        expect(at.contact).toEqual(named('Mira', 'Van Oost'));
+      }
+    }
+  });
+
+  it("a last name that HubSpot already had beside Stripe's 'Mira' at the last sync is not wiped when nobody changed anything", () => {
+    const all = mapped(customer);
+    const base = { stripe: { ...all, lastname: '' }, hubspot: all };
+    for (const owner of OWNERS) {
+      for (const policy of POLICIES) {
+        const { at, look } = accounts(owner, policy, withName('Mira'), named('Mira', 'Van Oost'), base);
+        // As a phone in the same position: HubSpot fills what is empty in Stripe, if it may.
+        expect(look()).toEqual(owner === 'stripe' ? QUIET : { ...QUIET, toStripe: { name: 'Mira Van Oost' } });
+        expect(look()).toEqual(QUIET);
+        expect(at.contact).toEqual(named('Mira', 'Van Oost'));
+      }
+    }
+  });
+
+  it("a last name that was removed in Stripe is emptied in HubSpot", () => {
+    for (const owner of ['stripe', 'both'] as const) {
+      const { at, look } = accounts(owner, 'ask', customer, mapped(customer));
+      look();
+      at.customer = withName('Mira');
+      expect(look()).toEqual({ ...QUIET, toHubspot: { lastname: '' } });
+      expect(look()).toEqual(QUIET);
+    }
+  });
+
+  it.each([
+    ['Ada', 'Van Oost', { firstname: 'Mira' }],
+    ['', 'Van Oost', { firstname: 'Mira' }],
+    ['Ada', 'Mira', { firstname: '' }], // the last name has the word: it is not doubled
+    [null, 'Mira Van Oost', {}],
+    ['Mira', 'Mira', {}],
+  ])("beside Stripe's own 'Mira', '%s' and '%s' in HubSpot lose no last name and double no word", (firstname, lastname, toHubspot) => {
+    const { at, look } = accounts('stripe', 'ask', withName('Mira'), named('Mira', ''));
+    look();
+    at.contact = named(firstname, lastname);
+    expect(look()).toEqual({ ...QUIET, toHubspot });
+    expect(look()).toEqual(QUIET);
+  });
+
   it('a new name in Stripe is split at the first space, and only the half that differs is written', () => {
     const { at, look } = accounts('both', 'ask', customer, mapped(customer));
     look();
@@ -591,8 +642,11 @@ describe('reconcile: doing what it says and asking again', () => {
 
   it('gives nothing to write over 10,000 random contacts, and no word of a name is doubled or lost', async () => {
     let wrote = 0;
+    let kept = 0;
     await fc.assert(
-      fc.property(settings, fc.constantFrom<Policy>(...POLICIES), remembered, stripe, contact, (set, policy, base, c, h) => {
+      fc.property(settings, fc.constantFrom<Policy>(...POLICIES), remembered, fc.boolean(), stripe, contact, (set, policy, random, unchanged, c, h) => {
+        const { firstname, lastname } = mapped(c);
+        const base = random && unchanged && 'name' in c ? { ...random, stripe: { ...random.stripe, firstname: firstname!, lastname: lastname! } } : random;
         const first = reconcile(doc, set, policy, base, c, h);
         const c2 = changed(c, first.toStripe);
         const h2 = { ...h, ...first.toHubspot };
@@ -601,7 +655,15 @@ describe('reconcile: doing what it says and asking again', () => {
 
         // A name that is written is the whole name of the other side, word for word.
         if (first.toStripe.name !== undefined) expect(first.toStripe.name).toBe(nameOf(h));
-        if ('firstname' in first.toHubspot || 'lastname' in first.toHubspot) expect(nameOf(h2)).toBe((c.name ?? '').toWellFormed());
+        // Only a last name beside a name of one word, which Stripe had at the last sync too, stays in HubSpot.
+        const both = (o: Contact) => 'firstname' in o && 'lastname' in o;
+        const stays = c.name && !c.name.includes(' ') && base && nameOf(base.stripe) === c.name.toWellFormed() && both(base.stripe) && both(base.hubspot) && both(h) && h.lastname;
+        if (stays) {
+          kept++;
+          expect(h2.lastname).toBe(h.lastname);
+          if (set.firstname === 'stripe') expect(nameOf(h2).toLowerCase().split(' ')).toContain(c.name!.toWellFormed().toLowerCase());
+          if ('firstname' in first.toHubspot) expect([nameOf({ firstname: c.name!, lastname: h.lastname! }), nameOf({ lastname: h.lastname! })]).toContain(nameOf(h2));
+        } else if ('firstname' in first.toHubspot || 'lastname' in first.toHubspot) expect(nameOf(h2)).toBe((c.name ?? '').toWellFormed());
         // What was not read is not written.
         if (Object.keys(first.toHubspot).some((field) => !(field in h))) expect.fail('a field that was not read is written');
         if (!('firstname' in h && 'lastname' in h) || !('name' in c)) expect(first.toStripe.name).toBeUndefined();
@@ -611,5 +673,6 @@ describe('reconcile: doing what it says and asking again', () => {
       { numRuns: 10_000 },
     );
     expect(wrote).toBeGreaterThan(1_000); // the cases are not empty ones
+    expect(kept).toBeGreaterThan(100);
   }, 60_000);
 });

@@ -103,7 +103,7 @@ export function reconcile(
     const was = { s: whole(remembered?.stripe ?? {}, unit), h: whole(remembered?.hubspot ?? {}, unit) };
     const who = owner(unit[0]);
 
-    const decide = (): 'nothing' | 'alike' | 'stripe' | 'hubspot' | 'ask' => {
+    const decide = (): 'nothing' | 'alike' | 'stripe' | 'first name' | 'hubspot' | 'ask' => {
       if (s === undefined || h === undefined) return 'nothing';
       if (who !== 'stripe' && unit.some((f) => cannotTurnBack(doc, f.to, settings))) return 'nothing'; // `validateMapping` reports it
       if (same(unit, s, h)) return 'alike';
@@ -111,6 +111,9 @@ export function reconcile(
       // A field that is empty, and was empty or unknown before, wipes nothing: the other side fills it if it may.
       if (s === '' && (!known || was.s === '')) return who === 'stripe' ? 'nothing' : 'hubspot';
       if (h === '' && (!known || was.h === '')) return who === 'hubspot' ? 'nothing' : 'stripe';
+      // Nor does a last name that Stripe did not have before either: its name is one word still, HubSpot's has a last name too.
+      const last = unit[1]?.to;
+      if (last && known && inStripe[last] === '' && contact[last]?.trim() && same(unit, s, was.s!)) return who === 'stripe' ? 'first name' : 'hubspot';
       const hubspotChanged = !known || !same(unit, h, was.h!);
       // Stripe's value has not reached HubSpot yet (an email that waits): the old one there is nobody's change.
       if (who === 'hubspot') return hubspotChanged || same(unit, was.s!, was.h!) ? 'hubspot' : 'nothing';
@@ -150,9 +153,12 @@ export function reconcile(
     }
     for (const { to } of unit) {
       const has = contact[to] ?? '';
-      if (what === 'stripe' && has !== inStripe[to]) out.toHubspot[to] = inStripe[to]!;
+      let value = what === 'stripe' || (what === 'first name' && to === unit[0].to) ? inStripe[to]! : has;
+      // The last name that stays may have Stripe's word already: a first name put back beside it would double it.
+      if (what === 'first name' && value !== has && ` ${contact[unit[1]!.to]} `.toLowerCase().includes(` ${value} `.toLowerCase())) value = '';
+      if (value !== has) out.toHubspot[to] = value;
       out.remember.stripe[to] = inStripe[to]!;
-      out.remember.hubspot[to] = what === 'stripe' ? inStripe[to]! : has;
+      out.remember.hubspot[to] = value;
     }
   }
   // A fixed value is ours. Nothing is remembered for it.
