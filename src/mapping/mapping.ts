@@ -1,26 +1,15 @@
-import type { HubSpotProperty, MappingDoc, MappingProblem, StripeCustomer, StripeCustomerChange, Transform } from '../core/types.ts';
-import { same } from './reconcile.ts';
+import type { HubSpotProperty, MappingDoc, MappingProblem, Transform } from '../core/types.ts';
 import type { Owner } from './reconcile.ts';
 
-/** Reads a dot path. undefined when any step is missing. */
-function read(source: unknown, path: string): unknown {
+/** Reads a dot path. undefined when it is really missing; null when it, or a parent ("address": null), is empty. */
+export function read(source: unknown, path: string): unknown {
   let value = source;
   for (const key of path.split('.')) {
-    if (value === null || typeof value !== 'object') return undefined;
+    if (value === null) return null;
+    if (typeof value !== 'object' || !Object.hasOwn(value, key)) return undefined;
     value = (value as Record<string, unknown>)[key];
   }
   return value;
-}
-
-/** False only when a key is really absent. A null parent ("address": null) may still hold the path, so it counts. */
-function hasPath(sample: unknown, path: string): boolean {
-  let value = sample;
-  for (const [i, key] of path.split('.').entries()) {
-    if (value === null && i > 0) return true;
-    if (value === null || typeof value !== 'object' || !(key in value)) return false;
-    value = (value as Record<string, unknown>)[key];
-  }
-  return true;
 }
 
 // ponytail: Stripe's lists as documented; a currency Stripe adds later is treated as two-decimal until it is listed here.
@@ -69,42 +58,8 @@ export function applyMapping(doc: MappingDoc, source: unknown): Record<string, s
 const CHANGEABLE = ['name', 'email', 'phone', 'address.city', 'address.country'];
 const changeable = (doc: MappingDoc) => (doc.flow === 'customer_to_contact' ? CHANGEABLE : []);
 
-/**
- * The other way round: what to change on `customer` so that the mapping gives the values of its contact. `contact` holds
- * all of them or only the changed ones; a field that is not in it stays as it is. A value that the mapping gives already is
- * no change. First and last name are joined into one. What cannot be turned back is left out: `validateMapping` reports it.
- */
-export function turnBack(doc: MappingDoc, contact: Record<string, string>, customer: StripeCustomer): StripeCustomerChange {
-  const change: StripeCustomerChange = {};
-  const mapped = applyMapping(doc, customer);
-  const now = (name: string) => (Object.hasOwn(mapped, name) ? mapped[name]! : '');
-  const wanted = (name: string) => (Object.hasOwn(contact, name) ? contact[name]! : now(name));
-  for (const path of changeable(doc)) {
-    const fields = doc.fields.filter((f) => f.from === path);
-    const changed = fields.filter((f) => !same(f.to, wanted(f.to), now(f.to)));
-    const whole = changed.find((f) => (f.transform ?? 'identity') === 'identity');
-    const first = fields.find((f) => f.transform === 'first_name');
-    const last = fields.find((f) => f.transform === 'last_name');
-    const held = String(read(customer, path) ?? '');
-    let value: string;
-    if (whole) value = wanted(whole.to);
-    else if (first && last && (changed.includes(first) || changed.includes(last))) {
-      value = [first, last].map((f) => wanted(f.to).trim()).filter(Boolean).join(' ');
-      // The mapping takes the second word of a first name for the last name. Without this, "Mary Ann" would be added again
-      // at every sync, and the name would never stop growing.
-      if (!changed.includes(last) && `${held.trim()} `.startsWith(`${wanted(first.to).trim().toWellFormed()} `)) continue;
-    } else continue;
-    value = value.toWellFormed(); // half an emoji cannot be sent
-    if (value === held) continue;
-    const part = path.split('.')[1] as 'city' | 'country' | undefined;
-    if (part) change.address = { ...change.address, [part]: value };
-    else change[path as 'name' | 'email' | 'phone'] = value;
-  }
-  return change;
-}
-
 /** Why a field that HubSpot may change cannot be turned back into its Stripe field, or null when it can. */
-function cannotTurnBack(doc: MappingDoc, name: string, settings: Record<string, Owner>): string | null {
+export function cannotTurnBack(doc: MappingDoc, name: string, settings: Record<string, Owner>): string | null {
   const field = doc.fields.find((f) => f.to === name);
   if (!field) return `"${name}" cannot be turned back: no Stripe field is mapped to it`;
   if (!changeable(doc).includes(field.from)) return `"${name}" cannot be turned back: Slipway does not change "${field.from}" in Stripe`;
@@ -160,7 +115,7 @@ export function validateMapping(
         problems.push({ field: field.to, problem: `"${field.to}" is a number property but "${field.from}" gives text` });
       }
     }
-    if (samples.length > 0 && !samples.some((s) => hasPath(s, field.from))) {
+    if (samples.length > 0 && samples.every((s) => read(s, field.from) === undefined)) {
       problems.push({ field: field.from, problem: `no sample record has "${field.from}"` });
     }
   }
