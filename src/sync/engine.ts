@@ -26,6 +26,13 @@ const TIMEOUT_VERDICT_MS = 60_000;
 /** The last line of an outage's or a rate limit's incident that ended in a refused key: jobs may still wait. */
 export const ENDED_REFUSED = 'Resolved: the provider answers again, but refuses our access.';
 const KEEP_REJECTED_MS = 24 * 60 * 60_000;
+/**
+ * The kinds of event Slipway follows. Stripe has some hundred more: the sweep asks for these only, or each of the others would
+ * count as a webhook that never came.
+ */
+export const STRIPE_EVENTS = [
+  'customer.created', 'customer.updated', 'customer.deleted', 'payment_intent.succeeded', 'charge.refunded',
+];
 /** How often HubSpot is asked which fields it has. */
 const FIELDS_EVERY_MS = 30_000;
 
@@ -37,18 +44,19 @@ export interface EngineDeps {
   rand?: () => number;
 }
 
-interface Secrets { apiKey?: string; token?: string; webhookSecret?: string }
+/** What is on file for a connection. The last two are the lasting customer's (src/demo/lasting.ts). */
+export interface Secrets { apiKey?: string; token?: string; webhookSecret?: string; webhookId?: string; webhookTry?: string }
 export interface Clients { stripe: StripeClient; hubspot: HubSpotClient }
 
 // AES-256-GCM: 12 bytes of iv, 16 of tag, then the ciphertext.
-function seal(key: Buffer, secrets: Secrets): Buffer {
+export function seal(key: Buffer, secrets: Secrets): Buffer {
   const iv = randomBytes(12);
   const c = createCipheriv('aes-256-gcm', key, iv);
   const body = Buffer.concat([c.update(JSON.stringify(secrets), 'utf8'), c.final()]);
   return Buffer.concat([iv, c.getAuthTag(), body]);
 }
 
-function unseal(key: Buffer, sealed: Buffer): Secrets {
+export function unseal(key: Buffer, sealed: Buffer): Secrets {
   const d = createDecipheriv('aes-256-gcm', key, sealed.subarray(0, 12));
   d.setAuthTag(sealed.subarray(12, 28));
   return JSON.parse(Buffer.concat([d.update(sealed.subarray(28)), d.final()]).toString('utf8')) as Secrets;
@@ -104,21 +112,20 @@ export const OUR_PROPERTIES = [
 ] as const;
 
 /**
- * Creates a tenant with both connections and the default mappings, and makes sure our HubSpot properties exist.
- * It is not live yet: the go-live checklist (src/golive) is what opens it. A demo sandbox brings its own id and the
- * time it expires, stored with it: a customer without that time is a real one, and is never cleaned up.
+ * Stores a customer with both connections and the default mappings. One that is there already stays as it is. `expiresAt` is
+ * for a demo sandbox: a customer without that time is never cleaned up.
  */
-export async function provisionTenant(
-  deps: EngineDeps,
-  input: { name: string; sandbox?: { id: TenantId; expiresAt: Date }; stripe: { apiKey: string; webhookSecret: string }; hubspot: { token: string } },
-): Promise<TenantId> {
+export async function storeTenant(
+  deps: EngineDeps, id: TenantId, input: { name: string; expiresAt?: Date; stripe: Secrets; hubspot: Secrets },
+): Promise<void> {
   const now = deps.clock.now();
   // Nothing from before we connected can count as a webhook that never came.
   const since = Math.floor(now.getTime() / 1000);
-  const tenantId = await withSystem(deps.sql, async (tx) => {
+  await withSystem(deps.sql, async (tx) => {
     const [t] = await tx<{ id: string }[]>`
       insert into tenants (id, name, created_at, expires_at)
-      values (${input.sandbox?.id ?? randomUUID()}, ${input.name}, ${now}, ${input.sandbox?.expiresAt ?? null}) returning id`;
+      values (${id}, ${input.name}, ${now}, ${input.expiresAt ?? null}) on conflict (id) do nothing returning id`;
+    if (!t) return;
     const conns = [
       ['stripe', input.stripe, 'https://api.stripe.com'],
       ['hubspot', input.hubspot, 'https://api.hubapi.com'],
@@ -126,20 +133,36 @@ export async function provisionTenant(
     for (const [provider, secrets, url] of conns) {
       await tx`
         insert into connections (tenant_id, provider, secrets_encrypted, api_base_url, created_at, webhook_secret_at, sweep_checkpoint)
-        values (${t!.id}, ${provider}, ${seal(deps.secretsKey, secrets)}, ${url}, ${now}, ${now}, ${since})`;
+        values (${id}, ${provider}, ${seal(deps.secretsKey, secrets)}, ${url}, ${now}, ${now}, ${since})`;
     }
     for (const doc of Object.values(defaultMappings())) {
       await tx`
         insert into mappings (tenant_id, flow, version, doc, active, created_at)
-        values (${t!.id}, ${doc.flow}, ${doc.version}, ${tx.json(doc as never)}, true, ${now})`;
+        values (${id}, ${doc.flow}, ${doc.version}, ${tx.json(doc as never)}, true, ${now})`;
     }
-    return t!.id;
   });
-  const { hubspot } = await clientsFor(deps, tenantId, null);
+}
+
+/** Makes sure our HubSpot properties exist. */
+export async function ensureProperties(hubspot: HubSpotClient): Promise<void> {
   for (const { type, name, groupName, unique: hasUniqueValue } of OUR_PROPERTIES) {
     if ((await hubspot.listProperties(type)).some((p) => p.name === name)) continue;
     await hubspot.createProperty(type, { name, label: name, type: 'string', fieldType: 'text', groupName, hasUniqueValue });
   }
+}
+
+/**
+ * A new customer, with our properties in its HubSpot. It is not live yet: the go-live checklist (src/golive) is what opens
+ * it. A demo sandbox brings its own id and the time it expires, stored with it.
+ */
+export async function provisionTenant(
+  deps: EngineDeps,
+  input: { name: string; sandbox?: { id: TenantId; expiresAt: Date }; stripe: { apiKey: string; webhookSecret: string }; hubspot: { token: string } },
+): Promise<TenantId> {
+  const { sandbox, ...rest } = input;
+  const tenantId = sandbox?.id ?? randomUUID();
+  await storeTenant(deps, tenantId, { ...rest, expiresAt: sandbox?.expiresAt });
+  await ensureProperties((await clientsFor(deps, tenantId, null)).hubspot);
   return tenantId;
 }
 
@@ -260,7 +283,7 @@ const forgetField = (tx: Tx, stripeType: string, field: string, before: Date | n
       then remembered::jsonb #>> array['hubspot', ${field}] <> '' else remembered is not null end`;
 
 /** What the call answers, or undefined when the provider no longer has the record. */
-async function unlessGone<T>(call: Promise<T>): Promise<T | undefined> {
+export async function unlessGone<T>(call: Promise<T>): Promise<T | undefined> {
   try {
     return await call;
   } catch (e) {
@@ -704,7 +727,7 @@ export function createSyncEngine(deps: EngineDeps, tenants: TenantId[]): SyncEng
       const events: StripeEvent[] = [];
       try {
         for (let after: string | undefined; ;) {
-          const page = await stripe.listEvents({ createdGte: since, startingAfter: after, limit: 100 });
+          const page = await stripe.listEvents({ createdGte: since, startingAfter: after, limit: 100, types: STRIPE_EVENTS });
           events.push(...page.data);
           if (!page.has_more || page.data.length === 0) break;
           after = page.data.at(-1)!.id;
