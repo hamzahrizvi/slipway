@@ -9,13 +9,17 @@ import type { FastifyRequest } from 'fastify';
 import fastifyStatic from '@fastify/static';
 import type { Sql } from 'postgres';
 import { CAUSE_TITLES, FAULTS, TransportError } from '../core/types.ts';
-import type { Cause, Clock, FaultId, GateId, Provider, World } from '../core/types.ts';
+import type { Cause, Clock, FaultId, GateId, HttpRequest, HttpResponse, Provider, World } from '../core/types.ts';
 import { withSystem, withTenant } from '../db/pool.ts';
 import { describeRecords, HISTORY } from '../golive/records.ts';
 import { ENDED_REFUSED } from '../sync/engine.ts';
 
 /** The largest payment a visitor can take, in cents. */
 const MAX_PAYMENT = 100_000_000;
+/** Where Stripe sends the lasting customer's webhooks. */
+export const STRIPE_WEBHOOK_PATH = '/webhooks/stripe';
+/** A customer with all the metadata Stripe allows fits. What does not is refused, and the sweep fetches it. */
+const MAX_WEBHOOK = 256 * 1024;
 
 export interface ServerOptions {
   sql: Sql;
@@ -28,6 +32,8 @@ export interface ServerOptions {
   webDir?: string;
   /** Behind a gateway: the header it overwrites with the visitor's address on every request. The rate limit counts by that. */
   visitorHeader?: string;
+  /** What to do with the lasting customer's webhooks (src/demo/lasting.ts). Absent: there is no such address. */
+  receiveStripe?: (req: HttpRequest) => Promise<HttpResponse>;
   /** Log requests and server errors as JSON lines on stdout. Off in tests. */
   logger?: boolean;
 }
@@ -547,6 +553,22 @@ export function buildServer(opts: ServerOptions) {
     }
     return runs.sort((a, b) => String(b.startedAt).localeCompare(String(a.startedAt)));
   });
+
+  // ---------- the lasting customer's webhooks ----------
+
+  const { receiveStripe } = opts;
+  if (receiveStripe) {
+    app.register(async (hooks) => {
+      // The signature is over the bytes as they came, so nothing reads the body as JSON before it is checked.
+      hooks.removeAllContentTypeParsers();
+      hooks.addContentTypeParser('*', { parseAs: 'buffer' }, (_req, body, done) => done(null, body));
+      hooks.post(STRIPE_WEBHOOK_PATH, { bodyLimit: MAX_WEBHOOK }, async (req, reply) => {
+        const body = (req.body as Buffer | undefined)?.toString('utf8');
+        const answer = await receiveStripe({ method: 'POST', url: req.url, headers: req.headers as Record<string, string>, body });
+        return reply.status(answer.status).type('text/plain; charset=utf-8').send(answer.body);
+      });
+    });
+  }
 
   // ---------- the built web app ----------
 

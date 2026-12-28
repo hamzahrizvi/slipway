@@ -19,13 +19,13 @@ events whose webhook never arrived.
 | `src/core` | shared | Types, clock, small helpers |
 | `src/db` | product | Postgres start-up for dev and tests, migrations runner, tenant-scoped transactions |
 | `src/queue` | product | Job table access: enqueue (coalescing), claim, complete, fail with backoff, lease reaper |
-| `src/providers` | product | Stripe and HubSpot clients over a `Transport`, the `Transport` over the network (`fetchTransport`; nothing uses it yet), webhook signature checks, error classification |
+| `src/providers` | product | Stripe and HubSpot clients over a `Transport`, the `Transport` over the network (`fetchTransport`), webhook signature checks, error classification |
 | `src/mapping` | product | Apply, turn back and validate a `MappingDoc`; `reconcile`, the two-way write rule |
 | `src/diagnosis` | product | `diagnose(evidence)`: coded rules from evidence to findings |
 | `src/sync` | product | Receiver, job handlers, sweep, connection health (built after the above) |
 | `src/golive` | product | The eight go-live gates, checked by code, and the three hand-over documents |
 | `src/api` | product | Fastify routes (built after the above) |
-| `src/demo` | demo | The loop that runs every visitor's world, and the clean-up of the last server's visitors |
+| `src/demo` | demo | The loop that runs every visitor's world, the clean-up of the last server's visitors, and the lasting customer (`lasting.ts`, product code) with a loop of its own |
 | `src/sim` | lab | Simulated Stripe and HubSpot |
 | `src/faults` | lab | Fault layer and the answer key |
 | `src/lab` | lab | One simulated customer (`createWorld`), its clock, its history, the oracle, throwaway databases |
@@ -81,7 +81,7 @@ expired", whether it failed or read a customer with no rows left. When a server 
 - **Claim:** `FOR UPDATE SKIP LOCKED`, oldest `run_at` first, skipping jobs whose connection is paused or
   whose `not_before` is in the future. Held jobs do not use up attempts.
 - **Go-live:** no job of a tenant is claimed, not even a probe, until `tenants.live_at` is set. Webhooks are
-  stored and jobs queued meanwhile.
+  stored and jobs queued meanwhile. The checklist sets it, and for the lasting customer its set-up.
 - **Failure:** backoff with jitter, capped; after the last attempt the job is `dead` with its last error.
 - **Given up:** the next tick turns a dead job into a `GAVE_UP` incident that names the record and the last error in
   plain words; whose side it is on follows from that error. A record has at most one open: another give-up updates it.
@@ -113,7 +113,8 @@ expired", whether it failed or read a customer with no rows left. When a server 
   naming a property pauses that flow only.
 
 - The sweep leaves an event alone for 30 seconds, because its webhook may still be on the way, and never looks
-  further back than the moment the customer connected.
+  further back than the moment the customer connected. It asks for the five kinds of event that Slipway follows
+  (`STRIPE_EVENTS`): Stripe has many more, which are never sent to us and so are not missed.
 
 ## Trouble at Stripe itself
 
@@ -151,6 +152,9 @@ answered `400` and raises no incident.
   it names, if that is 1 to 255 letters, digits and underscores. Nothing else, so its size does not count.
 - **For how long:** one day. Then the tick of the worker that serves the customer deletes it, the ones stored whole by an
   earlier version included. Accepted and recovered events stay.
+- **How many, for the lasting customer:** its address is open to the internet, so 50 at once and then one in five seconds.
+  That is 17,000 a day, some 10 MB. The rest is answered `400` before the database is asked for anything. While a flood takes
+  up that room, an event signed with a wrong secret can be named as missed; its record arrives all the same.
 
 - **A wrong signing secret** is an event that is in Stripe's own log, was in a request we rejected for its signature, and
   never got in. Only Stripe knows its event ids, so a stranger cannot make this up. The sweep finds it, once the event is
@@ -341,6 +345,41 @@ TLS adds to the bytes:
 | Checks: credentials, permissions, required fields, mapping | 36, 48, 36, 84 |
 | Checks: dry run, test run, sign-off, live | 256, 950, 25, 135 |
 | One payment | 6 for the request and 68 to bring it to HubSpot |
+
+## The lasting customer
+
+With three settings the server also keeps one customer on real test accounts, over real web calls (`src/demo/lasting.ts`).
+Without them it is the demo alone. It has been tried against the simulators behind web servers, and on no real account yet.
+
+| Setting | What it is |
+|---|---|
+| `STRIPE_SECRET_KEY` | The secret key of a Stripe sandbox, `sk_test_` or `rk_test_`. Anything else stops the start, also when the others are missing |
+| `HUBSPOT_TOKEN` | The token of a HubSpot test account, with the scopes of the permissions check and `crm.schemas.contacts.write` and `crm.schemas.deals.write` |
+| `PUBLIC_URL` | Where the internet reaches this server. Stripe calls `/webhooks/stripe` there |
+| `STRIPE_API_URL`, `HUBSPOT_API_URL` | Only for a trial: a simulator behind a web server, called instead of the real one |
+
+They come from the environment only, and spaces and line breaks around them are cut off. With some of the three missing a log
+line says which, and the server starts without this customer.
+
+- **One customer:** its id is fixed and it has no `expires_at`. Every start gives it the keys of that start and lifts a pause for a
+  refused key, because nobody can press Reconnect for it.
+- **What is on file is encrypted** with a key made from the Stripe key, so there is no further secret to keep. With another Stripe
+  key it cannot be read any more, and Stripe is asked for a new signing secret.
+- **Set-up** makes our fields in HubSpot, sets the customer live and registers the webhook address, in that order. It runs beside
+  everything else and is tried again after 20 seconds, then twice as long each time, five minutes at most. There is no
+  checklist: this customer has no page, and starting the server with its keys is the word to go.
+- **One registration at Stripe.** Stripe tells a signing secret once, so a registration for our address whose secret is not on file
+  is deleted and made anew. A lost answer is asked for again under the same idempotency key. A registration that is on file, for the
+  same address and enabled, is kept. So two servers with databases of their own must not share an address and a Stripe account.
+- **When someone changes the signing secret at Stripe,** the sweep brings the changes in, half a minute later. To put it right, delete
+  the registration at Stripe and start the server again.
+- **Webhooks:** the signature is checked over the body as it came, up to 256 KB, before the database is asked for anything. Until
+  there is a signing secret the answer is `503`, and Stripe sends the event again.
+- **Its own loop:** a sweep, a tick and a look at the queue every 30 seconds, and a look at once after a webhook and when a retry is
+  due. Nothing of it runs in the visitors' loop, so accounts that do not answer keep no visitor waiting. At rest it makes
+  18 transactions and two calls to Stripe a minute, and at most 30 and four with an account that does not answer.
+- **After a stop or a sleep** the first sweep finds what changed meanwhile, as far back as Stripe keeps its events (30 days).
+- **No page or API route shows it**, its incidents included. The log says when it is set up and what fails, by the kind of error only.
 
 ## Hosting
 
