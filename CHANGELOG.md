@@ -5,6 +5,7 @@ minor version is made when a piece of the [roadmap](ROADMAP.md) is finished.
 
 ## Unreleased
 
+- Groundwork for the history import: old customers and payments are brought in, and a stop loses no work
 - The browser tests run side by side, so a change is checked in much less time
 - An incident leads to the place where it is put right
 - The tests do not run out of time while making their databases
