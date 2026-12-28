@@ -587,6 +587,10 @@ test('with 20 customers and 20 payments, the record just changed is on the scree
   await together('Add customer', LONG);
   expect(await rows.count()).toBe(42);
 
+  // Slipway writes the outage's lines on a slower beat of its own. The last one is waited for before the next payment, or it
+  // now and then comes after that payment's line and takes its place at the top.
+  const outage = (line: string) => page.locator('.feed li').getByText(`${line}: Provider outage.`).waitFor({ timeout: 30_000 });
+  await outage('Slipway noticed'); // while it lasts: over sooner, it may never be noticed
   const before = await arrive();
   expect(before[2]).toContain(payment);
   await rows.nth(2).locator('code', { hasText: /^deal / }).waitFor();
@@ -599,6 +603,7 @@ test('with 20 customers and 20 payments, the record just changed is on the scree
   expect(await places()).toEqual(before);
 
   // Without a fault too, and with the longest name.
+  await outage('Resolved');
   await picker('Take a payment').selectOption({ label: LONG });
   await page.getByLabel('Amount in EUR').fill('52');
   await button('Take payment').click();
