@@ -410,7 +410,9 @@ named fails the pair, and the command exits 1.
 `--pair <seed>` plays one pair again.
 
 How the diagnosis tells lost answers from an outage: an answer that is no server error, "not found" and a refused login
-included, shows that HubSpot is up, so timeouts beside one are `AMBIGUOUS_TIMEOUT`.
+included, shows that HubSpot is up, so timeouts beside one are `AMBIGUOUS_TIMEOUT`. With nothing but timeouts it waits a minute
+for such an answer. When a worker stopped while it held the test call, nobody asked HubSpot: the minute starts again once that call
+is taken back, so an outage that shows as nothing but timeouts is then named a good minute later.
 
 ## Random stories
 

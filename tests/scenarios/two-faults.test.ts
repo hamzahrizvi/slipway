@@ -3,6 +3,7 @@ import { afterAll, afterEach, beforeAll, expect, it } from 'vitest';
 import { createManualClock } from '../../src/lab/clock.ts';
 import { checkWorld } from '../../src/lab/oracle.ts';
 import { createWorld } from '../../src/lab/world.ts';
+import { liveFor } from '../../src/score/run.ts';
 import { createTestDb } from '../helpers/db.ts';
 import type { TestDb } from '../helpers/db.ts';
 
@@ -30,5 +31,27 @@ it.each([1, 2, 3])('HubSpot loses the answers for three new customers and says "
   await w.cure('timeout_after_success');
   await w.settle();
   expect((await db.admin`select cause, state from incidents`).map((i) => [i.cause, i.state])).toEqual([['AMBIGUOUS_TIMEOUT', 'resolved']]);
+  expect(checkWorld(w)).toEqual({ lost: [], duplicated: [], mismatched: [] });
+}, 60_000);
+
+// The demo's own steps and rhythm. The test call is a write to HubSpot too, so its first answer is lost as well: the call
+// that is made once the lease has ended is one more timeout, and only the next one is answered.
+it('three lost answers pause HubSpot, and the worker stops with the test call in its hands: no outage, also while answers go on being lost', async () => {
+  const clock = createManualClock();
+  const w = await createWorld({ sql: db.sql, clock, seed: 62 });
+  const live = liveFor([w], clock);
+  await live(5_000);
+  w.faults.inject('timeout_after_success');
+  for (const n of [1, 2, 3]) w.stripe.admin.createCustomer({ email: `person${n}@example.test`, name: `Person Number${n}` });
+  await live(1_000);
+  expect(await db.admin`select 1 from connections where status = 'paused_outage'`).toHaveLength(1);
+  w.faults.inject('worker_crash');
+  await live(120_000);
+  const causes = async () => (await db.admin`select cause from incidents order by cause`).map((i) => i.cause);
+  expect(await causes()).toEqual(['AMBIGUOUS_TIMEOUT', 'WORKER_CRASH']);
+
+  await w.cure('timeout_after_success');
+  await w.settle();
+  expect(await causes()).toEqual(['AMBIGUOUS_TIMEOUT', 'WORKER_CRASH']);
   expect(checkWorld(w)).toEqual({ lost: [], duplicated: [], mismatched: [] });
 }, 60_000);

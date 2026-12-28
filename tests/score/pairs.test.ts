@@ -70,3 +70,10 @@ it('pair 1768695292: lost answers beside a refused login are both named', async 
   const p = await playPair(dbs[0]!.sql, 1768695292);
   expect(p).toMatchObject({ faults: ['timeout_after_success', 'auth_expired'], missed: [], extra: [], wrong: [] });
 }, 60_000);
+
+// The worker stopped with the test call in its hands: nobody asked HubSpot for a minute, and that silence was called an outage.
+it.each([1396821021, 536512914])('pair %i: lost answers beside a stopped worker are both named', async (seed) => {
+  const p = await playPair(dbs[0]!.sql, seed);
+  expect([...p.faults].sort()).toEqual(['timeout_after_success', 'worker_crash']);
+  expect(p).toMatchObject({ missed: [], extra: [], wrong: [] });
+}, 60_000);
