@@ -121,6 +121,7 @@ export async function openLasting(opts: { sql: Sql; clock: Clock; accounts: Acco
     if (good) return;
     try {
       const made = await stripe.createWebhookEndpoint(url, STRIPE_EVENTS, has.webhookTry);
+      if (!made.secret) throw new Error('Stripe gave no signing secret'); // the next try finds it in the list and replaces it
       secret = (await file({ webhookId: made.id, webhookSecret: made.secret, webhookTry: undefined })).webhookSecret;
     } catch (e) {
       // Stripe answers the same again under the same key, a refusal included. 409: the first call is still under way.

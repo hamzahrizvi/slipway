@@ -178,6 +178,24 @@ it('a registration that Stripe carries out late, after the set-up has asked agai
   expect(await s.inbox()).toEqual(['accepted', 'accepted']);
 });
 
+it('a registration that Stripe answers without its secret is replaced by one whose secret we have', async () => {
+  const s = setup();
+  let first = true;
+  s.wire.stripe = async (req, next) => {
+    const answer = await next(req);
+    if (!first || req.method !== 'POST') return answer;
+    first = false;
+    const { secret: _, ...rest } = JSON.parse(answer.body);
+    return { ...answer, body: JSON.stringify(rest) };
+  };
+  await s.start();
+  await s.pass(30_000);
+  expect(await s.registered()).toEqual([ADDRESS]);
+  s.pay();
+  await s.pass(3_000);
+  expect(await s.inbox()).toEqual(['accepted', 'accepted']);
+});
+
 it('another address, another Stripe key and a registration deleted at Stripe each end in one registration that works', async () => {
   const s = setup();
   const works = async (address: string) => {
