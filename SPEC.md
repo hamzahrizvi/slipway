@@ -129,9 +129,12 @@ so what changed meanwhile arrives afterwards, once. The tick goes on as always: 
 
 - The incident stays open until a call to Stripe is answered, also when no job waits. It is one incident for as long as that takes.
   A refused key is an answer too: an outage or a rate limit before it is then over, and only `AUTH_EXPIRED` stays open.
+  Activity then says that the provider answers but refuses our login, not that no change is waiting.
+- After a refusal only the key matters. A call that fails in another way, such as a go-live check or one that was under way
+  at that moment, does not send the sweep back to Stripe and raises no incident.
 - A timeout at Stripe is never `AMBIGUOUS_TIMEOUT`: Slipway only reads there, so no write is in doubt.
 - Before go-live a check can get through with the same key, because the missing permission was granted. The sweep then asks
-  again and lifts the pause.
+  again, until Stripe answers it, and lifts the pause.
 - A webhook rejected more than a day before the sweep can compare it (see Rejected webhooks) is named as missed, not as
   rejected, because the rejected request is no longer kept. Its record still arrives.
 - An answer 200 from HubSpot without a list of fields counts as no answer. The next look asks again.

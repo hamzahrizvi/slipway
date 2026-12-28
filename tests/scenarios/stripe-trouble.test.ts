@@ -65,7 +65,9 @@ async function demo({ seeds = [60], here = false, live = true } = {}) {
     if (how === 'key_refused') await w.engine.reconnect(w.tenantId, 'stripe', { token: w.stripe.admin.apiKey() });
   };
   const status = async () => (await db.admin`select status from connections where tenant_id = ${w.tenantId} and provider = 'stripe'`)[0]!.status;
-  return { clock, w, worlds, pass, asked, add, pay, incidents, jobs, answerAgain, status };
+  /** Every call Slipway made to Stripe, answered or not. */
+  const calls = async () => (await db.admin`select count(*)::int as n from attempts where tenant_id = ${w.tenantId} and provider = 'stripe'`)[0]!.n;
+  return { clock, w, worlds, pass, asked, add, pay, incidents, jobs, answerAgain, status, calls };
 }
 
 for (const how of EACH) {
@@ -208,6 +210,78 @@ for (const first of ['sweep', 'test call'] as const) {
     expect((await d.incidents()).map((i) => [i.cause, i.state])).toEqual([['PROVIDER_OUTAGE', 'resolved'], ['AUTH_EXPIRED', 'resolved']]);
   }, 60_000);
 }
+
+/** Before go-live, with a refused key: Stripe then fails like this and the first go-live check is pressed once. */
+it.each(['server_errors', 'timeouts', 'rate_limit'] as const)('a go-live check that fails in another way (%s) while the key is refused does not send the sweep back to Stripe', async (how) => {
+  const d = await demo({ live: false });
+  await d.pass(3 * MINUTE);
+  d.w.faults.breakStripe('key_refused');
+  await d.pass(3 * MINUTE);
+  const refused = [{ cause: 'AUTH_EXPIRED', state: 'open' }];
+  expect(await d.incidents()).toMatchObject(refused);
+  d.w.faults.breakStripe(how);
+  expect((await d.w.golive.check(d.w.tenantId, 'credentials'))[0]!.status).toBe('failed');
+  const calls = await d.calls();
+  await d.pass(10 * MINUTE);
+  expect(await d.calls()).toBe(calls);
+  expect(await d.status()).toBe('paused_auth');
+  expect(await d.incidents()).toMatchObject(refused);
+}, 60_000);
+
+it.each([
+  [500, 'server_errors'], [429, 'rate_limit'],
+] as const)('a sweep under way that fails with %i just after a job was refused does not go back to Stripe, which then stays down (%s)', async (status, how) => {
+  const d = await demo();
+  await d.pass(3 * MINUTE);
+  d.w.faults.breakStripe('key_refused');
+  const real = d.w.stripe.handle;
+  let sweep: Promise<unknown> | undefined;
+  const { promise: sweepAsks, resolve: asks } = Promise.withResolvers<void>();
+  d.w.stripe.handle = async (req, o) => {
+    if (req.url.includes('/v1/events')) {
+      asks();
+      await expect.poll(d.status, { timeout: 10_000 }).toBe('paused_auth'); // the job's refusal is back first
+      return { status, headers: {}, body: '{}' };
+    }
+    const res = await real(req, o);
+    d.clock.advance(10);
+    sweep = d.w.engine.sweep(d.w.tenantId);
+    await sweepAsks;
+    return res;
+  };
+  const waiting = d.add();
+  await d.w.step();
+  await sweep;
+  d.w.stripe.handle = real;
+  d.w.faults.breakStripe(how);
+  const calls = await d.calls();
+  await d.pass(10 * MINUTE);
+  expect(await d.calls()).toBe(calls);
+  expect(await d.incidents()).toMatchObject([{ cause: 'AUTH_EXPIRED', state: 'open', affected: [waiting] }]);
+
+  await d.answerAgain('key_refused');
+  await d.pass(3 * MINUTE);
+  expect(checkWorld(d.w)).toEqual(CLEAN);
+  expect(await d.incidents()).toMatchObject([{ cause: 'AUTH_EXPIRED', state: 'resolved' }]);
+}, 60_000);
+
+it('a check that got through with the refused key sends the sweep back until Stripe answers it, also when Stripe goes down first', async () => {
+  const d = await demo({ live: false });
+  const real = d.w.stripe.handle;
+  d.w.stripe.handle = async (req, o) => (req.url.includes('/v1/events') ? { status: 403, headers: {}, body: '{}' } : real(req, o));
+  await d.pass(3 * MINUTE);
+  expect(await d.status()).toBe('paused_auth');
+  d.w.stripe.handle = real; // the missing permission was granted: the key is the same one
+  expect((await d.w.golive.check(d.w.tenantId, 'credentials'))[0]!.status).toBe('passed');
+  d.w.faults.breakStripe('server_errors');
+  await d.pass(5 * MINUTE);
+  const outage = (await d.incidents()).filter((i) => i.cause === 'PROVIDER_OUTAGE');
+  expect(outage).toMatchObject([{ state: 'open' }]);
+  d.w.faults.breakStripe(null);
+  await d.pass(2 * MINUTE);
+  expect(await d.status()).toBe('active');
+  expect((await d.incidents()).map((i) => [i.cause, i.state])).toEqual([['AUTH_EXPIRED', 'resolved'], ['PROVIDER_OUTAGE', 'resolved']]);
+}, 60_000);
 
 it.each([
   ['sweep', '/v1/events'], ['test call', '/v1/account'], ['job', '/v1/customers/'],

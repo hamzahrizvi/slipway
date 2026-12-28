@@ -12,6 +12,7 @@ import { CAUSE_TITLES, FAULTS, TransportError } from '../core/types.ts';
 import type { Cause, Clock, FaultId, GateId, Provider, World } from '../core/types.ts';
 import { withSystem, withTenant } from '../db/pool.ts';
 import { describeRecords, HISTORY } from '../golive/records.ts';
+import { ENDED_REFUSED } from '../sync/engine.ts';
 
 /** The largest payment a visitor can take, in cents. */
 const MAX_PAYMENT = 100_000_000;
@@ -217,7 +218,7 @@ export function buildServer(opts: ServerOptions) {
   // ponytail: three small reads for every poll of the page. Let the engine report as it goes if many visitors watch at once.
   const catchUp = async (s: Sandbox) => {
     const seen = await withTenant(sql, s.world.tenantId, async (tx) => ({
-      incidents: await tx`select id, cause, provider, summary, detected_at, resolved_at from incidents order by detected_at`,
+      incidents: await tx`select id, cause, provider, summary, detected_at, resolved_at, actions from incidents order by detected_at`,
       inbox: await tx`
         select out_of_order, received_at, last_duplicate_at from inbox_events
         where out_of_order or last_duplicate_at is not null order by received_at`,
@@ -234,7 +235,8 @@ export function buildServer(opts: ServerOptions) {
       once(`noticed ${i.id}`, 'effect', `Slipway noticed: ${CAUSE_TITLES[cause]}. ${i.summary}`, i.id, i.detected_at);
       if (!i.resolved_at) continue;
       const them = (i.provider as Provider | null) === 'stripe' ? 'Stripe' : 'HubSpot';
-      once(`resolved ${i.id}`, 'recovery', `Resolved: ${CAUSE_TITLES[cause]}. ${RECOVERED[cause](them)}`, i.id, i.resolved_at);
+      const how = i.actions.includes(ENDED_REFUSED) ? `${them} answers again, but refuses our login.` : RECOVERED[cause](them);
+      once(`resolved ${i.id}`, 'recovery', `Resolved: ${CAUSE_TITLES[cause]}. ${how}`, i.id, i.resolved_at);
     }
     // These two raise no incident that takes the later ones in, so each is said once for every time it is switched on.
     for (const fault of ['duplicate_webhook', 'out_of_order'] as const) {

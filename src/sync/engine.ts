@@ -23,6 +23,8 @@ const FLOW_RETRY_MS = 60_000;
 /** An event younger than this may still be on its way as a webhook, so the sweep does not call it missed yet. */
 export const SWEEP_GRACE_MS = 30_000;
 const TIMEOUT_VERDICT_MS = 60_000;
+/** The last line of an outage's or a rate limit's incident that ended in a refused key: jobs may still wait. */
+export const ENDED_REFUSED = 'Resolved: the provider answers again, but refuses our access.';
 const KEEP_REJECTED_MS = 24 * 60 * 60_000;
 /** How often HubSpot is asked which fields it has. */
 const FIELDS_EVERY_MS = 30_000;
@@ -159,6 +161,15 @@ const merged = (tx: Tx, more: string[] | ReturnType<Tx>) =>
 /** SQL for how the newest call to Stripe failed. Null when it did not, or when there was none. */
 const lastAtStripe = (tx: Tx, tenantId: TenantId) => tx`(
   select error_class from attempts where tenant_id = ${tenantId} and provider = 'stripe' order by at desc, id desc limit 1)`;
+
+/**
+ * SQL for when connection `c` had its key refused, while that still stands: it is paused for it and no call got through
+ * since. Null otherwise. A call that failed in any other way tells nothing about the key.
+ */
+const refusedAt = (tx: Tx) => tx`(case when c.status = 'paused_auth' then (
+  select case when a.error_class = 'auth' then a.at end from attempts a
+  where a.tenant_id = c.tenant_id and a.provider = c.provider and (a.error_class is null or a.error_class = 'auth')
+  order by a.at desc, a.id desc limit 1) end)`;
 
 /** Which job an event asks for. Events are hints: the handler fetches the object itself. */
 function targetOf(event: StripeEvent): { kind: string; key: string } | null {
@@ -683,12 +694,11 @@ export function createSyncEngine(deps: EngineDeps, tenants: TenantId[]): SyncEng
 
     async sweep(tenantId) {
       const [conn] = await withTenant(sql, tenantId, (tx) =>
-        tx<{ sweep_checkpoint: string | null; status: string; wait: boolean | null; last: ErrorClass | null }[]>`
-          select sweep_checkpoint, status, not_before > ${clock.now()} as wait, ${lastAtStripe(tx, tenantId)} as last
-          from connections where provider = 'stripe'`);
+        tx<{ sweep_checkpoint: string | null; status: string; wait: boolean | null; refused: Date | null }[]>`
+          select sweep_checkpoint, status, not_before > ${clock.now()} as wait, ${refusedAt(tx)} as refused
+          from connections c where provider = 'stripe'`);
       // A refused key is refused until there is another one, or until a go-live check got through with it.
-      const refused = conn?.status === 'paused_auth';
-      if (conn?.wait || (refused && conn.last === 'auth')) return null;
+      if (conn?.wait || conn?.refused) return null;
       const { stripe } = await clientsFor(deps, tenantId, null);
       const since = conn?.sweep_checkpoint == null ? undefined : Number(conn.sweep_checkpoint);
       const events: StripeEvent[] = [];
@@ -708,7 +718,7 @@ export function createSyncEngine(deps: EngineDeps, tenants: TenantId[]): SyncEng
         return null;
       }
       failures.delete(sweepOf(tenantId));
-      if (refused) {
+      if (conn?.status === 'paused_auth') {
         await withTenant(sql, tenantId, (tx) =>
           tx`update connections set status = 'active' where provider = 'stripe' and status = 'paused_auth'`);
       }
@@ -746,9 +756,12 @@ export function createSyncEngine(deps: EngineDeps, tenants: TenantId[]): SyncEng
         // A connection paused for an outage always has a test call coming; one that lost its call gets a new one.
         for (const c of paused) await probe(tx, c.tenant_id, c.provider, now);
         for (const { id } of served) {
-          const unread = await tx<(Attempt & { id: string; record: string | null })[]>`
+          // `moot`: under way when Stripe refused the key, and failed in another way. Only the key matters by then.
+          const unread = await tx<(Attempt & { id: string; record: string | null; moot: boolean | null })[]>`
             select a.id, a.provider, a.route, a.status, a.error_class as "errorClass", a.code, a.latency_ms as "latencyMs", a.at,
-              case when j.kind in ('customer', 'payment') then j.object_key end as record
+              case when j.kind in ('customer', 'payment') then j.object_key end as record,
+              a.provider = 'stripe' and a.error_class <> 'auth' and a.at >= (
+                select ${refusedAt(tx)} from connections c where c.tenant_id = ${id} and c.provider = 'stripe') as moot
             from attempts a left join jobs j on j.id = a.job_id where a.tenant_id = ${id} and not a.diagnosed`;
           const attempts = unread.filter((a) => !undecided(unread, a.provider, now));
           await tx`update attempts set diagnosed = true where id = any(${attempts.map((a) => a.id)}::bigint[])`;
@@ -785,7 +798,7 @@ export function createSyncEngine(deps: EngineDeps, tenants: TenantId[]): SyncEng
             where tenant_id = ${id} and state = 'dead' and not diagnosed and kind in ('customer', 'payment')
             returning object_key as record, last_error as error, attempts, seq`;
           const evidence: Evidence = {
-            attempts,
+            attempts: attempts.filter((a) => !a.moot),
             webhookRejections: refused.map((r) => ({ ...r, reason: 'bad_signature' })),
             duplicateDeliveries: inbox.flatMap((r) => Array.from({ length: r.dupes }, () => seen(r))),
             outOfOrderEvents: fresh.filter((r) => r.out_of_order).map(seen),
@@ -832,9 +845,9 @@ export function createSyncEngine(deps: EngineDeps, tenants: TenantId[]): SyncEng
                 where c.tenant_id = i.tenant_id and c.provider = i.provider and (c.status <> 'active' or c.not_before > ${now}))`;
           // A refused key is an answer: the trouble before it is over, and what waits now waits for a new key.
           await tx`
-            update incidents i set state = 'resolved', resolved_at = ${now}, actions = actions || 'Resolved: the provider answers again, but refuses our access.'::text
+            update incidents i set state = 'resolved', resolved_at = ${now}, actions = actions || ${ENDED_REFUSED}::text
             where tenant_id = ${id} and state <> 'resolved' and cause in ('PROVIDER_OUTAGE', 'RATE_LIMITED')
-              and exists (select 1 from connections c where c.tenant_id = i.tenant_id and c.provider = i.provider and c.status = 'paused_auth')`;
+              and exists (select 1 from connections c where c.tenant_id = i.tenant_id and c.provider = i.provider and ${refusedAt(tx)} is not null)`;
           // A given-up record's incident closes when a later job for it went through, however busy the queue is.
           await tx`
             update incidents i set state = 'resolved', resolved_at = ${now}, actions = actions || 'Resolved: the record went through.'::text
