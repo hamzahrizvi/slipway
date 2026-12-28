@@ -9,6 +9,7 @@ import type {
   HubSpotObjectType,
   HubSpotSimAdmin,
   StripeSimAdmin,
+  StripeTrouble,
 } from '../core/types.ts';
 
 /** mulberry32: the lab's only source of randomness, so a seed replays exactly. */
@@ -52,6 +53,7 @@ export function createFaultLayer(opts: {
 }): FaultLayer {
   const rand = seeded(opts.seed);
   const active = new Set<FaultId>();
+  let atStripe: StripeTrouble | null = null;
   const log: GroundTruth[] = [];
   let held: HttpRequest[] = [];
   let serial = 0;
@@ -66,7 +68,19 @@ export function createFaultLayer(opts: {
 
   return {
     outbound(provider, next) {
-      if (provider !== 'hubspot') return next;
+      if (provider === 'stripe') {
+        return async (req, o) => {
+          const error = (status: number, body: object) =>
+            ({ status, headers: { 'content-type': 'application/json' }, body: JSON.stringify({ error: body }) });
+          if (atStripe === 'server_errors') return error(500, { type: 'api_error', message: 'An unknown error occurred' });
+          if (atStripe === 'rate_limit') return error(429, { type: 'invalid_request_error', code: 'rate_limit', message: 'Too many requests' });
+          if (atStripe === 'timeouts') {
+            await opts.clock.sleep(o?.timeoutMs ?? 0); // the caller waits all of it
+            throw new TransportError('timeout');
+          }
+          return next(req, o); // a refused key is refused by Stripe itself
+        };
+      }
       return async (req, o) => {
         if (active.has('provider_down')) {
           if (rand() < 0.5) throw new TransportError('connection');
@@ -130,6 +144,11 @@ export function createFaultLayer(opts: {
       else if (faultId === 'auth_expired') opts.hubspot.revokeToken(opts.hubspotToken());
       else if (faultId === 'schema_drift') opts.hubspot.archiveProperty(opts.driftProperty.objectType, opts.driftProperty.name);
       else if (faultId === 'timeout_after_success') timedOut.clear();
+    },
+
+    breakStripe(how) {
+      atStripe = how;
+      if (how === 'key_refused') opts.stripe.rotateApiKey();
     },
 
     // Clearing never undoes a provider-side change (rotated secret, revoked token, archived property):

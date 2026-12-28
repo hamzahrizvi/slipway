@@ -325,8 +325,8 @@ describe('stripe client against the simulated Stripe: changing a customer', () =
     const { sim, client, attempts } = setup();
     const [a, b] = [sim.admin.createCustomer(start), sim.admin.createCustomer(start)];
     await client.updateCustomer(a.id, { name: 'Ada Vale' }, 'key-1');
-    for (const again of [client.updateCustomer(a.id, { name: 'Ada Moss' }, 'key-1'), client.updateCustomer(b.id, { name: 'Ada Vale' }, 'key-1')]) {
-      const e = await providerError(again);
+    for (const again of [() => client.updateCustomer(a.id, { name: 'Ada Moss' }, 'key-1'), () => client.updateCustomer(b.id, { name: 'Ada Vale' }, 'key-1')]) {
+      const e = await providerError(again());
       expect(e).toMatchObject({ status: 400, errorClass: 'validation', code: null, detail: { error: { type: 'idempotency_error' } } });
     }
     expect(attempts.at(-1)).toMatchObject({ route: 'POST /v1/customers/:id', status: 400, errorClass: 'validation' });

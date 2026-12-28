@@ -382,7 +382,7 @@ export interface Evidence {
   sweepRecovered: ({ provider: Provider; eventId: string; at: Date } & About)[];
   /** Jobs whose worker stopped renewing its lease. */
   expiredLeases: ({ jobId: string; at: Date } & About)[];
-  /** Providers the engine has stopped calling because several calls in a row failed. */
+  /** Providers that several calls in a row could not reach: the engine has stopped calling them, or the sweep keeps failing. */
   openCircuits: Provider[];
   /** Customers whose email could not be written, because another HubSpot contact has it. Reported for as long as it is so. */
   emailConflicts: { record: string }[];
@@ -413,6 +413,8 @@ export type CustomerInput = Partial<Pick<StripeCustomer, 'email' | 'name' | 'pho
 export interface StripeSimAdmin {
   /** The secret key that the simulated API accepts as a Bearer token. */
   apiKey(): string;
+  /** The customer rolled the key without telling us. Calls with the old one now get 401; `apiKey` gives the new one. */
+  rotateApiKey(): void;
   createCustomer(input: CustomerInput): StripeCustomer;
   updateCustomer(id: string, patch: CustomerInput): StripeCustomer;
   deleteCustomer(id: string): void;
@@ -473,6 +475,9 @@ export interface HubSpotSim {
   admin: HubSpotSimAdmin;
 }
 
+/** What can be wrong at Stripe itself. Not among the faults a visitor can switch on, and not part of the score. */
+export type StripeTrouble = 'key_refused' | 'server_errors' | 'timeouts' | 'rate_limit';
+
 /** Sits between the product and the providers. The product cannot tell it is there. */
 export interface FaultLayer {
   /** Wrap the transport the product uses for one provider. */
@@ -483,6 +488,8 @@ export interface FaultLayer {
   releaseHeld(provider: Provider): HttpRequest[];
   inject(faultId: FaultId): void;
   clear(faultId: FaultId): void;
+  /** Every call to Stripe fails like this from now on. null: it answers again, but a refused key stays refused until the new one is entered. */
+  breakStripe(how: StripeTrouble | null): void;
   /** The answer key: what was injected and when. */
   truth(): GroundTruth[];
 }
@@ -542,11 +549,15 @@ export interface SyncEngine {
   receiveWebhook(tenantId: TenantId, provider: Provider, req: HttpRequest): Promise<HttpResponse>;
   /** Claim and run one job of a customer this engine serves. Resolves false when nothing was claimable. */
   runOnce(workerId: string): Promise<boolean>;
-  /** List the provider's own event log since the last checkpoint and enqueue anything that never arrived. Resolves how many events were recovered. */
-  sweep(tenantId: TenantId): Promise<number>;
+  /**
+   * List the provider's own event log since the last checkpoint and enqueue anything that never arrived. Resolves how many
+   * events were recovered, or null when the provider did not answer or may not be asked now: the next sweep starts at the
+   * same place.
+   */
+  sweep(tenantId: TenantId): Promise<number | null>;
   /** Housekeeping for the customers this engine serves: return expired leases to the queue, turn new evidence into incidents, resolve incidents whose cause has gone. */
   tick(): Promise<void>;
-  /** The customer supplied new credentials. Stores them and lifts an auth pause. */
+  /** The customer supplied new credentials. Stores them, and a new key or token lifts an auth pause. */
   reconnect(tenantId: TenantId, provider: Provider, secrets: { token?: string; webhookSecret?: string }): Promise<void>;
   /** Queue every record an incident touched again. Safe to repeat. Resolves how many, or null when there is no such incident. */
   replay(tenantId: TenantId, incidentId: string): Promise<number | null>;
