@@ -152,31 +152,31 @@ test('the lasting customer on the real server', { timeout: 240_000 }, async () =
   const meanwhile = pay();
   ({ server, listening } = await run(settings));
   await listening;
-  await until('the payment made meanwhile', arrived(meanwhile), 60_000);
-  await until('set up again', () => server.said.includes('lasting customer: set up'));
-  expect(await endpoints()).toHaveLength(1);
-  expect(await db.admin`select id from tenants where expires_at is null`).toHaveLength(1);
-
-  // HubSpot stops answering, with changes waiting, and then Stripe too. A new visitor's change is at HubSpot as fast as ever.
+  // Another visitor goes live in those 30 seconds, for what comes after them.
   const other = String((await fetch(`${server.address}/api/sandbox`, { method: 'POST' })).headers.get('set-cookie')).split(';')[0]!;
   const ask = async (method: string, url: string, body?: object) => (await fetch(server.address + url, {
     method, headers: { cookie: other, ...(body && { 'content-type': 'application/json' }) }, body: body && JSON.stringify(body),
   })).json() as Promise<any>;
   for (const gate of Object.keys(GATE_TITLES)) await ask('POST', `/api/golive/${gate}/check`, { signedOffBy: 'Ada Example' });
+  await until('the payment made meanwhile', arrived(meanwhile), 60_000);
+  await until('set up again', () => server.said.includes('lasting customer: set up'));
+  expect(await endpoints()).toHaveLength(1);
+  expect(await db.admin`select id from tenants where expires_at is null`).toHaveLength(1);
+
+  // HubSpot stops answering, with changes waiting, and after the visitor's first change Stripe too. Every change of the
+  // visitor is at HubSpot as fast as ever, until both have had a call that ran into its time limit.
   await clock.sleep(3_000);
   for (let i = 0; i < 5; i++) pay();
   const waitedInVain = async (provider: string) => (await db.admin`select 1 from attempts where error_class = 'timeout' and provider = ${provider}`).length > 0;
-  let n = 0;
-  for (const provider of ['hubspot', 'stripe'] as const) {
-    silent[provider] = true;
-    do {
-      const name = `Visitor ${++n}`;
-      const lab = await ask('POST', '/api/lab/customers', { name, email: `visitor${n}@example.test` });
-      const { id } = lab.stripe.customers.find((c: { name: string }) => c.name === name);
-      expect(await until(name, async () => (await ask('GET', '/api/lab')).stripe.customers.find((c: { id: string }) => c.id === id).sync === 'in_sync')).toBeLessThan(2_000);
-      await clock.sleep(2_000);
-    } while (n < 30 && !(await waitedInVain(provider)));
-    expect(await waitedInVain(provider), provider).toBe(true);
+  silent.hubspot = true;
+  for (let n = 1; !(await waitedInVain('hubspot') && await waitedInVain('stripe')); n++) {
+    expect(n, 'changes, and still no call that ran into its time limit').toBeLessThan(60);
+    const name = `Visitor ${n}`;
+    const lab = await ask('POST', '/api/lab/customers', { name, email: `visitor${n}@example.test` });
+    const { id } = lab.stripe.customers.find((c: { name: string }) => c.name === name);
+    expect(await until(name, async () => (await ask('GET', '/api/lab')).stripe.customers.find((c: { id: string }) => c.id === id).sync === 'in_sync')).toBeLessThan(2_000);
+    await clock.sleep(2_000);
+    silent.stripe = true;
   }
   expect(await ask('GET', '/api/incidents')).toEqual([]);
   silent.stripe = silent.hubspot = false;
