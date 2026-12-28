@@ -367,6 +367,10 @@ web call or loop does that yet.
 - **Stripe refuses the list:** it tries again after a pause that grows. After three failures in a row, or a refused key, the
   connection is paused as for any job, and the import goes on when it is active again.
 
+`npm run test:import` plays the full size, 2,000 customers and 1,500 payments, in some minutes. It prints the time per record in
+the first and the last tenth, and fails when the last is more than twice the first. The normal tests play the same with 200
+and 150, without the time.
+
 ## Replay
 
 - An incident keeps the Stripe ids of the records it touched. While a connection is paused, that includes every record

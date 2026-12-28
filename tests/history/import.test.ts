@@ -83,8 +83,11 @@ async function work(w: World, clock: ManualClock, step: () => Promise<boolean>):
   throw new Error('the import did not finish');
 }
 
-it('2,000 customers and 1,500 payments are brought in once, in small pages, without an incident, as fast at the end as at the start', async () => {
-  const { w, clock } = await connected(61, 2_000, 1_500);
+// The full size takes minutes, so it has a command of its own: npm run test:import.
+const FULL = process.env.MODE === 'full';
+const [CUSTOMERS, PAYMENTS] = FULL ? [2_000, 1_500] : [200, 150];
+it(`${CUSTOMERS} customers and ${PAYMENTS} payments are brought in once, in small pages and without an incident`, async () => {
+  const { w, clock } = await connected(61, CUSTOMERS, PAYMENTS);
   const linked = new Set((await db.admin`select stripe_id from links`).map((r) => r.stripe_id));
   expect(linked.size).toBeGreaterThanOrEqual(20); // the test run's
   const old = new Set(w.stripe.admin.snapshot().customers.map((c) => c.id));
@@ -112,7 +115,7 @@ it('2,000 customers and 1,500 payments are brought in once, in small pages, with
     // A payment taken while a page waits. The step before this one ran with it in Stripe, so it has to be in HubSpot by now.
     if (taken) expect(w.hubspot.admin.snapshot().deals.some((d) => d.properties.stripe_payment_intent_id === taken)).toBe(true);
     taken = null;
-    if (page.length && n % 400 < 3) {
+    if (page.length && n % (FULL ? 400 : 40) < 3) {
       const [customer] = [...old].slice(n % 50 + 100);
       taken = w.stripe.admin.createSucceededPayment({ customer: customer!, amount: 4_900, currency: 'eur' }).id;
       if (now.payments_done === 0) early++;
@@ -129,8 +132,9 @@ it('2,000 customers and 1,500 payments are brought in once, in small pages, with
   expect(await db.admin`select 1 from attempts where error_class = 'rate_limit'`).toHaveLength(0);
   expect(await db.admin`select 1 from jobs where state <> 'done'`).toHaveLength(0);
   expect(early).toBeGreaterThan(2);
-  expect(await progress(w.tenantId)).toEqual({ state: 'finished', customers_done: 1_999, payments_done: 1_500 + early }); // one was deleted in Stripe
+  expect(await progress(w.tenantId)).toEqual({ state: 'finished', customers_done: CUSTOMERS - 1, payments_done: PAYMENTS + early }); // one was deleted in Stripe
 
+  if (!FULL) return; // the speed says nothing on so few
   const middle = (ms: number[]) => ms.toSorted((a, b) => a - b)[ms.length >> 1]!;
   const mean = (ms: number[]) => ms.reduce((a, b) => a + b, 0) / ms.length;
   const [first, last] = [took.slice(0, 350), took.slice(-350)];
@@ -151,7 +155,7 @@ const doomed = (deps: EngineDeps, at: () => boolean): EngineDeps => {
 
 it('stopped at 20 random moments and started again, it goes on from its last saved page and ends the same', async () => {
   const play = async (stops: number) => {
-    const { w, clock } = await connected(62, 260, 160);
+    const { w, clock } = await connected(62, 60, 80);
     const deps = depsOf(w, clock, 62);
     const rand = seeded(62);
     const kinds: Record<string, number> = {};
@@ -164,14 +168,18 @@ it('stopped at 20 random moments and started again, it goes on from its last sav
       if (/\/(customers|payment_intents)$/.test(url.pathname) && !url.searchParams.has('email')) listed.push(url.searchParams.get('starting_after') ?? '');
       return handle(req, o);
     };
-    let steps = 0;
+    const place = async () => (await db.admin`select phase, page, customers_done, payments_done from imports`)[0]!;
+    let drawn = ''; // lots are drawn once for each place it comes to, or most stops fall on one page that waits
+    const phases = new Set<string>();
     let left = stops;
     await work(w, clock, async () => {
-      if (left && steps++ >= 5 && rand() < 0.25) {
+      const here = await place();
+      const fresh = drawn !== (drawn = JSON.stringify(here));
+      if (left && fresh && rand() < 0.5) {
         left--;
+        phases.add(here.phase);
         const kind = ['asked to stop', 'the import dies', 'the worker dies'][Math.floor(rand() * 3)]!;
         kinds[kind] = (kinds[kind] ?? 0) + 1;
-        const place = async () => (await db.admin`select phase, page, customers_done, payments_done from imports`)[0];
         if (kind === 'asked to stop') {
           await history.stop(w.tenantId);
           const at = await place();
@@ -201,6 +209,7 @@ it('stopped at 20 random moments and started again, it goes on from its last sav
     });
     await w.settle();
     expect(left).toBe(0);
+    if (stops) expect([...phases]).toEqual(['customers', 'payments']);
     expect(checkWorld(w)).toEqual(CLEAN);
     expect(await db.admin`select 1 from jobs where state <> 'done'`).toHaveLength(0);
     expect((await incidents()).filter(([cause]) => cause !== 'WORKER_CRASH')).toEqual([]);
@@ -210,7 +219,7 @@ it('stopped at 20 random moments and started again, it goes on from its last sav
     return { end, kinds };
   };
   const plain = await play(0);
-  expect(plain.end.progress).toEqual({ state: 'finished', customers_done: 259, payments_done: 160 });
+  expect(plain.end.progress).toEqual({ state: 'finished', customers_done: 59, payments_done: 80 });
   const stopped = await play(20);
   expect(Object.keys(stopped.kinds)).toHaveLength(3);
   expect(stopped.end).toEqual(plain.end);
@@ -318,16 +327,39 @@ it('Stripe that does not let it list the records raises an incident that stays o
       if (second % 5 === 4) await w.engine.tick();
     }
     expect(calls).toBeLessThan(10); // it does not hammer
-    expect((await incidents()).at(-1)).toEqual([['PROVIDER_OUTAGE', 'open'], ['AUTH_EXPIRED', 'open']][i]);
+    expect(await incidents()).toEqual([[['PROVIDER_OUTAGE', 'open']], [['PROVIDER_OUTAGE', 'resolved'], ['AUTH_EXPIRED', 'open']]][i]);
     w.stripe.handle = handle;
     if (i) await w.engine.reconnect(w.tenantId, 'stripe', { token: w.stripe.admin.apiKey() });
     clock.advance(20_000);
     while (await w.step());
     await w.engine.tick();
-    expect((await incidents()).at(-1)![1]).toBe('resolved');
+    // Only a call that got through closes the incident of a refused key: the import's next page is one.
+    if (i) expect((await incidents())[1]).toEqual(['AUTH_EXPIRED', 'open']);
+    expect(await history.step(w.tenantId)).toBe(true);
+    while (await w.step());
+    await w.engine.tick();
+    expect((await incidents())[i]![1]).toBe('resolved');
   }
   await work(w, clock, () => history.step(w.tenantId));
   await w.settle();
+  expect(checkWorld(w)).toEqual(CLEAN);
+}, 60_000);
+
+it('a new key saved while the import lists with the old one works at once', async () => {
+  const { w, clock } = await connected(71, 12, 3);
+  const history = createHistoryImport(depsOf(w, clock, 71));
+  await history.start(w.tenantId);
+  await w.engine.reconnect(w.tenantId, 'stripe', { token: 'sk_test_old' });
+  clock.advance(10_000);
+  const handle = w.stripe.handle;
+  w.stripe.handle = async (req, o) => {
+    w.stripe.handle = handle;
+    await w.engine.reconnect(w.tenantId, 'stripe', { token: w.stripe.admin.apiKey() });
+    return handle(req, o);
+  };
+  expect(await history.step(w.tenantId)).toBe(false);
+  expect((await db.admin`select status from connections where provider = 'stripe'`)[0]!.status).toBe('active');
+  await work(w, clock, () => history.step(w.tenantId));
   expect(checkWorld(w)).toEqual(CLEAN);
 }, 60_000);
 
