@@ -16,6 +16,8 @@ const DEFAULT_LIMIT = 100;
 const MINUTE_MS = 60_000;
 /** Wait before each retry of a webhook delivery. HubSpot documents ten within 24 hours, not when; the times are ours. */
 const RETRY_SCHEDULE_MS = [1 / 6, 1, 5, 15, 60, 120, 240, 300, 300, 360].map((minutes) => minutes * MINUTE_MS);
+/** The most records in one batch read. */
+const READ_CAP = 100;
 /** The most changes in one webhook delivery. */
 const BATCH = 100;
 /** A search gives no more than this many results, however they are paged. */
@@ -92,6 +94,10 @@ export function createHubSpotSim(opts: { clock: Clock; seed: number }): HubSpotS
     ],
   };
   const objects: Record<HubSpotObjectType, Map<string, HubSpotObject>> = { contacts: new Map(), deals: new Map() };
+  /** The removed properties, with the value that each record had, by the record's id. */
+  const archived: Record<HubSpotObjectType, Map<string, { property: HubSpotProperty; values: Map<string, string | null> }>> = {
+    contacts: new Map(), deals: new Map(),
+  };
   const associations: { dealId: string; contactId: string }[] = [];
   let nextId = 101;
   let limit = DEFAULT_LIMIT;
@@ -232,6 +238,7 @@ export function createHubSpotSim(opts: { clock: Clock; seed: number }): HubSpotS
         createdAt: clock.now().toISOString(),
       };
       list.push(created);
+      archived[m[2] as HubSpotObjectType].delete(created.name); // a new property: the old one's values are not its own
       return json(201, created);
     }
 
@@ -292,6 +299,18 @@ export function createHubSpotSim(opts: { clock: Clock; seed: number }): HubSpotS
       const results = found.slice(after, after + size).map((o) => ({ ...o, properties: only(type, o, names) }));
       const paging = after + size < found.length ? { paging: { next: { after: String(after + size) } } } : {};
       return json(200, { total: found.length, results, ...paging });
+    }
+
+    if ((m = /^POST \/crm\/v3\/objects\/(contacts|deals)\/batch\/read$/.exec(key))) {
+      const type = m[1] as HubSpotObjectType;
+      const ids = arr(body?.inputs).map((input) => String(input?.id));
+      if (!ids.length || ids.length > READ_CAP) return invalid(`inputs must hold from 1 to ${READ_CAP} records`);
+      const missing = ids.filter((id) => !objects[type].has(id));
+      const results = ids.flatMap((id) => objects[type].get(id) ?? [])
+        .map((o) => ({ ...o, properties: only(type, o, arr(body?.properties).map(String)) }));
+      if (!missing.length) return json(200, { status: 'COMPLETE', results });
+      const notFound = { status: 'error', category: 'OBJECT_NOT_FOUND', message: 'Could not get some objects', context: { ids: missing } };
+      return json(207, { status: 'COMPLETE', results, numErrors: 1, errors: [notFound] });
     }
 
     if ((m = /^GET \/crm\/v3\/objects\/(contacts|deals)\/([^/]+)$/.exec(key))) {
@@ -403,8 +422,26 @@ export function createHubSpotSim(opts: { clock: Clock; seed: number }): HubSpotS
         if (t) t.revoked = true;
       },
       archiveProperty(objectType, name) {
-        props[objectType] = props[objectType].filter((p) => p.name !== name);
-        for (const o of objects[objectType].values()) delete o.properties[name];
+        const property = props[objectType].find((p) => p.name === name);
+        if (!property) return;
+        const values = new Map<string, string | null>();
+        for (const o of objects[objectType].values()) {
+          if (!(name in o.properties)) continue;
+          values.set(o.id, o.properties[name] ?? null);
+          delete o.properties[name];
+        }
+        archived[objectType].set(name, { property, values });
+        props[objectType] = props[objectType].filter((p) => p !== property);
+      },
+      restoreProperty(objectType, name) {
+        const old = archived[objectType].get(name);
+        if (!old || props[objectType].some((p) => p.name === name)) return;
+        archived[objectType].delete(name);
+        props[objectType].push(old.property);
+        for (const [id, value] of old.values) {
+          const o = objects[objectType].get(id);
+          if (o) o.properties[name] = value;
+        }
       },
       renameProperty(objectType, from, to) {
         const p = props[objectType].find((x) => x.name === from);

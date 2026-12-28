@@ -232,6 +232,8 @@ export interface HubSpotClient {
   search(objectType: HubSpotObjectType, propertyName: string, value: string, properties?: string[]): Promise<HubSpotObject[]>;
   /** One record by its HubSpot id, or by its value of the unique `idProperty`, with the named properties. */
   get(objectType: HubSpotObjectType, id: string, properties: string[], idProperty?: string): Promise<HubSpotObject>;
+  /** Up to 100 records by their HubSpot ids, with the named properties. One that HubSpot does not have is left out. */
+  getMany(objectType: HubSpotObjectType, ids: string[], properties: string[]): Promise<HubSpotObject[]>;
   /** Idempotent. */
   associateDealToContact(dealId: string, contactId: string): Promise<void>;
   /** Idempotent. */
@@ -442,6 +444,8 @@ export interface HubSpotSimAdmin {
   revokeToken(token: string): void;
   /** The customer's admin removed a field. Writes naming it now get 400 PROPERTY_DOESNT_EXIST. */
   archiveProperty(objectType: HubSpotObjectType, name: string): void;
+  /** The admin restored a removed field in the settings: its old values and its old creation date are back. */
+  restoreProperty(objectType: HubSpotObjectType, name: string): void;
   renameProperty(objectType: HubSpotObjectType, from: string, to: string): void;
   /** null restores the default limit. */
   setRateLimit(maxPer10s: number | null): void;
