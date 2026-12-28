@@ -66,6 +66,15 @@ export function startDemo() {
 
     browser = await chromium.launch({ channel: process.platform === 'win32' ? 'msedge' : 'chrome' });
     cleanup(() => browser.close());
+
+    // The first page of a new browser took up to ten seconds longer than the next ones on a busy PC, more than one press may
+    // take. So that is waited for here, with a page that asks the server for nothing: it makes no visitor.
+    const first = await browser.newPage();
+    first.setDefaultTimeout(120_000);
+    await first.route('**/api/**', (r) => r.abort());
+    await first.goto(address);
+    await first.getByRole('link', { name: 'Score' }).click();
+    await first.close();
   }, 240_000);
 
   // Last in, first out, and every one runs even if an earlier one throws.
