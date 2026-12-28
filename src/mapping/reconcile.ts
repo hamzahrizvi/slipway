@@ -13,9 +13,20 @@ export interface Reconciled {
   ask: { field: string; stripe: string; hubspot: string }[];
 }
 
+/** The value of a field, or undefined when it was not read. A field may be called "constructor", which every object seems to have. */
+const held = (values: Record<string, string>, field: string): string | undefined =>
+  Object.hasOwn(values, field) ? values[field] : undefined;
+
+/** One value to both sides: HubSpot keeps emails in small letters, and half an emoji is sent to Stripe as a replacement sign. */
+export function same(field: string, a: string, b: string): boolean {
+  const form = (v: string) => (field === 'email' ? v.toLowerCase() : v).toWellFormed();
+  return form(a) === form(b);
+}
+
 /**
  * Decides what to write after a change on Stripe, HubSpot or both. No network, no database.
- * `base` is what both sides held at the last sync (a missing key means nothing is remembered); '' is an empty value.
+ * `base` is what both sides held at the last sync (a missing key means nothing is remembered). In `stripe` and `hubspot`
+ * '' is an empty value, and a missing key a field that was not read: it is written to neither side.
  * A side that still holds the remembered value counts as unchanged, so our own write coming back is no change.
  */
 export function reconcile(
@@ -27,26 +38,38 @@ export function reconcile(
 ): Reconciled {
   const out: Reconciled = { toStripe: {}, toHubspot: {}, remember: {}, ask: [] };
   for (const [field, owner] of Object.entries(settings)) {
-    const s = stripe[field] ?? '';
-    const h = hubspot[field] ?? '';
-    const b = base[field];
+    const s = held(stripe, field);
+    const h = held(hubspot, field);
+    const b = held(base, field);
+    const keep = () => {
+      if (b !== undefined) out.remember[field] = b;
+    };
+    if (s === undefined || h === undefined) {
+      keep();
+      continue;
+    }
     const settle = (winner: 'stripe' | 'hubspot') => {
-      if (winner === 'stripe' && h !== s) out.toHubspot[field] = s;
-      if (winner === 'hubspot' && s !== h) out.toStripe[field] = h;
+      if (!same(field, s, h)) {
+        if (winner === 'stripe') out.toHubspot[field] = s;
+        else out.toStripe[field] = h;
+      }
       out.remember[field] = winner === 'stripe' ? s : h;
     };
 
-    if (b === undefined) {
-      // First sync: Stripe leads. An empty Stripe value wipes nothing: if HubSpot has one, nothing is remembered.
-      if (s !== '' || h === '') settle('stripe');
+    if (b === undefined && (s === '') !== (h === '')) {
+      // First sync, one side empty: the filled side fills it if it may, and an empty value wipes nothing.
+      const filled = s === '' ? 'hubspot' : 'stripe';
+      if (owner === 'both' || owner === filled) settle(filled);
     } else if (owner !== 'both') {
       settle(owner);
-    } else if (s === b || s === h) {
-      settle(s === b ? 'hubspot' : 'stripe'); // one side changed, or both changed alike (then either is right)
-    } else if (h === b) {
+    } else if (same(field, s, h)) {
+      settle('stripe'); // nothing changed, or both changed alike
+    } else if (b !== undefined && same(field, s, b)) {
+      settle('hubspot');
+    } else if (b !== undefined && same(field, h, b)) {
       settle('stripe');
     } else if (policy === 'ask') {
-      out.remember[field] = b;
+      keep();
       out.ask.push({ field, stripe: s, hubspot: h });
     } else {
       settle(policy === 'stripe_wins' ? 'stripe' : 'hubspot');
