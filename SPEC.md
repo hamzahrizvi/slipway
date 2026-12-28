@@ -16,14 +16,14 @@ events whose webhook never arrived.
 
 | Path | Kind | What it owns |
 |---|---|---|
-| `src/core` | shared | Types, clock, small helpers |
+| `src/core` | shared | Types, clock, small helpers, and the words for how a connection is doing |
 | `src/db` | product | Postgres start-up for dev and tests, migrations runner, tenant-scoped transactions |
 | `src/queue` | product | Job table access: enqueue (coalescing), claim, complete, fail with backoff, lease reaper |
 | `src/providers` | product | Stripe and HubSpot clients over a `Transport`, the `Transport` over the network (`fetchTransport`; nothing uses it yet), webhook signature checks, error classification |
 | `src/mapping` | product | Apply and validate a `MappingDoc`; `reconcile`, the one step that decides everything about a contact both ways |
 | `src/diagnosis` | product | `diagnose(evidence)`: coded rules from evidence to findings |
 | `src/sync` | product | Receiver, job handlers, sweep, connection health (built after the above) |
-| `src/golive` | product | The eight go-live gates, checked by code, and the three hand-over documents |
+| `src/golive` | product | The eight go-live gates, checked by code, the three hand-over documents, and how the two connections are doing |
 | `src/api` | product | Fastify routes (built after the above) |
 | `src/demo` | demo | The loop that runs every visitor's world, and the clean-up of the last server's visitors |
 | `src/sim` | lab | Simulated Stripe and HubSpot |
@@ -56,7 +56,7 @@ every start gives `slipway_app` that password and leaves `slipway_lab` without o
 | `inbox_events` | Every webhook received, and the events the sweep and the test run found in Stripe's log | unique `(tenant_id, provider, event_id)`; `disposition` (`accepted`, `duplicate`, `rejected`, `recovered`); raw body, of a rejected one only the event id it names |
 | `jobs` | The queue | `kind`, `object_key`, `state` (`ready`, `running`, `done`, `dead`), `run_at`, `attempts`, `locked_by`, `locked_at`, `last_error`, `diagnosed` (a dead job that has raised its incident); unique partial index on `(tenant_id, kind, object_key) where state = 'ready'` |
 | `links` | Stripe id to HubSpot id | unique `(tenant_id, stripe_type, stripe_id)`; `synced_at`; `email_held_by`, the contact that has a customer's email, and `synced_hash`, a hash of the email seen on it then; `remembered`, what each side held at the last sync (see Two-way rules) |
-| `attempts` | Every outbound call, except the regular look at HubSpot's list of fields (see Two-way rules) | the `Attempt` type plus `tenant_id`, `job_id` |
+| `attempts` | Every outbound call, except the regular look at HubSpot's list of fields while HubSpot answers (see Two-way rules) | the `Attempt` type plus `tenant_id`, `job_id` |
 | `incidents` | Open and past findings | `cause`, `side`, `provider`, `state` (`open`, `recovering`, `resolved`), `detected_at`, `resolved_at`, `summary`, `fix` |
 | `gate_results` | Go-live checklist | `gate`, `passed`, `evidence jsonb`, `checked_at` |
 | `audit_log` | Who did what | append-only: a trigger refuses `UPDATE` and `DELETE` |
@@ -140,8 +140,33 @@ so what changed meanwhile arrives afterwards, once. The tick goes on as always: 
   rejected, because the rejected request is no longer kept. Its record still arrives.
 - An answer 200 from HubSpot without a list of fields counts as no answer. The next look asks again.
 
+- No button enters a new Stripe key yet. Reconnect Stripe renews only the signing secret of the webhooks, so the incident, the
+  card on Connections and the go-live check ask for a new key and do not name it. Pressing it asks Stripe first. While the
+  key is refused nothing is renewed, and the answer (`409`) says that.
+
 `tests/scenarios/stripe-trouble.test.ts` plays each of the four with the demo's own loop, through `faults.breakStripe`. A
 visitor cannot switch them on, and the score and the stories do not play them.
+
+## How a connection reads
+
+The card on Connections and the runbook's line about it use the same words (`describeConnection` in `src/core/connection.ts`),
+from three things in the database: the connection's status, its open incidents, and how the newest call to that account
+ended. The first row that fits decides:
+
+| State | Reads |
+|---|---|
+| Paused | "Paused: " and why: login or key refused, provider not answering, too many calls |
+| An incident about it is open | "Connected, with a problem" |
+| The newest call was refused, turned away for too many calls, or not answered | "Login refused" ("Key refused" at Stripe), "Too many calls", "Provider not answering" |
+| None of these | "Connected" |
+
+- Beside it stand the open incidents by name and, when the newest call failed like that, a sentence that says so and what
+  to do. Of an account that is paused for a refused key it only says that, whatever a call ran into since.
+- Every call that is kept counts, whoever made it: a job, a sweep, a go-live check, or the one call that a press of Reconnect
+  makes to see whether the account answers. So it stands before go-live too, and until a later call is answered. A quiet
+  customer that is live hears of that within a minute: from the sweep, or from the look at HubSpot's fields. Before
+  the test run nothing asks HubSpot but a check or a press of Reconnect.
+- The call of Reconnect and those of the checks raise no incident and pause nothing.
 
 ## Rejected webhooks
 
@@ -224,8 +249,9 @@ values of a mapping are not in it. Nothing reads it yet.
 - When a mapped field is removed in HubSpot, it is remembered as empty in HubSpot on every link of that kind, because its
   values are gone. So nobody takes it for a person emptying the field record by record. It is noticed when HubSpot refuses a
   write for it, and otherwise by the tick, which asks HubSpot every 30 seconds which fields it has. A field that was put back
-  is told by its `createdAt`: a link synced before that has lost its value. That look makes no `attempts` row and no
-  incident, waits while the connection is paused, and is not made for a customer with nothing remembered.
+  is told by its `createdAt`: a link synced before that has lost its value. That look raises no
+  incident, waits while the connection is paused, and is not made for a customer with nothing remembered. It makes an
+  `attempts` row only while the newest call to HubSpot on file was refused, turned away or not answered.
 
 The table goes from top to bottom: the first row that fits decides. "Before" is what was remembered, and "none" when that is
 missing for one side or both. A name counts as one field.
@@ -309,6 +335,7 @@ HubSpot allows one contact per email; Stripe allows any number of customers with
 
 - The mapping document, test report and runbook are HTML pages written from the database at the moment they are
   opened. They are drafts until go-live. The runbook's advice is the answer of the diagnosis rules themselves.
+  It never speaks of the demo's switches.
 - The test run also stores what Stripe's event log still has from before the customer connected: customers added and
   changed, and payments, the newest 100. They are there to name records (see Replay): no job is queued for them, they
   are no evidence, and they do not count as the last event received. Stripe's log goes back 30 days. They are stored

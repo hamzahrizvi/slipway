@@ -22,7 +22,7 @@ it says that the demo may be waking up, or that a go-live check is still running
 |---|---|---|
 | `POST /api/sandbox` | none | `{ expiresAt: string }` and a `slipway_session` cookie that names the visitor's sandbox |
 | `GET /api/connections` | none | `Connection[]`, one per provider |
-| `POST /api/connections/:provider/reconnect` | none | `Connection` (the reconnected one) |
+| `POST /api/connections/:provider/reconnect` | none | `Connection` (the reconnected one); `409` for `stripe` while Stripe refuses our key, and then nothing was renewed |
 | `GET /api/golive` | none | `Gate[]`, all eight, in checklist order |
 | `POST /api/golive/:gate/check` | `{ signedOffBy?: string }` (required for `sign_off`) | `Gate[]` after the check; `409` if an earlier gate has not passed |
 | `GET /api/golive/documents/:name` | none | An HTML page: `mapping`, `test-report` or `runbook` |
@@ -54,9 +54,12 @@ interface Connection {
   account: string;              // name shown on the card
   lastEvent: string | null;     // e.g. "customer.updated received"
   lastEventAt: string | null;
-  note: string | null;          // why it is not healthy, when it is not
+  label: string;                // how it is doing, "Connected" when nothing is wrong; SPEC.md, "How a connection reads"
+  tone: 'ok' | 'wait' | 'bad';
+  note: string | null;          // what is wrong and what to do, when that is more than its incidents say
+  incidents: { id: string; cause: Cause }[]; // the open ones about it, oldest first
   reconnectedAt: string | null; // when the visitor last reconnected it
-  stillDown: boolean;           // whether it still gave no answer at that moment; HubSpot is asked, a refusal is an answer
+  stillDown: boolean;           // whether it still gave no answer at that moment; it is asked once, and a refusal is an answer
 }
 
 type GateId = 'credentials' | 'permissions' | 'required_fields' | 'mapping'
@@ -97,7 +100,9 @@ interface Incident {
   detectedAt: string;
   resolvedAt: string | null;
   summary: string;
-  fix: string;
+  fix: string;                  // the UI makes the words "Connections page" in it a link
+  // the fault that keeps it open until it is switched off: schema_drift, provider_down or rate_limit, while that one is on
+  demoFault: FaultId | null;
   affected: string[];           // Stripe ids of the records it touched
   // by Stripe id: "49.00 EUR from Ada Example", "49.00 EUR, no customer", or a customer's name. An id with nothing stored is left out
   about: Record<string, string>;
@@ -141,6 +146,8 @@ interface NightlyRun {
 - Besides what the visitor did, `feed` says once: that Slipway noticed an incident and that it was resolved; that events
   came twice or out of order, for every time that fault is switched on (these raise no incident); and that a customer
   added or edited, or a payment, has reached HubSpot. Two changes to one record that arrive together get one line.
+- The line for a fault that is switched on ends with its `slow` text from `FAULTS`, for the three that take half a minute or
+  a minute to be noticed.
 - Sign-off is refused without a name.
 
 ## Demo mode

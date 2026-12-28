@@ -1,6 +1,7 @@
 // The server contract the web UI codes against. The same contract is written out in docs/api-contract.md.
 // Two implementations: `realApi` calls the server and is what a build uses. `createDemoApi` is an in-memory
 // stand-in, used only when the build flag VITE_API=demo asks for it.
+import { describeConnection } from '../../src/core/connection.ts';
 import type { Cause, FaultId, Gate, GateId, Provider, Side } from '../../src/core/types.ts';
 import { FAULT_TRUTH, FAULTS } from '../../src/core/types.ts';
 
@@ -15,8 +16,13 @@ export interface Connection {
   /** What the last event was, e.g. "customer.updated received". */
   lastEvent: string | null;
   lastEventAt: string | null; // ISO
-  /** Why it is not healthy, when it is not. */
+  /** How it is doing in a few words, "Connected" when nothing is wrong. The runbook says the same. */
+  label: string;
+  tone: 'ok' | 'wait' | 'bad';
+  /** What is wrong and what to do, when that is more than its incidents say. */
   note: string | null;
+  /** The open incidents about it, oldest first. */
+  incidents: { id: string; cause: Cause }[];
   /** When the visitor last reconnected it. */
   reconnectedAt: string | null; // ISO
   /** Whether it still gave no answer when it was reconnected. */
@@ -58,6 +64,8 @@ export interface Incident {
   resolvedAt: string | null;
   summary: string;
   fix: string;
+  /** The fault of the demo that keeps it open until the visitor switches it off, when only that ends it. */
+  demoFault: FaultId | null;
   /** Stripe ids of the records it touched. */
   affected: string[];
   /** Whose each of them is, in words, by Stripe id. One that Slipway has no stored event about is left out. */
@@ -253,8 +261,8 @@ const LIFT_TEXT: Partial<Record<FaultId, string>> = {
 
 const INCIDENT_TEXT: Partial<Record<FaultId, [summary: string, fix: string]>> = {
   dropped_webhook: ['Stripe sent an event that never arrived as a webhook.', "The sweep of Stripe's event log finds it and syncs the record."],
-  bad_signature: ['Stripe webhooks are failing their signature check.', 'Reconnect Stripe so the current signing secret is stored. The sweep then recovers what was missed.'],
-  auth_expired: ['HubSpot is refusing the stored token (401).', 'Reconnect HubSpot. Held jobs continue afterwards and none is lost.'],
+  bad_signature: ['Stripe webhooks are failing their signature check.', 'Press Reconnect Stripe on the Connections page to renew the signing secret. The sweep then recovers what was missed.'],
+  auth_expired: ['HubSpot is refusing the stored token (401).', 'Press Reconnect HubSpot on the Connections page. Held jobs continue afterwards and none is lost.'],
   rate_limit: ['HubSpot refused calls because its rate limit was reached (429).', 'Slipway waits for as long as HubSpot asked, then continues.'],
   provider_down: ['HubSpot answered with server errors (503).', 'Slipway paused HubSpot calls and probes with a single call until it answers again.'],
   timeout_after_success: ['A HubSpot write timed out, so it was unclear whether it had been saved.', 'Slipway retried with an upsert keyed on the Stripe id, which cannot create a second record.'],
@@ -292,12 +300,20 @@ export function createDemoApi(): Api {
   const jobs: Job[] = [];
   const rejected: Job[] = []; // webhooks refused for a bad signature, waiting for the sweep
 
-  const conns: Record<Provider, Connection> = {
+  const conns: Record<Provider, Omit<Connection, 'label' | 'tone' | 'incidents'>> = {
     stripe: { provider: 'stripe', status: 'active', account: 'Fernhollow Cycles (test account acct_demo_7Q2)', lastEvent: 'payment_intent.succeeded received', lastEventAt: iso(2 * HOUR), note: null, reconnectedAt: null, stillDown: false },
     hubspot: { provider: 'hubspot', status: 'active', account: 'Fernhollow Cycles sandbox (hub 40021)', lastEvent: 'deal 5505 written', lastEventAt: iso(2 * HOUR), note: null, reconnectedAt: null, stillDown: false },
   };
 
-  const incidents: Omit<Incident, 'about'>[] = [
+  /** A card as the server gives it: the words come from what is wrong. */
+  const card = (provider: Provider): Connection => {
+    const open = incidents.filter((i) => i.provider === provider && i.state !== 'resolved').map(({ id, cause }) => ({ id, cause }));
+    const { label, tone } = describeConnection({ ...conns[provider], trouble: null, incidents: open });
+    return { ...conns[provider], label, tone, incidents: open };
+  };
+
+  type Kept = Omit<Incident, 'about' | 'demoFault'>;
+  const incidents: Kept[] = [
     {
       id: 'inc_0007', ...FAULT_TRUTH.rate_limit, state: 'resolved', detectedAt: iso(26 * HOUR), resolvedAt: iso(26 * HOUR - 40_000),
       summary: INCIDENT_TEXT.rate_limit![0], fix: INCIDENT_TEXT.rate_limit![1], affected: ['cus_1002', 'pi_0902'],
@@ -311,8 +327,9 @@ export function createDemoApi(): Api {
     const p = payments.find((x) => x.id === id);
     return p ? `${(p.amount / 100).toFixed(2)} ${p.currency.toUpperCase()} (${id}) from ${named(p.customerId)}` : `${nameOf(id)} (${id})`;
   };
-  const withNames = (inc: Omit<Incident, 'about'>): Incident => {
-    return { ...inc, about: Object.fromEntries(inc.affected.map((id) => {
+  const withNames = (inc: Kept): Incident => {
+    const demoFault = (['schema_drift', 'provider_down', 'rate_limit'] as const).find((f) => inc.state !== 'resolved' && faults.has(f) && FAULT_TRUTH[f].cause === inc.cause) ?? null;
+    return { ...inc, demoFault, about: Object.fromEntries(inc.affected.map((id) => {
       const p = payments.find((x) => x.id === id);
       return [id, p ? `${(p.amount / 100).toFixed(2)} ${p.currency.toUpperCase()} from ${nameOf(p.customerId)}` : nameOf(id) ?? ''];
     })) };
@@ -481,11 +498,12 @@ export function createDemoApi(): Api {
   const lab = (): Promise<LabState> => out({ stripe: { customers, payments }, hubspot: { contacts, deals }, activeFaults: [...faults], live: true, changed, feed });
 
   return {
-    connections: () => out(Object.values(conns)),
+    connections: () => out([card('stripe'), card('hubspot')]),
     reconnect(provider) {
       say('action', `${provider === 'stripe' ? 'Stripe' : 'HubSpot'} reconnected.`);
       lift(provider === 'stripe' ? 'bad_signature' : 'auth_expired');
-      return out(Object.assign(conns[provider], { reconnectedAt: iso(), stillDown: provider === 'hubspot' && faults.has('provider_down') }));
+      Object.assign(conns[provider], { reconnectedAt: iso(), stillDown: provider === 'hubspot' && faults.has('provider_down') });
+      return out(card(provider));
     },
     gates: () => out(gates),
     checkGate(id, signedOffBy) {

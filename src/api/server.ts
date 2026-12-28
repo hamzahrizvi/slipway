@@ -8,9 +8,10 @@ import Fastify from 'fastify';
 import type { FastifyRequest } from 'fastify';
 import fastifyStatic from '@fastify/static';
 import type { Sql } from 'postgres';
-import { CAUSE_TITLES, FAULTS, TransportError } from '../core/types.ts';
+import { CAUSE_TITLES, FAULTS } from '../core/types.ts';
 import type { Cause, Clock, FaultId, GateId, Provider, World } from '../core/types.ts';
 import { withSystem, withTenant } from '../db/pool.ts';
+import { connectionStates } from '../golive/connections.ts';
 import { describeRecords, HISTORY } from '../golive/records.ts';
 import { ENDED_REFUSED } from '../sync/engine.ts';
 
@@ -58,11 +59,8 @@ const EXPIRED = 'This sandbox has expired. Start a new one.';
 const WRITES_PER_WINDOW = 30;
 const WINDOW_MS = 10_000;
 const ROOT = path.resolve(import.meta.dirname, '../..');
-const NOTES: Record<string, string> = {
-  paused_auth: 'The provider refused the stored login. Reconnect to renew it.',
-  paused_outage: 'The provider is answering with errors. Calls resume by themselves when a probe succeeds.',
-  disconnected: 'Not connected.',
-};
+/** The causes that only the demo itself can end: the fault sits in the simulated HubSpot, which has no screen here. */
+const ONLY_SWITCHED_OFF: Partial<Record<Cause, FaultId>> = { SCHEMA_DRIFT: 'schema_drift', PROVIDER_OUTAGE: 'provider_down', RATE_LIMITED: 'rate_limit' };
 
 /** The two faults that raise no incident: what Activity says when the inbox has seen one. */
 const NOTED = {
@@ -356,35 +354,24 @@ export function buildServer(opts: ServerOptions) {
   const connections = async (s: Sandbox) => {
     const { tenantId } = s.world;
     return withTenant(sql, tenantId, async (tx) => {
-      const rows = await tx`select provider, status, api_base_url from connections order by provider desc`;
+      const rows = await connectionStates(tx);
       const [event] = await tx`select event_type, received_at from inbox_events
         where disposition <> 'rejected' and reason is distinct from ${HISTORY} order by received_at desc limit 1`;
-      const [call] = await tx`select route, at from attempts where provider = 'hubspot' order by at desc limit 1`;
       return rows.map((r) => {
         const last = r.provider === 'stripe'
           ? event && { text: `${event.event_type} received`, at: event.received_at as Date }
-          : call && { text: `${call.route} called`, at: call.at as Date };
+          : r.at && { text: `${r.route} called`, at: r.at };
         return {
           provider: r.provider,
           status: r.status,
-          account: `Simulated ${r.provider === 'stripe' ? 'Stripe' : 'HubSpot'} account (${r.api_base_url})`,
+          account: `Simulated ${r.provider === 'stripe' ? 'Stripe' : 'HubSpot'} account (${r.url})`,
           lastEvent: last?.text ?? null,
           lastEventAt: last?.at.toISOString() ?? null,
-          note: NOTES[r.status] ?? null,
+          label: r.label, tone: r.tone, note: r.note, incidents: r.incidents,
           ...(s.reconnected.get(r.provider) ?? { reconnectedAt: null, stillDown: false }),
         };
       });
     });
-  };
-
-  /** Whether HubSpot gives no answer at all: one read without a login. A refusal is an answer. The connection's status cannot say it before a few jobs have failed. */
-  const hubspotDown = async ({ faults, hubspot }: World) => {
-    try {
-      return (await faults.outbound('hubspot', hubspot.handle)({ method: 'GET', url: 'https://api.hubapi.com/crm/v3/properties/contacts', headers: {} })).status >= 500;
-    } catch (err) {
-      if (err instanceof TransportError) return true;
-      throw err;
-    }
   };
 
   app.get('/api/connections', async (req) => connections(visitor(req)));
@@ -393,10 +380,21 @@ export function buildServer(opts: ServerOptions) {
     const s = visitor(req);
     const { provider } = req.params as { provider: string };
     if (provider !== 'stripe' && provider !== 'hubspot') refuse(404, 'No such provider.');
-    await s.world.cure(provider === 'stripe' ? 'bad_signature' : 'auth_expired');
-    s.reconnected.set(provider, { reconnectedAt: clock.now().toISOString(), stillDown: provider === 'hubspot' && await hubspotDown(s.world) });
+    const card = async () => (await connections(s)).find((c) => c.provider === provider) ?? refuse(404, 'This sandbox has no such connection.');
+    // The account is asked, because the connection's status cannot say it before a job or a sweep has failed. HubSpot is
+    // asked with its new login. Stripe's key stays the same, so it is asked first: with a refused one nothing can be renewed.
+    if (provider === 'hubspot') await s.world.cure('auth_expired');
+    const trouble = await s.world.golive.ask(s.world.tenantId, provider);
+    if (provider === 'stripe') {
+      if (trouble === 'refused' || (trouble && (await card()).status === 'paused_auth')) {
+        s.reconnected.delete(provider);
+        refuse(409, 'Stripe refuses our key, so it was not reconnected. Slipway needs a new key from Stripe: Reconnect Stripe renews only the signing secret.');
+      }
+      await s.world.cure('bad_signature');
+    }
+    s.reconnected.set(provider, { reconnectedAt: clock.now().toISOString(), stillDown: trouble === 'no_answer' });
     say(s, 'action', provider === 'stripe' ? 'Stripe reconnected with a new signing secret.' : 'HubSpot reconnected with a new token.');
-    return (await connections(s)).find((c) => c.provider === provider) ?? refuse(404, 'This sandbox has no such connection.');
+    return card();
   });
 
   // ---------- go-live ----------
@@ -494,7 +492,7 @@ export function buildServer(opts: ServerOptions) {
     if (!activeFaults(s).includes(id)) {
       s.world.faults.inject(id);
       s.since.set(id, clock.now().getTime());
-      say(s, 'fault', `Fault switched on: ${FAULTS[id].title}.`);
+      say(s, 'fault', [`Fault switched on: ${FAULTS[id].title}.`, FAULTS[id].slow].filter(Boolean).join(' '));
     }
     return labState(s);
   });
@@ -504,6 +502,8 @@ export function buildServer(opts: ServerOptions) {
     const id = faultId(req);
     const wasOn = activeFaults(s).includes(id);
     await s.world.cure(id);
+    // That gave HubSpot's login a new token too. It is asked with it, or the card would go on telling of the old one.
+    if (id === 'auth_expired') await s.world.golive.ask(s.world.tenantId, 'hubspot');
     if (wasOn) say(s, 'action', `Fault switched off: ${FAULTS[id].title}.`);
     return labState(s);
   });
@@ -515,10 +515,15 @@ export function buildServer(opts: ServerOptions) {
       const rows = await tx`select * from incidents order by detected_at desc`;
       return { rows, about: await describeRecords(tx, [...new Set(rows.flatMap((r) => r.affected as string[]))]) };
     });
+    /** The fault that keeps an open incident going until the visitor switches it off. */
+    const demoFault = (r: (typeof rows)[number]) => {
+      const fault = r.state !== 'resolved' && r.provider === 'hubspot' ? ONLY_SWITCHED_OFF[r.cause as Cause] : undefined;
+      return fault && activeFaults(s).includes(fault) ? fault : null;
+    };
     return rows.map((r) => ({
       id: r.id, cause: r.cause, side: r.side, provider: r.provider, state: r.state,
       detectedAt: (r.detected_at as Date).toISOString(), resolvedAt: (r.resolved_at as Date | null)?.toISOString() ?? null,
-      summary: r.summary, fix: r.fix, affected: r.affected as string[],
+      summary: r.summary, fix: r.fix, demoFault: demoFault(r), affected: r.affected as string[],
       about: Object.fromEntries((r.affected as string[]).flatMap((id) => (about[id] ? [[id, about[id]]] : []))), actions: r.actions as string[],
     }));
   };

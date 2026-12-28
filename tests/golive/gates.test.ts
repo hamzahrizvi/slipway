@@ -1,5 +1,6 @@
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it } from 'vitest';
 import type { Gate, GateId, World } from '../../src/core/types.ts';
+import { GATE_TITLES } from '../../src/core/types.ts';
 import { createManualClock } from '../../src/lab/clock.ts';
 import type { ManualClock } from '../../src/lab/clock.ts';
 import { checkWorld } from '../../src/lab/oracle.ts';
@@ -75,6 +76,17 @@ it('dry run: finds a customer whose new email is on a different contact, and the
   const g = gate(await check('dry_run'), 'dry_run');
   expect(g).toMatchObject({ status: 'failed', evidence: expect.stringContaining('1 would fail') });
   expect(g.details[0]).toMatch(new RegExp(`^${two!.id}: its email already belongs to contact \\d+, and it has a contact of its own`));
+});
+
+it('the dry run has no number in its name, on the page and in the test report: its result says how many', async () => {
+  w = await createWorld({ sql: db.sql, clock, seed: 12, live: false });
+  for (let i = 0; i < 19; i++) w.stripe.admin.createCustomer({ name: `New Person${i}`, email: `new${i}@example.test` });
+  expect((await upTo('dry_run')).evidence).toMatch(/^Dry run on 19 records: all would sync\./);
+  expect(GATE_TITLES.dry_run).toBe('Dry run');
+  const report = await w.golive.document(w.tenantId, 'test-report');
+  expect(report).toContain('>5. Dry run<');
+  expect(report).toContain('<h3>Dry run: in detail</h3>');
+  expect(report).not.toMatch(/20 records/);
 });
 
 it('dry run: an empty Stripe account has nothing to prove', async () => {

@@ -72,7 +72,7 @@ export function diagnose(evidence: Evidence): Finding[] {
     const swept = mine(evidence.sweepRecovered);
     add('SIGNATURE_MISMATCH', 'customer_config', provider, 'incident', badSignatures,
       `We rejected ${n(badSignatures.length, 'webhook')} from ${name} because the signature did not match the signing secret on file.`,
-      `Enter the current ${name} webhook signing secret in the connection settings, and the sweep will fetch the events rejected meanwhile.`);
+      `Press Reconnect ${name} on the Connections page to renew the signing secret, and the sweep will fetch the events rejected meanwhile.`);
     add('MISSED_WEBHOOK', 'provider', provider, 'incident', swept,
       `${n(swept.length, 'event')} from ${name} never arrived as a webhook.`,
       `Nothing to do: the sweep fetched what was missed from ${name} and processed it.`);
@@ -80,7 +80,10 @@ export function diagnose(evidence: Evidence): Finding[] {
     const auth = failed('auth');
     add('AUTH_EXPIRED', 'customer_config', provider, 'incident', auth,
       `${name} refused ${n(auth.length, 'call')} because our access has expired, been revoked or lacks a permission.`,
-      `Reconnect ${name} in the connection settings, and everything that changed meanwhile will then be synced.`);
+      // Reconnect Stripe renews only the signing secret of its webhooks, so for a refused key it is no help.
+      provider === 'stripe'
+        ? 'Slipway needs a new Stripe key, and everything that changed meanwhile will be synced once it has one.'
+        : `Press Reconnect ${name} on the Connections page, and everything that changed meanwhile will then be synced.`);
 
     const limited = failed('rate_limit');
     add('RATE_LIMITED', 'provider', provider, 'incident', limited,
