@@ -1,5 +1,6 @@
 // Lab code: a fresh, migrated, throwaway database for a test file or a score run. The migrations run once
-// into a template database; each call then copies the template, which takes a fraction of the time.
+// into a template database; each call then copies the template, which takes a fraction of the time. Many test
+// files ask at once, and the copies are made side by side: only building the template is done one at a time.
 import { createHash, randomUUID } from 'node:crypto';
 import { readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
@@ -27,11 +28,12 @@ function urlFor(base: string, database: string, user?: string): string {
   return u.href;
 }
 
-export async function createTestDb(): Promise<TestDb> {
+/** `migrations` is another copy's folder: its databases come from a template of its own. */
+export async function createTestDb(migrations = MIGRATIONS_DIR): Promise<TestDb> {
   const base = await startDb();
   // The template's name carries a hash of the migrations, so editing one builds a new template.
   const hash = createHash('sha256');
-  for (const f of readdirSync(MIGRATIONS_DIR).sort()) hash.update(f).update(readFileSync(path.join(MIGRATIONS_DIR, f)));
+  for (const f of readdirSync(migrations).sort()) hash.update(f).update(readFileSync(path.join(migrations, f)));
   const template = `slipway_tpl_${hash.digest('hex').slice(0, 12)}`;
   const name = `slipway_test_${randomUUID().replaceAll('-', '')}`;
 
@@ -43,14 +45,16 @@ export async function createTestDb(): Promise<TestDb> {
       await root.unsafe(`drop database if exists ${building} with (force)`);
       await root.unsafe(`create database ${building}`);
       const t = postgres(urlFor(base, building), { max: 1, ...quiet });
-      try { await migrate(t); } finally { await t.end(); }
+      try { await migrate(t, migrations); } finally { await t.end(); }
       await root.unsafe(`alter database ${building} rename to ${template}`);
     }
+    // A finished template never changes. Copying it under this lock, one file after another, made the last of a dozen files wait over a minute.
+    await root`select pg_advisory_unlock(733101)`;
     await root.unsafe(`create database ${name} template ${template}`);
     // Thrown away afterwards, so commits need not wait for the disk. Changes speed, not what a transaction sees.
     await root.unsafe(`alter database ${name} set synchronous_commit = off`);
   } finally {
-    await root.end(); // closing the session releases the lock
+    await root.end(); // closing the session releases the lock if the build threw
   }
 
   const admin = postgres(urlFor(base, name), { max: 4, ...quiet });
