@@ -13,6 +13,7 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:browser": "vitest run tests/browser",
+    "test:import": "vitest run tests/history --mode full --reporter=default -t \"are brought in once\"",
     "check": "tsc --noEmit && vitest run",
     "dev:web": "vite",
     "build:web": "vite build",
