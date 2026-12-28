@@ -93,13 +93,11 @@ export function createHistoryImport(deps: EngineDeps) {
       }
       const tries = (failed.get(tenantId)?.tries ?? 0) + 1;
       failed.set(tenantId, { tries, until: clock.now().getTime() + (e.retryAfterMs ?? backoffMs(tries, deps.rand ?? Math.random)) });
-      const down = tries >= OUTAGE_AT && ['server', 'connection', 'timeout'].includes(e.errorClass);
-      if (e.errorClass !== 'auth' && !down) return false;
-      // As the engine does for a job: the connection is held, which holds the import too. A test call in the queue finds out
-      // when it is over, and keeps the incident open until then. For an outage the tick plans it.
-      return save(async (tx, now) => {
-        await tx`update connections set status = ${down ? 'paused_outage' : 'paused_auth'} where provider = 'stripe' and status = 'active'`;
-        if (!down) await enqueue(tx, { tenantId, kind: 'probe', objectKey: 'stripe' }, now);
+      // A refused key has paused the connection by now, if it is still the one on file (clientsFor).
+      if (tries < OUTAGE_AT || !['server', 'connection', 'timeout'].includes(e.errorClass)) return false;
+      // As the engine does for a job: the connection is held, which holds the import too. The tick plans the test call.
+      return save(async (tx) => {
+        await tx`update connections set status = 'paused_outage' where provider = 'stripe' and status = 'active'`;
         return false;
       });
     }
