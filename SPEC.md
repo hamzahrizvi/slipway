@@ -179,11 +179,15 @@ side. A side that still holds its own is unchanged, so our own write coming back
   neither side and what was remembered stays.
 - **An empty field wipes nothing unless it was emptied.** A field that is empty, and was empty at the last sync or has nothing
   remembered, leaves the other side's value alone, whoever owns the field.
-- **Nor does a last name that Stripe did not have.** While Stripe's name is one word, the same as at the last sync, the last name
-  beside it in HubSpot is not emptied: it goes to Stripe with the first name, or stays only in HubSpot when the name is Stripe's.
-  Then only the first name is put back, and it is emptied instead when the last name already has Stripe's word, in capitals or
-  not, so that no word is doubled. When the last name was removed in Stripe ("Mira Van Oost" is now "Mira"), the name changed
-  there or nothing is remembered, the name goes across as a whole, and Stripe's empties the last name where Stripe's wins.
+- **Nor does a last name that Stripe never had.** While Stripe's name is one word, and was at the last sync or nothing is
+  remembered, the last name in HubSpot is never emptied, also when Stripe's one word changes or is emptied. When the name is
+  Stripe's, only the first name in HubSpot follows Stripe. When it is HubSpot's, Stripe gets HubSpot's name. When both may
+  change it, only the first names can clash, and both sides end with the whole: 'Mira' changed to 'Ada' in Stripe beside 'Mira' and
+  'Van Oost' in HubSpot gives 'Ada Van Oost' on both, whatever the policy. No word is doubled: when the last name already has
+  Stripe's word, in capitals or not, the first name is left empty.
+- **A last name that Stripe had goes the usual way.** Removed in Stripe ("Mira Van Oost" is now "Mira"), it is emptied in HubSpot where
+  Stripe's value goes there. The same holds for a name of one word that HubSpot keeps as the last name, with no first name: a
+  new name in Stripe replaces it.
 - **A name is one value.** First and last name are joined with a space, an empty one left out, and compared with Stripe's name as a
   whole. When one half was not read, the name was not read. While the whole is the same, HubSpot keeps its split: "Mary Ann" and
   "Smith", or an empty first name and "Van Oost". A new name from Stripe is split at the first space, and only a half that differs
@@ -191,6 +195,9 @@ side. A side that still holds its own is unchanged, so our own write coming back
 - **A country goes to Stripe only as one of the 249 two-letter codes in ISO 3166-1,** in capitals, or empty. Anything else that would
   go there, such as "Belgium", is written to neither side and waits for a person; the rest of the contact goes on. Stripe's
   country still goes to HubSpot over it when the setting or the policy says so.
+- **A value too long for Stripe is not sent.** Stripe takes a name of 256 characters, an email of 512 and a phone of 20, and may refuse
+  the contact's other changes along with a longer one. A longer value that would go there is written to neither side and
+  waits for a person; the rest of the contact goes on. A first and last name are measured joined, an emoji as one character.
 - **One value in two forms is one value:** an email in capitals and in small letters, because HubSpot keeps small ones; a country
   in capitals and in small letters; a name with one space or two; half an emoji and the replacement sign (U+FFFD) that is
   sent to Stripe for it.
@@ -231,8 +238,11 @@ missing for one side or both. A name counts as one field.
 | `hubspot`, `both` | none, or Stripe empty | Stripe is empty, HubSpot has a value | HubSpot's value to Stripe | HubSpot's value |
 | `hubspot` | none, or HubSpot empty | HubSpot is empty, Stripe has a value | nothing: an empty value wipes nothing | as before |
 | `stripe`, `both` | none, or HubSpot empty | HubSpot is empty, Stripe has a value | Stripe's value to HubSpot | Stripe's value |
-| `stripe` | Stripe's name the same single word as now | HubSpot has a last name, the names differ | Stripe's first name to HubSpot; the last name there stays | what each side holds then |
-| `hubspot`, `both` | Stripe's name the same single word as now | HubSpot has a last name, the names differ | HubSpot's name to Stripe | HubSpot's name |
+| `stripe` | none, or no last name in Stripe | a last name in HubSpot that Stripe never had | Stripe's first name to HubSpot where it differs; the last name there stays | what each side holds then |
+| `hubspot` | none, or no last name in Stripe | a last name in HubSpot that Stripe never had | HubSpot's name to Stripe | HubSpot's name |
+| `both` | none, or no last name in Stripe | a last name in HubSpot that Stripe never had; the first names are the same, or Stripe's did not change | HubSpot's name to Stripe | HubSpot's name |
+| `both` | none, or no last name in Stripe | a last name in HubSpot that Stripe never had; HubSpot's first name did not change, or is empty with nothing remembered | Stripe's first name to HubSpot, and that with HubSpot's last name to Stripe | the joined name |
+| `both` | none, or no last name in Stripe | a last name in HubSpot that Stripe never had; the first names differ in any other way | `stripe_wins`: as the row above; `hubspot_wins`: HubSpot's name to Stripe; `ask`: nothing, the name is returned with both values | what each side holds then; `ask`: as before |
 | `stripe` | any | different | Stripe's value to HubSpot, emptying included (a change on HubSpot is put back) | Stripe's value |
 | `hubspot` | a different value on each side | HubSpot did not change | nothing: its old value waits to be replaced | as before |
 | `hubspot` | any | different | HubSpot's value to Stripe, emptying included (a change on Stripe is put back) | HubSpot's value |
@@ -242,12 +252,17 @@ missing for one side or both. A name counts as one field.
 | `both` | none, or both changed | different, `hubspot_wins` | HubSpot's value to Stripe | HubSpot's value |
 | `both` | none, or both changed | different, `ask` | nothing; the field is returned with both values | as before (it clashes again until a person decides) |
 
-Where HubSpot's value would go to Stripe and is a country that is no code in use, the last row holds instead, whatever the
-setting and the policy. A value is remembered for each side as that side has it: of "Mary Ann" and "Smith" Stripe's is "Mary" and
-"Ann Smith", as the mapping gives it.
+Where a value would go from HubSpot to Stripe and is a country that is no code in use, or is too long for Stripe, the last row
+holds instead, whatever the setting and the policy. A value is remembered for each side as that side has it: of "Mary Ann" and
+"Smith" Stripe's is "Mary" and "Ann Smith", as the mapping gives it.
 
 Fields are decided one by one: a field waiting for a person does not hold back the others. Doing what the answer says
 and asking again gives nothing to write, except for fields that wait for a person.
+
+**What the switch to two ways has to do first.** Before anything is written, it shows a person every field that is empty in Stripe
+and filled in HubSpot, a last name beside a name of one word in Stripe included. One-way sync leaves a value in HubSpot when it is
+removed in Stripe, so such a value looks like one typed in HubSpot, and `reconcile` would bring it back to Stripe once
+HubSpot may change the field. The switch is not built.
 
 ## Customers with one email
 

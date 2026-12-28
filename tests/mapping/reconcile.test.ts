@@ -349,10 +349,74 @@ describe('reconcile: a name is one value', () => {
 
   it("a last name that was removed in Stripe is emptied in HubSpot", () => {
     for (const owner of ['stripe', 'both'] as const) {
-      const { at, look } = accounts(owner, 'ask', customer, mapped(customer));
-      look();
-      at.customer = withName('Mira');
-      expect(look()).toEqual({ ...QUIET, toHubspot: { lastname: '' } });
+      for (const policy of POLICIES) {
+        const { at, look } = accounts(owner, policy, customer, mapped(customer));
+        look();
+        at.customer = withName('Mira');
+        expect(look()).toEqual({ ...QUIET, toHubspot: { lastname: '' } });
+        expect(look()).toEqual(QUIET);
+      }
+    }
+  });
+
+  it("with nothing remembered, 'Van Oost' beside 'Mira' in HubSpot stays when Stripe has only 'Mira', and nobody is asked", () => {
+    for (const owner of OWNERS) {
+      for (const policy of POLICIES) {
+        const { at, look } = accounts(owner, policy, withName('Mira'), named('Mira', 'Van Oost'));
+        expect(look()).toEqual(owner === 'stripe' ? QUIET : { ...QUIET, toStripe: { name: 'Mira Van Oost' } });
+        expect(look()).toEqual(QUIET);
+        expect(at.contact).toEqual(named('Mira', 'Van Oost'));
+      }
+    }
+  });
+
+  it("'Mira' changed to 'Ada' in Stripe leaves 'Van Oost', which Stripe never had, in HubSpot", () => {
+    const base = { stripe: { ...mapped(customer), lastname: '' }, hubspot: mapped(customer) };
+    for (const policy of POLICIES) {
+      const after = (owner: Owner) => {
+        const { at, look } = accounts(owner, policy, withName('Ada'), named('Mira', 'Van Oost'), base);
+        const wrote = look();
+        expect(look()).toEqual(QUIET);
+        return { ...wrote, name: at.customer.name, first: at.contact.firstname, last: at.contact.lastname };
+      };
+      expect(after('stripe')).toEqual({ ...QUIET, toHubspot: { firstname: 'Ada' }, name: 'Ada', first: 'Ada', last: 'Van Oost' });
+      expect(after('both')).toEqual({
+        toStripe: { name: 'Ada Van Oost' }, toHubspot: { firstname: 'Ada' }, ask: [], name: 'Ada Van Oost', first: 'Ada', last: 'Van Oost',
+      });
+      expect(after('hubspot')).toEqual({ ...QUIET, toStripe: { name: 'Mira Van Oost' }, name: 'Mira Van Oost', first: 'Mira', last: 'Van Oost' });
+    }
+  });
+
+  it("two different first names beside a last name that Stripe never had follow the policy, and the last name stays", () => {
+    const base = { stripe: { ...mapped(customer), lastname: '' }, hubspot: mapped(customer) };
+    for (const before of [null, base]) {
+      const r = (policy: Policy) => {
+        const { remember: _remember, ...rest } = reconcile(mapping, every('both'), policy, before, withName('Ada'), named('Eva', 'Van Oost'));
+        return rest;
+      };
+      expect(r('stripe_wins')).toEqual({ ...QUIET, toStripe: { name: 'Ada Van Oost' }, toHubspot: { firstname: 'Ada' } });
+      expect(r('hubspot_wins')).toEqual({ ...QUIET, toStripe: { name: 'Eva Van Oost' } });
+      expect(r('ask')).toEqual({ ...QUIET, ask: [{ field: 'name', stripe: 'Ada', hubspot: 'Eva Van Oost' }] });
+    }
+  });
+
+  it("with nothing remembered, 'Mira' in Stripe fills an empty first name beside 'Van Oost', without doubling a word", () => {
+    for (const policy of POLICIES) {
+      const r = (first: string | null, last: string) => reconcile(mapping, every('both'), policy, null, withName('Mira'), named(first, last));
+      expect(r(null, 'Van Oost')).toMatchObject({ toStripe: { name: 'Mira Van Oost' }, toHubspot: { firstname: 'Mira' }, ask: [] });
+      expect(r('', 'Mira Van Oost')).toMatchObject({ toStripe: { name: 'Mira Van Oost' }, toHubspot: {}, ask: [] });
+    }
+    // Stripe's one word is HubSpot's last name already: nothing is left to send there.
+    const r = reconcile(mapping, every('both'), 'stripe_wins', null, withName('Quill'), named('Eva', 'Quill'));
+    expect([r.toStripe, r.toHubspot]).toEqual([{}, { firstname: '' }]);
+  });
+
+  it("a name of one word that HubSpot keeps as the last name is Stripe's too, so a new name in Stripe replaces it", () => {
+    for (const owner of ['stripe', 'both'] as const) {
+      const { at, look } = accounts(owner, 'ask', withName('Quill'), named('', 'Quill'));
+      expect(look()).toEqual(QUIET);
+      at.customer = withName('Quills');
+      expect(look()).toEqual({ ...QUIET, toHubspot: { firstname: 'Quills', lastname: '' } });
       expect(look()).toEqual(QUIET);
     }
   });
@@ -450,6 +514,62 @@ describe('reconcile: the country', () => {
     const doc = contactDoc([{ from: 'address.country', to: 'land' }]);
     expect(reconcile(doc, { land: 'hubspot' }, 'ask', null, customer, { land: 'be' }).toStripe).toEqual({ address: { country: 'BE' } });
     expect(reconcile(doc, { land: 'hubspot' }, 'ask', null, customer, { land: 'Belgium' }).ask).toEqual([{ field: 'land', stripe: 'DK', hubspot: 'Belgium' }]);
+  });
+});
+
+describe('reconcile: a value too long for Stripe', () => {
+  // Stripe's limits: a name 256 characters, an email 512, a phone 20.
+  const email = (length: number) => 'a'.repeat(length - '@example.test'.length) + '@example.test';
+  const CASES: [field: string, limit: number, inHubspot: (length: number) => Contact, written: (length: number) => StripeCustomerChange][] = [
+    ['name', 256, (n) => ({ firstname: 'Ada', lastname: 'x'.repeat(n - 4) }), (n) => ({ name: `Ada ${'x'.repeat(n - 4)}` })],
+    ['email', 512, (n) => ({ email: email(n) }), (n) => ({ email: email(n) })],
+    ['phone', 20, (n) => ({ phone: '1'.repeat(n) }), (n) => ({ phone: '1'.repeat(n) })],
+  ];
+  const before = { stripe: mapped(customer), hubspot: mapped(customer) };
+  const MAY = [['hubspot', 'ask'], ['both', 'ask'], ['both', 'hubspot_wins'], ['both', 'stripe_wins']] as const;
+
+  it.each(CASES)('a %s over %i characters is written to neither side and waits for a person, while the other changes go', (field, limit, inHubspot, written) => {
+    for (const [owner, policy] of MAY) {
+      const { at, look } = accounts(owner, policy, customer, { ...mapped(customer), ...inHubspot(limit + 1), city: 'Skagen' }, before);
+      const hubspot = Object.values(written(limit + 1))[0] as string;
+      expect(hubspot).toHaveLength(limit + 1);
+      const ask = [{ field, stripe: customer[field as 'name'], hubspot }];
+      expect(look()).toEqual({ toStripe: { address: { city: 'Skagen' } }, toHubspot: {}, ask });
+      expect(look()).toEqual({ ...QUIET, ask }); // it goes on waiting
+      at.contact = { ...at.contact, ...inHubspot(limit) };
+      expect(look()).toEqual({ ...QUIET, toStripe: written(limit) });
+      expect(look()).toEqual(QUIET);
+    }
+  });
+
+  it.each(CASES)('a %s of exactly %i characters goes through', (_field, limit, inHubspot, written) => {
+    for (const [owner, policy] of MAY) {
+      const r = reconcile(mapping, every(owner), policy, before, customer, { ...mapped(customer), ...inHubspot(limit) });
+      expect([r.toStripe, r.toHubspot, r.ask]).toEqual([written(limit), {}, []]);
+    }
+  });
+
+  it("Stripe's new first name and HubSpot's last name are measured as one too, and neither side is written", () => {
+    const at = (last: string) => {
+      const all = { ...mapped(customer), lastname: last };
+      const r = reconcile(mapping, every('both'), 'stripe_wins', { stripe: { ...all, lastname: '' }, hubspot: all }, { ...customer, name: 'Beatrice' }, all);
+      return [r.toStripe, r.toHubspot, r.ask];
+    };
+    const fits = 'x'.repeat(256 - 'Beatrice '.length);
+    expect(at(fits)).toEqual([{ name: `Beatrice ${fits}` }, { firstname: 'Beatrice' }, []]);
+    expect(at(`${fits}x`)).toEqual([{}, {}, [{ field: 'name', stripe: 'Beatrice', hubspot: `Mira ${fits}x` }]]);
+  });
+
+  it('holds nothing back that does not go to Stripe', () => {
+    const long = { firstname: 'Ada', lastname: 'x'.repeat(300), email: email(600), phone: '1'.repeat(30) };
+    const r = reconcile(mapping, every('stripe'), 'ask', before, customer, { ...mapped(customer), ...long });
+    expect([r.toStripe, r.ask]).toEqual([{}, []]);
+    expect(r.toHubspot).toEqual({ firstname: 'Mira', lastname: 'Van Oost', email: customer.email, phone: customer.phone });
+  });
+
+  it('an emoji is one character', () => {
+    const r = reconcile(mapping, every('hubspot'), 'ask', before, customer, { ...mapped(customer), firstname: '\u{1f600}'.repeat(256), lastname: '' });
+    expect([r.toStripe, r.ask]).toEqual([{ name: '\u{1f600}'.repeat(256) }, []]);
   });
 });
 
@@ -611,7 +731,8 @@ describe('reconcile: doing what it says and asking again', () => {
     { from: 'name', to: 'nickname', transform: 'first_name' },
     ...mapping.fields,
   ], { lifecyclestage: 'customer' });
-  const word = fc.constantFrom('Mary', 'mary', 'Ann', 'Smith', 'Van', 'O\ud83d');
+  // The long word fits in a name for Stripe once, not twice.
+  const word = fc.oneof({ weight: 12, arbitrary: fc.constantFrom('Mary', 'mary', 'Ann', 'Smith', 'Van', 'O\ud83d') }, fc.constant('x'.repeat(130)));
   const words = (min: number, max: number) => fc.array(word, { minLength: min, maxLength: max }).map((w) => w.join(' '));
   const none = fc.constantFrom('', null, undefined); // empty, empty, and not read
   const some = (...values: string[]) => fc.oneof({ weight: 3, arbitrary: fc.constantFrom(...values) }, none);
@@ -623,7 +744,7 @@ describe('reconcile: doing what it says and asking again', () => {
     fc.tuple(fc.oneof(words(1, 2), none), fc.oneof(words(1, 2), none)),
   );
   const contact = fc.record({
-    halves, email: some('a@x.test', 'A@x.test', 'b@x.test'), phone: some('1', '2'), mobilephone: some('1', '2'), nickname: some('Mary'),
+    halves, email: some('a@x.test', 'A@x.test', 'b@x.test', `${'a'.repeat(505)}@x.test`), phone: some('1', '2', '1'.repeat(20), '1'.repeat(21)), mobilephone: some('1', '2'), nickname: some('Mary'),
     city: some('Ghent', 'Oslo'), country: some('BE', 'be', 'NO', 'Belgium'), stripe_customer_id: some('cus_1', 'cus_2'), lifecyclestage: some('lead'),
   }).map(({ halves: [firstname, lastname], ...rest }) => present({ ...rest, firstname, lastname }));
   const stripe = fc.record({
@@ -640,39 +761,77 @@ describe('reconcile: doing what it says and asking again', () => {
     .map(({ name, ...rest }) => ({ ...rest, firstname: name, lastname: name }));
   const nameOf = (c: Contact) => [c.firstname, c.lastname].filter(Boolean).join(' ').toWellFormed();
 
+  const wordsOf = (name: string) => name.toWellFormed().toLowerCase().split(' ').filter(Boolean);
+  const count = (words: string[], word: string) => words.filter((w) => w === word).length;
+
   it('gives nothing to write over 10,000 random contacts, and no word of a name is doubled or lost', async () => {
-    let wrote = 0;
-    let kept = 0;
-    await fc.assert(
-      fc.property(settings, fc.constantFrom<Policy>(...POLICIES), remembered, fc.boolean(), stripe, contact, (set, policy, random, unchanged, c, h) => {
+    const seen = { wrote: 0, nothingRemembered: 0, renamed: 0, tooLong: 0 };
+    const cases = fc.tuple(stripe, contact, remembered, fc.constantFrom('random', 'same name in Stripe', 'same contact', 'same first name'), fc.boolean())
+      .map(([c, h, random, kind, oneWord]): [StripeCustomer, Contact, Remembered | null] => {
+        if (oneWord && c.name) c = { ...c, name: c.name.split(' ')[0]! };
+        if (kind === 'same first name') return [c, 'firstname' in h && c.name ? { ...h, firstname: c.name.split(' ')[0]! } : h, null];
+        if (!random || kind === 'random') return [c, h, random];
+        if (kind === 'same contact') return [c, h, { stripe: random.stripe, hubspot: { ...random.hubspot, ...text(h) } }];
         const { firstname, lastname } = mapped(c);
-        const base = random && unchanged && 'name' in c ? { ...random, stripe: { ...random.stripe, firstname: firstname!, lastname: lastname! } } : random;
+        return [c, h, 'name' in c ? { ...random, stripe: { ...random.stripe, firstname: firstname!, lastname: lastname! } } : random];
+      });
+    await fc.assert(
+      fc.property(settings, fc.constantFrom<Policy>(...POLICIES), cases, (set, policy, [c, h, base]) => {
         const first = reconcile(doc, set, policy, base, c, h);
         const c2 = changed(c, first.toStripe);
         const h2 = { ...h, ...first.toHubspot };
         const again = reconcile(doc, set, policy, first.remember, c2, h2);
         expect(again).toEqual({ ...QUIET, remember: first.remember, ask: first.ask });
 
-        // A name that is written is the whole name of the other side, word for word.
-        if (first.toStripe.name !== undefined) expect(first.toStripe.name).toBe(nameOf(h));
-        // Only a last name beside a name of one word, which Stripe had at the last sync too, stays in HubSpot.
-        const both = (o: Contact) => 'firstname' in o && 'lastname' in o;
-        const stays = c.name && !c.name.includes(' ') && base && nameOf(base.stripe) === c.name.toWellFormed() && both(base.stripe) && both(base.hubspot) && both(h) && h.lastname;
+        const both = (o: Contact | undefined): o is Contact => !!o && 'firstname' in o && 'lastname' in o;
+        const known = both(base?.stripe) && both(base?.hubspot);
+        const asked = first.ask.some(({ field }) => field === 'name');
+        // A last name in HubSpot that Stripe has not now and had not before, not even as its whole name.
+        const had = known && (base!.stripe.lastname || nameOf(base!.stripe) === nameOf(h));
+        const stays = 'name' in c && !c.name?.includes(' ') && both(h) && h.lastname && !had;
         if (stays) {
-          kept++;
           expect(h2.lastname).toBe(h.lastname);
-          if (set.firstname === 'stripe') expect(nameOf(h2).toLowerCase().split(' ')).toContain(c.name!.toWellFormed().toLowerCase());
-          if ('firstname' in first.toHubspot) expect([nameOf({ firstname: c.name!, lastname: h.lastname! }), nameOf({ lastname: h.lastname! })]).toContain(nameOf(h2));
-        } else if ('firstname' in first.toHubspot || 'lastname' in first.toHubspot) expect(nameOf(h2)).toBe((c.name ?? '').toWellFormed());
+          if (set.firstname !== 'stripe' && !asked) expect(` ${c2.name?.toWellFormed()}`.endsWith(` ${h.lastname!.toWellFormed()}`)).toBe(true);
+          if (!known && c.name && c.name === h.firstname) {
+            seen.nothingRemembered++;
+            expect([first.toHubspot.firstname, asked && nameOf(h).length <= 256]).toEqual([undefined, false]);
+          }
+          if (known && c.name && base!.stripe.firstname && nameOf(base!.stripe) !== nameOf({ firstname: c.name }) && ['firstname', 'lastname'].every((k) => base!.hubspot[k] === h[k])) {
+            seen.renamed++;
+            if (set.firstname === 'hubspot') expect(c2.name?.toWellFormed() === nameOf(h) || asked).toBe(true);
+            else if (!asked) expect(wordsOf(nameOf(h2))).toContain(wordsOf(c.name)[0]);
+            if (asked) expect(nameOf(h).length + c.name.length).toBeGreaterThan(256);
+          }
+        } else {
+          // Any other name that is written is the whole name of the other side, word for word.
+          if (first.toStripe.name !== undefined) expect(first.toStripe.name).toBe(nameOf(h));
+          if ('firstname' in first.toHubspot || 'lastname' in first.toHubspot) expect(nameOf(h2)).toBe((c.name ?? '').toWellFormed());
+        }
+        // No side ends with a word more often than one of them had it.
+        if (both(h) && 'name' in c) {
+          const [inStripe, inHubspot] = [wordsOf(c.name ?? ''), wordsOf(nameOf(h))];
+          for (const end of [wordsOf(c2.name ?? ''), wordsOf(nameOf(h2))]) {
+            for (const w of end) if (count(end, w) > Math.max(count(inStripe, w), count(inHubspot, w))) expect.fail(`"${w}" is doubled`);
+          }
+        }
+
+        // Nothing too long is sent, and what waits for that is written to neither side.
+        const { name, email, phone } = first.toStripe;
+        expect([[name, 256], [email, 512], [phone, 20]].filter(([v, limit]) => v && [...v as string].length > (limit as number))).toEqual([]);
+        for (const { field, hubspot } of first.ask) {
+          expect(first.toStripe).not.toHaveProperty(field);
+          for (const f of field === 'name' ? ['firstname', 'lastname'] : [field]) expect(first.toHubspot).not.toHaveProperty(f);
+          if (hubspot.length > (({ name: 256, email: 512, phone: 20 } as Record<string, number>)[field] ?? Infinity)) seen.tooLong++;
+        }
         // What was not read is not written.
         if (Object.keys(first.toHubspot).some((field) => !(field in h))) expect.fail('a field that was not read is written');
         if (!('firstname' in h && 'lastname' in h) || !('name' in c)) expect(first.toStripe.name).toBeUndefined();
         if (!['BE', 'NO', ''].includes(first.toStripe.address?.country ?? '')) expect.fail('not a country code');
-        if (Object.keys(first.toStripe).length && Object.keys(first.toHubspot).length) wrote++;
+        if (Object.keys(first.toStripe).length && Object.keys(first.toHubspot).length) seen.wrote++;
       }),
       { numRuns: 10_000 },
     );
-    expect(wrote).toBeGreaterThan(1_000); // the cases are not empty ones
-    expect(kept).toBeGreaterThan(100);
+    expect(seen.wrote).toBeGreaterThan(1_000); // the cases are not empty ones
+    expect(Math.min(seen.nothingRemembered, seen.renamed, seen.tooLong), JSON.stringify(seen)).toBeGreaterThanOrEqual(100);
   }, 60_000);
 });
