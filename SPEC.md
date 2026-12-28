@@ -84,7 +84,8 @@ expired", whether it failed or read a customer with no rows left. When a server 
   stored and jobs queued meanwhile.
 - **Failure:** backoff with jitter, capped; after the last attempt the job is `dead` with its last error.
 - **Given up:** the next tick turns a dead job into a `GAVE_UP` incident that names the record and the last error in
-  plain words; whose side it is on follows from that error. A record has at most one open: another give-up updates it.
+  plain words; whose side it is on follows from that error. A refusal with a status that has no class of its own (402, 423) is
+  told with its number. A record has at most one open: another give-up updates it.
   It closes when a later job for that record goes through, replayed or not, and never just because the queue is quiet.
 - **Lease:** a `running` job whose `locked_at` is older than the lease goes back to `ready`, put there by a worker that
   serves its customer. Handlers are therefore idempotent.
@@ -386,13 +387,32 @@ settle, every record must match, and the product must have named the right cause
 another cause. `--world <seed>`
 plays one world again. `npm run score:nightly` injects 500 and records the run in `score/history`.
 
-What it does not cover: trouble at Stripe itself, two faults at once on one customer (the stories do), values cleared in Stripe, and an email changed
-to one that another contact already has. Several customers side by side are covered by `tests/scenarios/two-visitors.test.ts`.
+What it does not cover: trouble at Stripe itself, two faults at once on one customer (the pairs and the stories do), values
+cleared in Stripe, and an email changed to one that another contact already has. Several customers side by side are covered by
+`tests/scenarios/two-visitors.test.ts`.
 
 A stopped worker (`worker_crash`) stops during the next job it gets. In the score and the stories that is before any one of
 the job's provider calls or database transactions, chosen from the seed; in the demo it is before the first of them. Nothing
 it would have done after that happens. Where it stops, the job stays `running` until its lease ends, except for a probe that
 was already let go of. `createWorld({ stopHere })` picks the point.
+
+## Two faults at once
+
+`npm run score -- --pairs 200 --seed 7` plays pairs: two different faults on a new customer, the second switched on while the
+first is on, put right in either order, with work in between. It prints how often each cause was named. A pair passes when
+both causes are named with the right side and provider, no incident has another cause and every record matches.
+
+A fault that was put right before it touched anything cannot be named: with every call to HubSpot refused, nobody meets the
+field that is missing behind it. Nor can two that look like something else: an outage in which fewer than three calls failed,
+and lost answers followed by an outage without any answer in between, which is how an outage can begin. Such a pair passes and
+is listed with the reason, after a check of the calls, webhooks and jobs that Slipway stored. Any other fault that was not
+named fails the pair, and the command exits 1.
+`--pair <seed>` plays one pair again.
+
+How the diagnosis tells lost answers from an outage: an answer that is no server error, "not found" and a refused login
+included, shows that HubSpot is up, so timeouts beside one are `AMBIGUOUS_TIMEOUT`. With nothing but timeouts it waits a minute
+for such an answer. When a worker stopped while it held the test call, nobody asked HubSpot: the minute starts again once that call
+is taken back, so an outage that shows as nothing but timeouts is then named a good minute later.
 
 ## Random stories
 

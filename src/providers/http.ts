@@ -68,7 +68,10 @@ function toError(provider: Provider, res: HttpResponse, secret: string): Provide
   if (retryAfter && Number.isFinite(Number(retryAfter))) retryAfterMs = Math.max(1, Number(retryAfter)) * 1000;
   else if (res.status === 429) retryAfterMs = interval > 0 ? interval : 10_000;
 
-  return new ProviderError({ provider, status: res.status, errorClass: classify(res.status), code, retryAfterMs, detail });
+  const errorClass = classify(res.status);
+  // Without a class only the number says what it was. An answer that could not be read has none in its message.
+  const message = errorClass === 'unknown' ? `${provider} unknown ${res.status}${code ? ` ${code}` : ''}` : undefined;
+  return new ProviderError({ provider, status: res.status, errorClass, code, retryAfterMs, detail, message });
 }
 
 /**
@@ -121,14 +124,18 @@ export async function call<T>(
       // Decided here, before the Attempt is written, so the record says failure. The credential stays out of detail.
       if (o.rejects?.(data)) {
         const detail = data === undefined ? undefined : JSON.parse(secret ? res.body.replaceAll(secret, '[redacted]') : res.body);
-        err = new ProviderError({ provider: api.provider, status, errorClass: 'unknown', detail });
+        err = new ProviderError({ provider: api.provider, status, errorClass: 'unknown', detail, message: status === 207 ? `${api.provider} unknown 207` : undefined });
       }
     } else err = toError(api.provider, res, secret);
   } catch (e) {
     // No response (status null), or a 2xx whose body is not JSON (status set, class unknown).
-    err = new ProviderError({ provider: api.provider, status, errorClass: e instanceof TransportError ? e.kind : 'unknown' });
+    const unsent = status === null && !(e instanceof TransportError);
+    err = new ProviderError({
+      provider: api.provider, status, errorClass: e instanceof TransportError ? e.kind : 'unknown',
+      message: unsent ? `the call to ${api.provider === 'stripe' ? 'Stripe' : 'HubSpot'} was never sent` : undefined,
+    });
     // Not the second one's: the message of JSON.parse quotes the body, which may echo the credential.
-    if (status === null && !(e instanceof TransportError)) err.cause = e;
+    if (unsent) err.cause = e;
   }
   await api.onAttempt({
     provider: api.provider,
