@@ -77,11 +77,12 @@ export function startDemo() {
     await first.close();
   }, 240_000);
 
-  // Last in, first out, and every one runs even if an earlier one throws.
+  // All at once, so none waits for another or is skipped when one throws. As long as the start may take: a browser that is
+  // told to close is gone in 2 seconds, but in 20 to 60 on a full processor.
   afterAll(async () => {
     over = true;
-    for (const undo of cleanups.reverse()) await Promise.resolve(undo()).catch(() => {});
-  });
+    await Promise.allSettled(cleanups.map(async (undo) => undo()));
+  }, 240_000);
 
   beforeEach(() => onTestFailed(() => console.error('errors in the server log:', said.split('\n').filter((line) => line.includes('"level":50')))));
 
