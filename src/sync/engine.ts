@@ -145,13 +145,14 @@ export async function provisionTenant(
 
 /**
  * Nothing but timeouts from HubSpot can be an outage or answers lost on the way back. The next answer
- * tells which, so diagnosis waits for one, but not for ever. Stripe is only read from: nothing to wait for.
+ * tells which, so diagnosis waits for one, but not for ever. While a stopped worker holds the test call nobody asks:
+ * that silence is ours, and the minute starts again after it (`held`). Stripe is only read from: nothing to wait for.
  */
-function undecided(attempts: Attempt[], provider: Provider, now: Date): boolean {
+function undecided(attempts: Attempt[], provider: Provider, now: Date, held: boolean): boolean {
   if (provider === 'stripe') return false;
   const mine = attempts.filter((a) => a.provider === provider);
   return mine.length > 0 && mine.every((a) => a.errorClass === 'timeout')
-    && mine.every((a) => now.getTime() - a.at.getTime() < TIMEOUT_VERDICT_MS);
+    && (held || mine.every((a) => now.getTime() - a.at.getTime() < TIMEOUT_VERDICT_MS));
 }
 
 /** SQL for an incident's records plus these, each once. */
@@ -751,8 +752,12 @@ export function createSyncEngine(deps: EngineDeps, tenants: TenantId[]): SyncEng
           ? await tx<{ id: string; tenant_id: string; object_key: string }[]>`select id, tenant_id, object_key from jobs where id = any(${reaped}::uuid[])`
           : [];
         const served = await tx<{ id: string }[]>`select id from tenants where id = any(${tenants}::uuid[])`;
-        const paused = await tx<{ tenant_id: string; provider: Provider }[]>`
-          select tenant_id, provider from connections where tenant_id = any(${tenants}::uuid[]) and status = 'paused_outage'`;
+        // `held`: a worker has the test call, or it was taken back from a stopped one (which sets run_at) less than a minute ago.
+        const paused = await tx<{ tenant_id: string; provider: Provider; held: boolean }[]>`
+          select c.tenant_id, c.provider, exists (select 1 from jobs j where j.tenant_id = c.tenant_id and j.kind = 'probe'
+            and j.object_key = c.provider and (j.state = 'running'
+              or (j.last_error is not null and j.run_at > ${new Date(now.getTime() - TIMEOUT_VERDICT_MS)}))) as held
+          from connections c where c.tenant_id = any(${tenants}::uuid[]) and c.status = 'paused_outage'`;
         // A connection paused for an outage always has a test call coming; one that lost its call gets a new one.
         for (const c of paused) await probe(tx, c.tenant_id, c.provider, now);
         for (const { id } of served) {
@@ -763,7 +768,8 @@ export function createSyncEngine(deps: EngineDeps, tenants: TenantId[]): SyncEng
               a.provider = 'stripe' and a.error_class <> 'auth' and a.at >= (
                 select ${refusedAt(tx)} from connections c where c.tenant_id = ${id} and c.provider = 'stripe') as moot
             from attempts a left join jobs j on j.id = a.job_id where a.tenant_id = ${id} and not a.diagnosed`;
-          const attempts = unread.filter((a) => !undecided(unread, a.provider, now));
+          const held = (p: Provider) => paused.some((c) => c.tenant_id === id && c.provider === p && c.held);
+          const attempts = unread.filter((a) => !undecided(unread, a.provider, now, held(a.provider)));
           await tx`update attempts set diagnosed = true where id = any(${attempts.map((a) => a.id)}::bigint[])`;
           await tx`
             delete from inbox_events where tenant_id = ${id} and disposition = 'rejected'

@@ -4,7 +4,7 @@ import { createManualClock } from '../../src/lab/clock.ts';
 import { checkWorld } from '../../src/lab/oracle.ts';
 import { createWorld } from '../../src/lab/world.ts';
 import { enqueue } from '../../src/queue/jobs.ts';
-import { SWEEP_GRACE_MS } from '../../src/sync/engine.ts';
+import { LEASE_MS, PROBE_EVERY_MS, SWEEP_GRACE_MS } from '../../src/sync/engine.ts';
 import { createTestDb } from '../helpers/db.ts';
 import type { TestDb } from '../helpers/db.ts';
 
@@ -90,6 +90,35 @@ it('timeouts alone are not judged until the next answer, or for a minute', async
   for (let i = 0; i < 3; i++) await attempt('timeout');
   clock.advance(60_000);
   expect(await causes()).toEqual(['AMBIGUOUS_TIMEOUT', 'PROVIDER_OUTAGE']);
+}, 60_000);
+
+it('timeouts are not judged while a stopped worker holds the test call, and an outage is still named after it', async () => {
+  const clock = createManualClock();
+  const w = await createWorld({ sql: db.sql, clock, seed: 13 });
+  await w.engine.tick(); // reads the calls that set the tenant up
+  const lost = () => db.admin`
+    insert into attempts (tenant_id, provider, route, status, error_class, latency_ms, at)
+    values (${w.tenantId}, 'hubspot', 'POST /x', null, 'timeout', 1, ${clock.now()})`;
+  const causes = async () => {
+    await w.engine.tick();
+    return (await db.admin`select cause from incidents order by cause`).map((r) => r.cause);
+  };
+  for (let i = 0; i < 3; i++) await lost();
+  await db.admin`update connections set status = 'paused_outage' where provider = 'hubspot'`;
+  expect(await causes()).toEqual([]); // plans the test call
+  clock.advance(PROBE_EVERY_MS);
+  w.faults.inject('worker_crash');
+  await w.step();
+  clock.advance(LEASE_MS);
+  expect(await causes()).toEqual([]); // more than a minute, and nobody asked
+  clock.advance(1);
+  expect(await causes()).toEqual(['WORKER_CRASH']); // taken back, and not run yet
+  await lost(); // the test call runs, and HubSpot does not answer it either
+  await db.admin`update jobs set state = 'done' where kind = 'probe'`;
+  clock.advance(59_000);
+  expect(await causes()).toEqual(['WORKER_CRASH']); // the minute starts when somebody asks again
+  clock.advance(1_000);
+  expect(await causes()).toEqual(['PROVIDER_OUTAGE', 'WORKER_CRASH']);
 }, 60_000);
 
 it('an expired login affects every record that waits for it, and says what was done', async () => {

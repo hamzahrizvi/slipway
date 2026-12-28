@@ -11,7 +11,6 @@ Still to do:
 
 - One customer on real Stripe and HubSpot test accounts, beside the simulated ones.
 - The demo online, on free plans: one Docker web service on Render, Postgres on Neon.
-- Two faults at once are both named.
 
 **Finished when** all ten faults pass on three nights in a row and the demo is online.
 
