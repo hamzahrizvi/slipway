@@ -1,6 +1,6 @@
 // What every browser test file has to itself: the real server on a database of its own, and a real browser. The files run
-// at the same time (vitest.config.ts); the pages they show are built once, before the first of them (pages.ts). Part of
-// `npm test`; alone it is `npm run test:browser`.
+// at the same time (vitest.config.ts) and hold what makes each of them take about as long as the others. The pages they
+// show are built once, before the first of them (pages.ts). Part of `npm test`; alone it is `npm run test:browser`.
 // ponytail: it uses the browser the machine already has (Edge on Windows, Chrome elsewhere, GitHub's runners
 // included), so nothing is downloaded. Pin one with `playwright-core install` if a browser update ever breaks this.
 import { spawn } from 'node:child_process';
@@ -14,9 +14,6 @@ import { createTestDb, type TestDb } from '../helpers/db.ts';
 
 const ROOT = path.resolve(import.meta.dirname, '../..');
 
-/** What every page says while the server cannot be reached. */
-export const AWAY = 'Problem: The demo cannot be reached just now. It may be being updated. Try again in a few minutes.';
-export const PAGE_NAMES = ['Connections', 'Go-live', 'Break it', 'Incidents', 'Score'];
 /** Whether the top and the bottom of an element can be seen: inside the window, and not under or outside anything that scrolls. */
 export const inView = (it: Locator): Promise<boolean> => it.evaluate((e: any) => {
   const box = e.getBoundingClientRect();

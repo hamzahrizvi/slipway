@@ -1,9 +1,34 @@
-// The demo has ended, is waking up, or is away.
+// The demo has ended, is waking up, or is away, or nobody looks at it.
 import { expect, test } from 'vitest';
-import { AWAY, inView, PAGE_NAMES, soon, startDemo } from './start-demo.ts';
+import { inView, soon, startDemo } from './start-demo.ts';
 
 const demo = startDemo();
+const AWAY = 'Problem: The demo cannot be reached just now. It may be being updated. Try again in a few minutes.';
 const ENDED = /^This demo has ended and its customers were deleted\. A new one has started/;
+const PAGE_NAMES = ['Connections', 'Go-live', 'Break it', 'Incidents', 'Score'];
+
+test('a change pressed without a connection says that no answer came, and no page says "Failed to fetch"', { timeout: 60_000 }, async () => {
+  const { context, tab } = await demo.visitor();
+  const { page, button, alerts, goTo } = await tab('break-it');
+  for (const [name, press] of [['Break it', 'Add customer'], ['Connections', 'Reconnect HubSpot'], ['Go-live', 'Run this check'], ['Incidents', null], ['Score', null]] as const) {
+    await goTo(name);
+    if (press) await button(press).waitFor();
+    await context.setOffline(true);
+    if (press) {
+      await button(press).click();
+      await alerts.getByText(/^No answer came .* may not have been made.* before you try again\.$/).waitFor();
+    } else {
+      await goTo('Break it');
+      await goTo(name);
+    }
+    await alerts.getByText(AWAY).waitFor();
+    expect(await page.locator('body').innerText()).not.toContain('Failed to fetch');
+    // Back again: the page shows how things are by itself, on the pages that load only once too.
+    await context.setOffline(false);
+    await alerts.getByText(/^Problem:/).waitFor({ state: 'detached' });
+    expect(await alerts.count()).toBe(press ? 1 : 0);
+  }
+});
 
 test('a demo that has ended: the page says so until the line is closed, and shows the new one', { timeout: 90_000 }, async () => {
   const { context, tab } = await demo.visitor({ width: 390, height: 844 });
@@ -145,4 +170,44 @@ test('an answer that takes long: the page says what it waits for, and after two 
     held.length = 0;
   }
   await page.locator('main').getByText('Passed', { exact: true }).waitFor();
+});
+
+test('a page whose tab is not looked at asks for nothing, and is up to date soon after it is looked at again', { timeout: 120_000 }, async () => {
+  const { context, tab } = await demo.visitor();
+  // A browser without a window has no tab that is not looked at, so the page is told that it is hidden.
+  await context.addInitScript(`
+    window.look = true;
+    Object.defineProperty(Document.prototype, 'hidden', { get: () => !window.look });
+    window.turn = (look) => { window.look = look; document.dispatchEvent(new Event('visibilitychange')); };
+  `);
+  const pages: (Awaited<ReturnType<typeof tab>> & { name: string })[] = [];
+  for (const name of PAGE_NAMES) pages.push({ name, ...await tab(name.toLowerCase().replace(' ', '-')) });
+  const breakIt = pages[2]!;
+  await breakIt.button('Add customer').waitFor();
+  await Promise.all(pages.map((t) => t.page.evaluate('turn(false)')));
+  await breakIt.page.waitForTimeout(1_000); // what was asked before has its answer
+  let asked: string[] = [];
+  context.on('request', (r) => { if (r.url().includes('/api/')) asked.push(r.url()); });
+  await breakIt.page.waitForTimeout(12_000);
+  expect(asked).toEqual([]);
+  await context.request.post(new URL('/api/lab/customers', demo.address).href, { data: { name: 'Meanwhile Example', email: 'meanwhile@example.test' } });
+  await context.request.post(new URL('/api/golive/credentials/check', demo.address).href, { data: {} });
+  await context.request.post(new URL('/api/connections/stripe/reconnect', demo.address).href);
+  await Promise.all(pages.map((t) => t.page.evaluate('turn(true)')));
+  const inTime = { timeout: 2_000 };
+  await Promise.all([
+    breakIt.page.getByRole('row').filter({ hasText: 'Meanwhile Example' }).waitFor(inTime),
+    pages[1]!.page.locator('main').getByText('Passed', { exact: true }).waitFor(inTime),
+    pages[0]!.page.getByText(/^Stripe was reconnected at/).waitFor(inTime),
+    expect.poll(() => ['incidents', 'score/runs'].every((path) => asked.some((url) => url.endsWith(path))), inTime).toBe(true),
+  ]);
+  // One that is opened behind the others loads when it is looked at.
+  await context.addInitScript('window.look = false');
+  await Promise.all(pages.map((t) => t.page.goto('about:blank')));
+  asked = [];
+  const behind = await tab('go-live');
+  await behind.page.waitForTimeout(3_000);
+  expect(asked).toEqual([]);
+  await behind.page.evaluate('turn(true)');
+  await behind.page.locator('main').getByText('Passed', { exact: true }).waitFor(inTime);
 });

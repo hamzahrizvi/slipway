@@ -220,6 +220,13 @@ describe('diagnose', () => {
     expect(finding?.fix).toContain('retry is safe because writes are keyed on the Stripe id');
   });
 
+  it('names the button that puts it right, and for a refused Stripe key, which no button renews, asks for a new one', () => {
+    const fix = (part: Partial<Evidence>) => diagnose(evidence(part))[0]!.fix;
+    expect(fix({ webhookRejections: [badSignature()] })).toContain('Press Reconnect Stripe on the Connections page');
+    expect(fix({ attempts: [attempt('auth')] })).toContain('Press Reconnect HubSpot on the Connections page');
+    expect(fix({ attempts: [attempt('auth', null, 'stripe')] })).toMatch(/^Slipway needs a new Stripe key\b(?!.*[Rr]econnect)/);
+  });
+
   it('gives one finding per cause and provider however much evidence there is', () => {
     const many = Array.from({ length: 20 }, () => attempt('rate_limit'));
     const findings = diagnose(evidence({ attempts: [...many, attempt('rate_limit', null, 'stripe')] }));

@@ -1,99 +1,8 @@
-// What the pages answer to something that was pressed, a refusal above all.
-import { expect, onTestFailed, test } from 'vitest';
-import { startDemo } from './start-demo.ts';
+// What the pages answer to something that was pressed: a refusal, a reconnect, a fault, an incident.
+import { expect, test } from 'vitest';
+import { inView, LONG, SIDEWAYS, soon, startDemo } from './start-demo.ts';
 
 const demo = startDemo();
-
-// A refused change says why, and the message stays until the next change works or it is closed. The refusals on the
-// pages other than Break it are made by the browser's own routing, because a fresh sandbox cannot be made to refuse them.
-test('a refused change keeps its message, and a page that cannot load shows its message only until it can', { timeout: 60_000 }, async () => {
-  const page = await demo.browser.newPage({ viewport: { width: 390, height: 844 } });
-  page.setDefaultTimeout(15_000);
-  page.on('console', (m) => m.type() === 'error' && console.error('console:', m.text()));
-  page.on('pageerror', (e) => console.error('pageerror:', e.message));
-  onTestFailed(async () => console.error('the page when it stopped:', page.url(), await page.locator('body').innerText().catch(String)));
-  const alerts = page.getByRole('alert');
-  const refuse = (url: string, status = 409) => page.route(url, (r) => r.request().method() === 'GET' ? r.fallback() : r.fulfill({ status, json: { error: 'Refused for the test.' } }));
-  const open = (name: string) => page.getByRole('navigation').getByRole('link', { name, exact: true }).click();
-  const incident = { id: 'inc_0001', cause: 'AUTH_EXPIRED', side: 'customer_config', provider: 'hubspot', state: 'open', detectedAt: new Date().toISOString(), resolvedAt: null, summary: 'Test incident.', fix: 'None.', affected: ['cus_1'], about: {}, actions: [] };
-  const gate = (id: string, status: string) => ({ id, status, evidence: 'Test.', details: [], checkedAt: null });
-  const ids = ['credentials', 'permissions', 'required_fields', 'mapping', 'dry_run', 'test_run', 'sign_off', 'live'];
-  // Both refused changes and fetches that fail are made to wait longer than the slowest page reloads (2 seconds).
-  const quiet = () => page.waitForTimeout(4_500);
-
-  // 1. Break it: the message names the largest amount, and it and the typed amount are still there ten seconds later.
-  await page.goto(`${demo.address}#/break-it`);
-  const amount = page.getByLabel('Amount in EUR');
-  await amount.fill('1234567890');
-  // A screen reader is told when the message is added to the page: that must happen once, not at every reload.
-  await page.evaluate(`
-    window.told = 0;
-    new MutationObserver((list) => list.forEach((m) => m.addedNodes.forEach((n) => {
-      if (n instanceof Element && (n.matches('[role=alert]') || n.querySelector('[role=alert]'))) window.told++;
-    }))).observe(document.body, { childList: true, subtree: true });
-  `);
-  // The button at the top edge of the screen, so the message above the forms is out of sight until it is brought in.
-  const take = page.getByRole('button', { name: 'Take payment', exact: true });
-  await take.evaluate((b) => b.scrollIntoView({ block: 'start' }));
-  await take.click();
-  await alerts.getByText('1000000.00 EUR').waitFor();
-  // 4. On the screen without scrolling by hand.
-  const box = (await alerts.first().boundingBox())!;
-  expect(box.y).toBeGreaterThanOrEqual(0);
-  expect(box.y + box.height).toBeLessThanOrEqual(844);
-  await page.waitForTimeout(10_000);
-  await alerts.getByText('1000000.00 EUR').waitFor();
-  expect(await amount.inputValue()).toBe('1234567890');
-  expect(await page.evaluate('window.told')).toBe(1);
-  // 2. It goes when the next change works...
-  await amount.fill('49');
-  await page.getByRole('button', { name: 'Take payment', exact: true }).click();
-  await alerts.first().waitFor({ state: 'detached' });
-  // ... and when it is closed.
-  await amount.fill('1234567890');
-  await page.getByRole('button', { name: 'Take payment', exact: true }).click();
-  await alerts.getByText('1000000.00 EUR').waitFor();
-  await page.getByRole('button', { name: 'Close the message' }).click();
-  await alerts.first().waitFor({ state: 'detached' });
-
-  // 2. The same on the other pages.
-  await page.route('**/api/incidents', (r) => r.fulfill({ json: [incident] }));
-  await page.route('**/api/golive', (r) => r.fulfill({ json: ids.map((id, i) => gate(id, i < 6 ? 'passed' : 'waiting')) }));
-  await refuse('**/api/connections/*/reconnect');
-  await refuse('**/api/golive/*/check');
-  await refuse('**/api/incidents/*/replay');
-  for (const [name, button] of [['Connections', 'Reconnect HubSpot'], ['Incidents', 'Replay affected records']] as const) {
-    await open(name);
-    await page.getByRole('button', { name: button, exact: true }).click();
-    await alerts.getByText('Refused for the test.').waitFor();
-    await quiet();
-    await alerts.getByText('Refused for the test.').waitFor();
-    await page.getByRole('button', { name: 'Close the message' }).click();
-    await alerts.first().waitFor({ state: 'detached' });
-  }
-  await open('Go-live');
-  await page.getByLabel('Name of the person signing off').fill('Ada Example');
-  await page.getByRole('button', { name: 'Record sign-off', exact: true }).click();
-  await alerts.getByText('Refused for the test.').waitFor();
-  await quiet();
-  await alerts.getByText('Refused for the test.').waitFor();
-  await page.unroute('**/api/golive');
-  await page.route('**/api/golive', (r) => r.fulfill({ json: ids.map((id, i) => gate(id, i < 3 ? 'passed' : 'waiting')) }));
-  await open('Connections');
-  await open('Go-live');
-  await page.getByRole('button', { name: 'Run this check', exact: true }).first().click();
-  await alerts.getByText('Refused for the test.').waitFor();
-  await quiet();
-  await alerts.getByText('Refused for the test.').waitFor();
-
-  // 3. A page that cannot fetch its data says so, and the message goes by itself when the data comes again.
-  await page.unroute('**/api/connections/*/reconnect');
-  await page.route('**/api/connections', (r) => r.fulfill({ status: 500, json: { error: 'The server is not answering.' } }));
-  await open('Connections');
-  await alerts.getByText('The server is not answering.').waitFor();
-  await page.unroute('**/api/connections');
-  await alerts.getByText('The server is not answering.').waitFor({ state: 'detached', timeout: 5_000 });
-});
 
 test('a late answer to an earlier press leaves the refusal of a later one, and a change pressed after it clears it', { timeout: 60_000 }, async () => {
   const { page, button, alerts } = await (await demo.visitor()).tab('break-it');
@@ -209,4 +118,90 @@ test('Reconnect says which account and when, and it stays, before go-live and wh
   await said('HubSpot').getByText(/still not answering/).waitFor();
   expect(await said('HubSpot').innerText()).not.toBe(before[1]);
   expect(await said('Stripe').innerText()).toBe(before[0]);
+});
+
+test('an incident opens where it can be seen, leads back to the list, and stays when a new one arrives', { timeout: 60_000 }, async () => {
+  const { page, button, focused, goTo } = await (await demo.visitor({ width: 390, height: 844 })).tab('break-it');
+  const incident = (n: number) => ({
+    id: `inc_${n}`, cause: 'AUTH_EXPIRED', side: 'customer_config', provider: 'hubspot', state: 'open', detectedAt: new Date().toISOString(), resolvedAt: null,
+    summary: `Summary ${n} ${LONG}`, fix: 'None.', affected: [`cus_${n}`], about: { [`cus_${n}`]: LONG }, actions: [LONG],
+  });
+  let incidents = [8, 7, 6, 5, 4, 3, 2, 1].map(incident);
+  await page.route('**/api/incidents', (r) => r.fulfill({ json: incidents }));
+  const link = (n: number) => page.getByRole('link', { name: new RegExp(`inc_${n}`) });
+  const heading = page.getByRole('article').getByRole('heading', { level: 2 });
+  const state = page.getByRole('article').locator('.mark');
+  const opened = async (n: number) => {
+    await heading.getByText(`Summary ${n} `).waitFor();
+    await expect.poll(async () => [await inView(heading), await inView(state)], soon).toEqual([true, true]);
+    expect(await focused()).toMatch(new RegExp(`^H2 Summary ${n} `));
+  };
+
+  await goTo('Incidents');
+  await link(6).click();
+  await opened(6);
+  expect(await page.evaluate(SIDEWAYS)).toBe(0);
+  await button('Back to the list').click();
+  await expect.poll(() => inView(link(6)), soon).toBe(true);
+  expect(await focused()).toMatch(/^A .*inc_6/);
+  // The same one again, and another with the keyboard alone.
+  await page.keyboard.press('Enter');
+  await opened(6);
+  await button('Back to the list').click();
+  await page.keyboard.press('Tab');
+  await page.keyboard.press('Enter');
+  await opened(5);
+
+  // A new one arrives: the details stay, on the screen too.
+  incidents = [incident(9), ...incidents];
+  await link(9).waitFor();
+  await opened(5);
+  // The same when none was opened, and next to the list on a wide screen.
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await goTo('Break it');
+  await goTo('Incidents');
+  await heading.getByText('Summary 9 ').waitFor();
+  incidents = [incident(10), ...incidents];
+  await link(10).waitFor();
+  await heading.getByText('Summary 9 ').waitFor();
+  await page.locator('#replay-inc_9').waitFor();
+  expect(await page.locator('.list li').count()).toBe(10);
+  await link(7).click();
+  await opened(7);
+  expect((await page.getByRole('article').boundingBox())!.x).toBeGreaterThan((await link(7).boundingBox())!.x + (await link(7).boundingBox())!.width);
+  expect(await button('Back to the list').isVisible()).toBe(false);
+  expect(await page.evaluate(SIDEWAYS)).toBe(0);
+});
+
+test('a fault in the simulated HubSpot: the card says what a check found, and the incident says which fault stays on and where to switch it off', { timeout: 120_000 }, async () => {
+  const early = await (await demo.visitor()).tab('break-it');
+  await early.button('Rate limit: off').click();
+  await early.button('Rate limit: on').waitFor();
+  await early.goTo('Go-live');
+  await early.button('Run this check').click();
+  await early.page.getByText(/HubSpot is turning calls away/).waitFor({ timeout: 30_000 });
+  await early.goTo('Connections');
+  await early.page.getByRole('article').getByText('Too many calls', { exact: true }).waitFor();
+
+  const { page, button, goTo } = await demo.live({ width: 390, height: 844 }, 11, 8);
+  const incident = page.getByRole('article');
+  for (const [fault, title] of [['Field removed', 'A mapped field was removed or changed'], ['HubSpot down', 'Provider outage'], ['Rate limit', 'Rate limit reached']] as const) {
+    await button(`${fault}: off`).click();
+    await button(`${fault}: on`).waitFor();
+    await button('Take payment').click();
+    await goTo('Incidents');
+    await page.getByRole('link', { name: title }).click({ timeout: 30_000 });
+    await incident.locator('dd', { hasText: title }).waitFor();
+    const says = incident.locator('.note');
+    expect(await says.innerText()).toMatch(new RegExp(`^Part of the demo: .* until you switch off "${fault}" on Break it\\.$`));
+    expect(await page.evaluate(SIDEWAYS)).toBe(0);
+    await says.getByRole('link', { name: 'Break it' }).click();
+    await button(`${fault}: on`).click();
+    await button(`${fault}: off`).waitFor();
+    await goTo('Incidents');
+    await incident.waitFor();
+    await expect.poll(() => says.count(), soon).toBe(0);
+    await goTo('Break it');
+    await button('Take payment').waitFor();
+  }
 });

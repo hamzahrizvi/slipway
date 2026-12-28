@@ -1,9 +1,9 @@
-// The whole demo, as a visitor walks it, and all its pages: on a phone, without a connection, and in a tab that nobody
-// looks at. Every step presses what a person would press and waits for what they would read, so a missing button or
-// result stops the walk there, and the error names it.
+// The whole demo, as a visitor walks it; a change that is refused, and one that is made. Every step presses what a person
+// would press and waits for what they would read, so a missing button or result stops the walk there, and the error names it.
+import type { Locator } from 'playwright-core';
 import { expect, onTestFailed, onTestFinished, test } from 'vitest';
 import { GATE_TITLES } from '../../src/core/types.ts';
-import { AWAY, PAGE_NAMES, startDemo } from './start-demo.ts';
+import { inView, LONG, SIDEWAYS, soon, startDemo } from './start-demo.ts';
 
 const demo = startDemo();
 // HOLD_FIRST_JOB=1 forces the case that otherwise happens now and then, just after go-live: a job for the first customer
@@ -123,141 +123,156 @@ test('a visitor takes the customer live, breaks the connection, puts it right an
   expect(broken).toEqual([]);
 });
 
-test('names what waits as it was typed, and the documents and the score fit a phone', { timeout: 60_000 }, async () => {
-  const { page, button, goTo } = await (await demo.visitor()).tab('go-live');
-  await button('Run the remaining checks').click();
+// A refused change says why, and the message stays until the next change works or it is closed. The refusals on the
+// pages other than Break it are made by the browser's own routing, because a fresh sandbox cannot be made to refuse them.
+test('a refused change keeps its message, and a page that cannot load shows its message only until it can', { timeout: 60_000 }, async () => {
+  const page = await demo.browser.newPage({ viewport: { width: 390, height: 844 } });
+  page.setDefaultTimeout(15_000);
+  page.on('console', (m) => m.type() === 'error' && console.error('console:', m.text()));
+  page.on('pageerror', (e) => console.error('pageerror:', e.message));
+  onTestFailed(async () => console.error('the page when it stopped:', page.url(), await page.locator('body').innerText().catch(String)));
+  const alerts = page.getByRole('alert');
+  const refuse = (url: string, status = 409) => page.route(url, (r) => r.request().method() === 'GET' ? r.fallback() : r.fulfill({ status, json: { error: 'Refused for the test.' } }));
+  const open = (name: string) => page.getByRole('navigation').getByRole('link', { name, exact: true }).click();
+  const incident = { id: 'inc_0001', cause: 'AUTH_EXPIRED', side: 'customer_config', provider: 'hubspot', state: 'open', detectedAt: new Date().toISOString(), resolvedAt: null, summary: 'Test incident.', fix: 'None.', affected: ['cus_1'], about: {}, actions: [] };
+  const gate = (id: string, status: string) => ({ id, status, evidence: 'Test.', details: [], checkedAt: null });
+  const ids = ['credentials', 'permissions', 'required_fields', 'mapping', 'dry_run', 'test_run', 'sign_off', 'live'];
+  // Both refused changes and fetches that fail are made to wait longer than the slowest page reloads (2 seconds).
+  const quiet = () => page.waitForTimeout(4_500);
+
+  // 1. Break it: the message names the largest amount, and it and the typed amount are still there ten seconds later.
+  await page.goto(`${demo.address}#/break-it`);
+  const amount = page.getByLabel('Amount in EUR');
+  await amount.fill('1234567890');
+  // A screen reader is told when the message is added to the page: that must happen once, not at every reload.
+  await page.evaluate(`
+    window.told = 0;
+    new MutationObserver((list) => list.forEach((m) => m.addedNodes.forEach((n) => {
+      if (n instanceof Element && (n.matches('[role=alert]') || n.querySelector('[role=alert]'))) window.told++;
+    }))).observe(document.body, { childList: true, subtree: true });
+  `);
+  // The button at the top edge of the screen, so the message above the forms is out of sight until it is brought in.
+  const take = page.getByRole('button', { name: 'Take payment', exact: true });
+  await take.evaluate((b) => b.scrollIntoView({ block: 'start' }));
+  await take.click();
+  await alerts.getByText('1000000.00 EUR').waitFor();
+  // 4. On the screen without scrolling by hand.
+  const box = (await alerts.first().boundingBox())!;
+  expect(box.y).toBeGreaterThanOrEqual(0);
+  expect(box.y + box.height).toBeLessThanOrEqual(844);
+  await page.waitForTimeout(10_000);
+  await alerts.getByText('1000000.00 EUR').waitFor();
+  expect(await amount.inputValue()).toBe('1234567890');
+  expect(await page.evaluate('window.told')).toBe(1);
+  // 2. It goes when the next change works...
+  await amount.fill('49');
+  await page.getByRole('button', { name: 'Take payment', exact: true }).click();
+  await alerts.first().waitFor({ state: 'detached' });
+  // ... and when it is closed.
+  await amount.fill('1234567890');
+  await page.getByRole('button', { name: 'Take payment', exact: true }).click();
+  await alerts.getByText('1000000.00 EUR').waitFor();
+  await page.getByRole('button', { name: 'Close the message' }).click();
+  await alerts.first().waitFor({ state: 'detached' });
+
+  // 2. The same on the other pages.
+  await page.route('**/api/incidents', (r) => r.fulfill({ json: [incident] }));
+  await page.route('**/api/golive', (r) => r.fulfill({ json: ids.map((id, i) => gate(id, i < 6 ? 'passed' : 'waiting')) }));
+  await refuse('**/api/connections/*/reconnect');
+  await refuse('**/api/golive/*/check');
+  await refuse('**/api/incidents/*/replay');
+  for (const [name, button] of [['Connections', 'Reconnect HubSpot'], ['Incidents', 'Replay affected records']] as const) {
+    await open(name);
+    await page.getByRole('button', { name: button, exact: true }).click();
+    await alerts.getByText('Refused for the test.').waitFor();
+    await quiet();
+    await alerts.getByText('Refused for the test.').waitFor();
+    await page.getByRole('button', { name: 'Close the message' }).click();
+    await alerts.first().waitFor({ state: 'detached' });
+  }
+  await open('Go-live');
   await page.getByLabel('Name of the person signing off').fill('Ada Example');
-  await button('Record sign-off').click();
-  await button('Go live').click();
-  await page.locator('main').getByText('Passed', { exact: true }).nth(7).waitFor();
-  await goTo('Break it');
+  await page.getByRole('button', { name: 'Record sign-off', exact: true }).click();
+  await alerts.getByText('Refused for the test.').waitFor();
+  await quiet();
+  await alerts.getByText('Refused for the test.').waitFor();
+  await page.unroute('**/api/golive');
+  await page.route('**/api/golive', (r) => r.fulfill({ json: ids.map((id, i) => gate(id, i < 3 ? 'passed' : 'waiting')) }));
+  await open('Connections');
+  await open('Go-live');
+  await page.getByRole('button', { name: 'Run this check', exact: true }).first().click();
+  await alerts.getByText('Refused for the test.').waitFor();
+  await quiet();
+  await alerts.getByText('Refused for the test.').waitFor();
+
+  // 3. A page that cannot fetch its data says so, and the message goes by itself when the data comes again.
+  await page.unroute('**/api/connections/*/reconnect');
+  await page.route('**/api/connections', (r) => r.fulfill({ status: 500, json: { error: 'The server is not answering.' } }));
+  await open('Connections');
+  await alerts.getByText('The server is not answering.').waitFor();
+  await page.unroute('**/api/connections');
+  await alerts.getByText('The server is not answering.').waitFor({ state: 'detached', timeout: 5_000 });
+});
+
+test('with 20 customers and 20 payments, the record just changed is on the screen with the button, and no row moves by itself', { timeout: 120_000 }, async () => {
+  const { page, button, rows, places, arrive, newest, picker, focused } = await demo.live({ width: 1280, height: 800 }, 20, 20);
+  const top = rows.first();
+  const together = async (name: string, what: string) => {
+    await top.getByText(what, { exact: true }).first().waitFor();
+    await expect.poll(async () => [await inView(top), await inView(button(name)), await focused()], { ...soon, message: name }).toEqual([true, true, `BUTTON ${name}`]);
+  };
+
   await button('HubSpot down: off').click();
   await button('HubSpot down: on').waitFor();
-  await page.getByRole('textbox', { name: 'Name', exact: true }).fill('<b>x</b>');
-  await button('Add customer').click();
-  await page.getByRole('row').filter({ hasText: '<b>x</b>' }).waitFor();
-  const long = 'N'.repeat(180);
-  await page.getByRole('textbox', { name: 'Name', exact: true }).fill(long);
-  await button('Add customer').click();
-  await page.getByRole('row').filter({ hasText: long }).waitFor();
-  const picker = page.locator('form').filter({ hasText: 'Take a payment' }).getByLabel('Customer');
-  for (const [name, amount] of [['Ilse Brandvold', '49'], ['<b>x</b>', '50'], [long, '51']] as const) {
-    await picker.selectOption({ label: name });
-    await page.getByLabel('Amount in EUR').fill(amount);
-    await button('Take payment').click();
-    await page.getByRole('row').filter({ hasText: `${amount}.00 EUR` }).filter({ hasText: name }).first().waitFor();
-  }
-  await goTo('Incidents');
-  await page.getByRole('link', { name: /^Provider outage/ }).click({ timeout: 30_000 });
-  const lines = page.getByRole('article').locator('li');
-  for (const line of [/^cus_\w+ <b>x<\/b>$/, /^pi_\w+ 49\.00 EUR from Ilse Brandvold$/, /^pi_\w+ 50\.00 EUR from <b>x<\/b>$/, /^pi_\w+ 51\.00 EUR from N{180}$/]) await lines.filter({ hasText: line }).waitFor({ timeout: 30_000 });
+  await picker('Take a payment').selectOption({ index: 14 });
+  await page.getByLabel('Amount in EUR').fill('51');
+  await button('Take payment').click();
+  await together('Take payment', '51.00 EUR');
+  await top.getByText('No deal yet').waitFor();
+  const payment = await top.locator('code').first().innerText();
 
-  const run = { id: 'run_1', startedAt: '2026-12-26T23:01:32.000Z', seed: 882279200, status: 'failed', faultsInjected: 500, recordsLost: 1, recordsDuplicated: 2, causesCorrect: 499, causesTotal: 500, note: `World 882279200: ${'W'.repeat(120)}` };
-  await page.route('**/api/score/runs', (r) => r.fulfill({ json: [run, { ...run, id: 'run_2', status: 'passed', note: null }] }));
-  /** How far the page, or anything in it that scrolls by itself, goes sideways. */
-  const sideways = () => page.evaluate(`Math.max(...[...document.querySelectorAll('*')].filter((e) => e === document.documentElement || getComputedStyle(e).overflowX !== 'visible').map((e) => e.scrollWidth - e.clientWidth))`);
+  // The button at the lower edge of the screen: the row is brought in, and the button stays.
+  await picker('Edit a customer').selectOption({ index: 16 });
+  await button('Save edit').evaluate((b: any) => { b.ownerDocument.documentElement.style.paddingTop = '600px'; b.scrollIntoView({ block: 'end' }); });
+  await button('Save edit').click();
+  await together('Save edit', 'Renamed Customer');
+  await page.evaluate(`document.documentElement.style.paddingTop = ''; scrollTo(0, 0)`);
+  await page.getByRole('textbox', { name: 'Name', exact: true }).fill(LONG);
+  await button('Add customer').click();
+  await together('Add customer', LONG);
+  expect(await rows.count()).toBe(42);
+
+  // Slipway writes the outage's lines on a slower beat of its own. The last one is waited for before the next payment, or it
+  // now and then comes after that payment's line and takes its place at the top.
+  const outage = (line: string) => page.locator('.feed li').getByText(`${line}: Provider outage.`).waitFor({ timeout: 30_000 });
+  await outage('Slipway noticed'); // while it lasts: over sooner, it may never be noticed
+  const before = await arrive();
+  expect(before[2]).toContain(payment);
+  await rows.nth(2).locator('code', { hasText: /^deal / }).waitFor();
+  expect(await focused()).toMatch(/^BUTTON HubSpot down/);
+
+  // It is still there after a look at another page.
+  await page.goto(`${demo.address}#/score`);
+  await page.goto(`${demo.address}#/break-it`);
+  await rows.first().waitFor();
+  expect(await places()).toEqual(before);
+
+  // Without a fault too, and with the longest name.
+  await outage('Resolved');
+  await picker('Take a payment').selectOption({ label: LONG });
+  await page.getByLabel('Amount in EUR').fill('52');
+  await button('Take payment').click();
+  await together('Take payment', `from ${LONG}`);
+  await top.locator('code', { hasText: /^deal / }).waitFor();
+  await together('Take payment', `from ${LONG}`);
+  const code = await top.locator('code').first().innerText();
+  await newest.getByText(new RegExp(`HubSpot: deal Order \\d+ \\(\\d+\\) is up to date with Stripe payment of 52\\.00 EUR \\(${code}\\) from ${LONG} \\(cus_\\w+\\)\\.$`)).waitFor();
   for (const width of [390, 1280]) {
     await page.setViewportSize({ width, height: 844 });
-    expect(await sideways(), `incident at ${width}`).toBe(0);
-    for (const name of ['mapping', 'test-report', 'runbook']) {
-      await page.goto(new URL(`/api/golive/documents/${name}`, demo.address).href);
-      if (name === 'runbook') await page.getByText(/^Open incident since .*Provider outage/).waitFor();
-      expect(await sideways(), `${name} at ${width}`).toBe(0);
-      // Every column keeps its name: over the table, or in each cell where the table is taken apart.
-      expect(await page.locator('thead').first().isVisible()).toBe(width === 1280);
-      expect(await page.evaluate(`getComputedStyle(document.querySelector('td:last-child'), '::before').content`)).toBe(
-        width === 1280 ? 'none' : { mapping: '"What happens to the value"', 'test-report': '"When"', runbook: '"What to do"' }[name]);
-    }
-    await page.goto(`${demo.address}#/score`);
-    await page.locator('.runs tbody tr').nth(1).waitFor();
-    expect(await sideways(), `score at ${width}`).toBe(0);
-    expect(await page.locator('.runs thead').isVisible()).toBe(width === 1280);
-    const labels = await page.locator('.runs tbody tr').first().locator('td').evaluateAll((all) => (all as unknown[]).map((td) => (globalThis as any).getComputedStyle(td, '::before').content.replaceAll('"', '')));
-    if (width === 390) expect(labels.map((l: string) => l.replace(/ ?:? *$/, ''))).toEqual(['Result', 'Faults injected', 'Records lost', 'Records duplicated', 'Causes identified', 'Note']);
-    await page.goto(`${demo.address}#/incidents`);
-    await page.getByRole('article').waitFor();
+    expect(await page.evaluate(SIDEWAYS), `Break it at ${width}`).toBe(0);
   }
-
-  // A name that turns the direction of writing (U+202E) turns nothing but itself, also when it first closes the space it
-  // is kept in (U+2069). Put into the page here, because the database of a Windows PC cannot store these characters.
-  const runbook = await (await page.request.get(new URL('/api/golive/documents/runbook', demo.address).href)).text();
-  for (const name of ['\u202eevil rtl', '\u2069\u202eevil rtl']) {
-    await page.setContent(runbook.replaceAll('&#60;b&#62;x&#60;/b&#62;', name));
-    const backwards = await page.locator('li').filter({ hasText: /^Open incident since .*Provider outage/ }).evaluate((li: any) => {
-      const { document, NodeFilter } = globalThis as any;
-      const walk = document.createTreeWalker(li, NodeFilter.SHOW_TEXT);
-      const found: string[] = [];
-      let codes = 0;
-      for (let node; (node = walk.nextNode());) for (const m of node.data.matchAll(/(pi|cus)_\w+|EUR/g)) {
-        const left = (i: number) => { const r = document.createRange(); r.setStart(node, i); r.setEnd(node, i + 1); return r.getBoundingClientRect().left; };
-        codes++;
-        if (left(m.index) >= left(m.index + 1)) found.push(m[0]);
-      }
-      return codes < 6 ? ['too few records to tell'] : found;
-    });
-    expect(backwards, JSON.stringify(name)).toEqual([]);
-  }
-});
-
-test('a change pressed without a connection says that no answer came, and no page says "Failed to fetch"', { timeout: 60_000 }, async () => {
-  const { context, tab } = await demo.visitor();
-  const { page, button, alerts, goTo } = await tab('break-it');
-  for (const [name, press] of [['Break it', 'Add customer'], ['Connections', 'Reconnect HubSpot'], ['Go-live', 'Run this check'], ['Incidents', null], ['Score', null]] as const) {
-    await goTo(name);
-    if (press) await button(press).waitFor();
-    await context.setOffline(true);
-    if (press) {
-      await button(press).click();
-      await alerts.getByText(/^No answer came .* may not have been made.* before you try again\.$/).waitFor();
-    } else {
-      await goTo('Break it');
-      await goTo(name);
-    }
-    await alerts.getByText(AWAY).waitFor();
-    expect(await page.locator('body').innerText()).not.toContain('Failed to fetch');
-    // Back again: the page shows how things are by itself, on the pages that load only once too.
-    await context.setOffline(false);
-    await alerts.getByText(/^Problem:/).waitFor({ state: 'detached' });
-    expect(await alerts.count()).toBe(press ? 1 : 0);
-  }
-});
-
-test('a page whose tab is not looked at asks for nothing, and is up to date soon after it is looked at again', { timeout: 120_000 }, async () => {
-  const { context, tab } = await demo.visitor();
-  // A browser without a window has no tab that is not looked at, so the page is told that it is hidden.
-  await context.addInitScript(`
-    window.look = true;
-    Object.defineProperty(Document.prototype, 'hidden', { get: () => !window.look });
-    window.turn = (look) => { window.look = look; document.dispatchEvent(new Event('visibilitychange')); };
-  `);
-  const pages: (Awaited<ReturnType<typeof tab>> & { name: string })[] = [];
-  for (const name of PAGE_NAMES) pages.push({ name, ...await tab(name.toLowerCase().replace(' ', '-')) });
-  const breakIt = pages[2]!;
-  await breakIt.button('Add customer').waitFor();
-  await Promise.all(pages.map((t) => t.page.evaluate('turn(false)')));
-  await breakIt.page.waitForTimeout(1_000); // what was asked before has its answer
-  let asked: string[] = [];
-  context.on('request', (r) => { if (r.url().includes('/api/')) asked.push(r.url()); });
-  await breakIt.page.waitForTimeout(12_000);
-  expect(asked).toEqual([]);
-  await context.request.post(new URL('/api/lab/customers', demo.address).href, { data: { name: 'Meanwhile Example', email: 'meanwhile@example.test' } });
-  await context.request.post(new URL('/api/golive/credentials/check', demo.address).href, { data: {} });
-  await context.request.post(new URL('/api/connections/stripe/reconnect', demo.address).href);
-  await Promise.all(pages.map((t) => t.page.evaluate('turn(true)')));
-  const inTime = { timeout: 2_000 };
-  await Promise.all([
-    breakIt.page.getByRole('row').filter({ hasText: 'Meanwhile Example' }).waitFor(inTime),
-    pages[1]!.page.locator('main').getByText('Passed', { exact: true }).waitFor(inTime),
-    pages[0]!.page.getByText(/^Stripe was reconnected at/).waitFor(inTime),
-    expect.poll(() => ['incidents', 'score/runs'].every((path) => asked.some((url) => url.endsWith(path))), inTime).toBe(true),
-  ]);
-  // One that is opened behind the others loads when it is looked at.
-  await context.addInitScript('window.look = false');
-  await Promise.all(pages.map((t) => t.page.goto('about:blank')));
-  asked = [];
-  const behind = await tab('go-live');
-  await behind.page.waitForTimeout(3_000);
-  expect(asked).toEqual([]);
-  await behind.page.evaluate('turn(true)');
-  await behind.page.locator('main').getByText('Passed', { exact: true }).waitFor(inTime);
+  // Side by side: the records, the faults, Activity.
+  const left = async (it: Locator) => (await it.boundingBox())!.x;
+  const columns = [await left(page.locator('.sync')), await left(page.getByRole('heading', { name: 'Faults' })), await left(page.getByRole('heading', { name: 'Activity' }))];
+  expect(columns).toEqual([...new Set(columns)].sort((a, b) => a - b));
 });

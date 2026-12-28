@@ -1,6 +1,6 @@
-// The records on Break it stay where they are, whatever arrives by itself.
+// On Break it the records stay where they are, whatever arrives by itself, and the newest line of Activity is on the screen.
 import { expect, test } from 'vitest';
-import { inView, LONG, soon, startDemo } from './start-demo.ts';
+import { inView, LONG, SIDEWAYS, soon, startDemo } from './start-demo.ts';
 
 const demo = startDemo();
 
@@ -28,6 +28,38 @@ test('no row moves when its copy in HubSpot gets longer or shorter by itself', {
     // Nothing that arrived is cut off.
     expect(await rows.locator('td:last-child, td:last-child > *').evaluateAll((all) => (all as any[]).filter((e) => e.scrollHeight > e.clientHeight).map((e) => e.innerText))).toEqual([]);
   }
+});
+
+test('on a phone the newest line of Activity is on the screen after a payment and after a fault is switched on', { timeout: 120_000 }, async () => {
+  const { page, button, settled, newest, picker, focused } = await demo.live({ width: 390, height: 844 }, 12, 9);
+  await page.getByRole('textbox', { name: 'Name', exact: true }).fill(LONG);
+  await button('Add customer').click();
+  await newest.getByText(LONG).waitFor();
+  expect(await inView(newest)).toBe(true);
+  // Also when the visitor was reading older lines.
+  const feed = page.locator('.feed');
+  await feed.evaluate((e: any) => { e.scrollTop = 200; });
+  await button('Take payment').click();
+  await newest.getByText(/49\.00 EUR .* from Ilse Brandvold/).waitFor();
+  await expect.poll(() => inView(newest), soon).toBe(true);
+  expect(await focused()).toBe('BUTTON Take payment');
+  await picker('Take a payment').selectOption({ label: LONG });
+  await button('Take payment').click();
+  await newest.getByText(new RegExp(`49\\.00 EUR .* from ${LONG}`)).waitFor();
+  await expect.poll(() => inView(newest), soon).toBe(true);
+  await settled(); // the lines about what arrives have come
+  // Every fault, the last one too, with nothing over its button when the keyboard gets there.
+  const faults = page.locator('.faults button');
+  for (const n of [0, await faults.count() - 1]) {
+    await faults.nth(n).focus();
+    expect(await inView(faults.nth(n))).toBe(true);
+    await page.keyboard.press('Enter');
+    await newest.getByText(/Fault switched on: /).waitFor();
+    expect(await inView(newest)).toBe(true);
+    await faults.nth(n).click();
+    await newest.getByText(/Fault switched off: /).waitFor();
+  }
+  expect(await page.evaluate(SIDEWAYS)).toBe(0);
 });
 
 test('a slow answer from before a change does not take the changed record off the page again', { timeout: 60_000 }, async () => {
