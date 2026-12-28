@@ -32,12 +32,12 @@ test('no row moves when its copy in HubSpot gets longer or shorter by itself', {
 
 test('on a phone the newest line of Activity is on the screen after a payment and after a fault is switched on', { timeout: 120_000 }, async () => {
   const { page, button, settled, newest, picker, focused } = await demo.live({ width: 390, height: 844 }, 12, 9);
+  const feed = page.locator('.feed');
   await page.getByRole('textbox', { name: 'Name', exact: true }).fill(LONG);
   await button('Add customer').click();
   await newest.getByText(LONG).waitFor();
-  expect(await inView(newest)).toBe(true);
+  expect(await inView(feed, 'li')).toBe(true);
   // Also when the visitor was reading older lines.
-  const feed = page.locator('.feed');
   await feed.evaluate((e: any) => { e.scrollTop = 200; });
   await button('Take payment').click();
   await newest.getByText(/49\.00 EUR .* from Ilse Brandvold/).waitFor();
@@ -55,7 +55,7 @@ test('on a phone the newest line of Activity is on the screen after a payment an
     expect(await inView(faults.nth(n))).toBe(true);
     await page.keyboard.press('Enter');
     await newest.getByText(/Fault switched on: /).waitFor();
-    expect(await inView(newest)).toBe(true);
+    expect(await inView(feed, 'li')).toBe(true);
     await faults.nth(n).click();
     await newest.getByText(/Fault switched off: /).waitFor();
   }

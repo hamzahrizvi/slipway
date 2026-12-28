@@ -14,11 +14,14 @@ import { createTestDb, type TestDb } from '../helpers/db.ts';
 
 const ROOT = path.resolve(import.meta.dirname, '../..');
 
-/** Whether the top and the bottom of an element can be seen: inside the window, and not under or outside anything that scrolls. */
-export const inView = (it: Locator): Promise<boolean> => it.evaluate((e: any) => {
+/** Whether the top and the bottom of an element can be seen: inside the window, and not under or outside anything that scrolls.
+ *  With `first` it is the first such element inside it, found and looked at in one step: a list's first line, found and then
+ *  looked at, may by then have a new one above it. */
+export const inView = (it: Locator, first?: string): Promise<boolean> => it.evaluate((outer: any, first) => {
+  const e = first ? outer.querySelector(first) : outer;
   const box = e.getBoundingClientRect();
   return [box.top + 3, box.bottom - 3].every((y) => e.contains((globalThis as any).document.elementFromPoint(box.left + box.width / 2, y)));
-});
+}, first);
 /** What is expected may take a moment on a busy PC. */
 export const soon = { timeout: 10_000 };
 export const LONG = 'N'.repeat(180);
