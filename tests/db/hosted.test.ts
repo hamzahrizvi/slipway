@@ -51,7 +51,8 @@ test('set up online, the product signs in with its own password and those of the
   const databaseDir = mkdtempSync(path.join(tmpdir(), 'slipway-hosted-'));
   const port = await freePort();
   // As at Neon: the owner role is not a superuser. It may make databases and roles, and sees past row-level security.
-  const cluster = new EmbeddedPostgres({ databaseDir: path.join(databaseDir, 'data'), port, user: 'postgres', password: 'postgres', persistent: true, onLog: () => {}, onError: () => {} });
+  // It is thrown away after the test, so nothing waits for the disk: on a busy PC that wait alone has taken 49 seconds.
+  const cluster = new EmbeddedPostgres({ databaseDir: path.join(databaseDir, 'data'), port, user: 'postgres', password: 'postgres', persistent: true, initdbFlags: ['--no-sync'], postgresFlags: ['-c', 'fsync=off'], onLog: () => {}, onError: () => {} });
   await cluster.initialise();
   await cluster.start();
   onTestFinished(async () => { await cluster.stop(); rmSync(databaseDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); });
