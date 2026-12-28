@@ -74,7 +74,7 @@ export function diagnose(evidence: Evidence): Finding[] {
     const auth = failed('auth');
     add('AUTH_EXPIRED', 'customer_config', provider, 'incident', auth,
       `${name} refused ${n(auth.length, 'call')} because our access has expired, been revoked or lacks a permission.`,
-      `Reconnect ${name} in the connection settings, and the held jobs will then run.`);
+      `Reconnect ${name} in the connection settings, and everything that changed meanwhile will then be synced.`);
 
     const limited = failed('rate_limit');
     add('RATE_LIMITED', 'provider', provider, 'incident', limited,
@@ -87,8 +87,10 @@ export function diagnose(evidence: Evidence): Finding[] {
       `Restore the property in ${name} and the held jobs will run within a minute.`);
 
     // ponytail: counts over the whole evidence window, not errors in a row; the caller picks the window.
-    const down = [...failed('server'), ...failed('connection')];
-    const timeouts = failed('timeout');
+    // Slipway only reads from Stripe, so a timeout there leaves no write in doubt: it is one more call without an answer.
+    const reads = provider === 'stripe';
+    const down = [...failed('server'), ...failed('connection'), ...(reads ? failed('timeout') : [])];
+    const timeouts = reads ? [] : failed('timeout');
     // An outage can show up as nothing but timeouts: it is one when no call in the window succeeded at all.
     // ponytail: a run of timeouts after an earlier success in the same window stays AMBIGUOUS_TIMEOUT, because
     // parallel jobs that each lose one answer look the same; telling them apart needs per-job evidence.
@@ -98,7 +100,7 @@ export function diagnose(evidence: Evidence): Finding[] {
     const outage = open || down.length >= OUTAGE_AT || (ok === 0 && down.length + timeouts.length >= OUTAGE_AT);
     add('PROVIDER_OUTAGE', 'provider', provider, 'incident', outage ? [...down, ...timeouts] : [],
       `${n(down.length + timeouts.length, 'call')} to ${name} failed with a server error, a connection error or a timeout.`,
-      `Nothing to do: jobs are held and will resume when a probe call to ${name} succeeds.`);
+      `Nothing to do: Slipway keeps asking ${name}, and syncs everything that changed meanwhile once it answers.`);
     add('AMBIGUOUS_TIMEOUT', 'provider', provider, 'incident', outage ? [] : timeouts,
       `${n(timeouts.length, 'call')} to ${name} timed out with no answer.`,
       'Nothing to do: the write may have gone through, and the retry is safe because writes are keyed on the Stripe id.');

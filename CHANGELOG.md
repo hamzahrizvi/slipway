@@ -5,6 +5,7 @@ minor version is made when a piece of the [roadmap](ROADMAP.md) is finished.
 
 ## Unreleased
 
+- Trouble at Stripe itself raises an incident, and nothing is lost meanwhile
 - Groundwork for two-way sync: a contact's fields can be turned back into a Stripe customer's
 - A settings file and a one-page guide to host the demo on Render and Neon
 - A visitor is told when the demo has ended, is waking up or is away

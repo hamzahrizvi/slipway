@@ -230,6 +230,25 @@ it('Activity: a customer added, edited and paid for gets one line each, when Hub
   expect(new Set(lines.map((l) => l.id)).size).toBe(lines.length);
 }, 60_000);
 
+it('Activity: an outage that ends in a refused login is not said to have left nothing waiting', async () => {
+  const v = await visitor();
+  await v.call('POST', '/api/lab/faults/provider_down');
+  const customer = await v.addCustomer();
+  await v.wait(45_000);
+  await v.call('POST', '/api/lab/faults/auth_expired');
+  await v.call('DELETE', '/api/lab/faults/provider_down');
+  await v.wait(45_000);
+  expect((await v.unsynced()).map((r: { id: string }) => r.id)).toEqual([customer]);
+  const resolved = async () => (await feed(v)).filter((l) => l.kind === 'recovery' && l.text.startsWith('Resolved')).map((l) => l.text);
+  const outage = 'Resolved: Provider outage. HubSpot answers again, but refuses our login.';
+  expect(await resolved()).toEqual([outage]);
+
+  await v.call('DELETE', '/api/lab/faults/auth_expired');
+  await v.wait(60_000);
+  expect(await v.unsynced()).toEqual([]);
+  expect((await resolved()).toSorted()).toEqual(['Resolved: Login expired. HubSpot accepts our login again and no change is waiting.', outage]);
+}, 60_000);
+
 it('Activity: two tabs that press one fault at the same moment get one line, and a replay links to its incident', async () => {
   const v = await visitor();
   await Promise.all([v.call('POST', '/api/lab/faults/rate_limit'), v.call('POST', '/api/lab/faults/rate_limit')]);
