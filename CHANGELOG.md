@@ -5,6 +5,7 @@ minor version is made when a piece of the [roadmap](ROADMAP.md) is finished.
 
 ## Unreleased
 
+- The browser tests run side by side, so a change is checked in much less time
 - An incident leads to the place where it is put right
 - The tests do not run out of time while making their databases
 - Groundwork for two-way sync: a last name that Stripe never had is kept, and a value too long for Stripe waits for a person
