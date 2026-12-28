@@ -77,11 +77,14 @@ export function startDemo() {
   // The answers to a press, on a slow or lost connection, with the keyboard, and in two tabs. Each part has a visitor of its own.
   const visitor = async (viewport = { width: 1280, height: 800 }) => {
     const context = await browser.newContext({ viewport });
-    onTestFinished(() => context.close());
+    // Here and not in onTestFailed, which comes after this: the pages would be closed.
+    onTestFinished(async ({ task }) => {
+      if (task.result?.state === 'fail') for (const page of context.pages()) console.error('the page when it stopped:', page.url(), await page.locator('main').innerText().catch(String));
+      await context.close();
+    });
     const tab = async (hash: string) => {
       const page = await context.newPage();
       page.setDefaultTimeout(15_000);
-      onTestFailed(async () => console.error('the page when it stopped:', page.url(), await page.locator('main').innerText().catch(String)));
       await page.goto(`${address}#/${hash}`);
       await page.getByRole('heading', { level: 1 }).waitFor();
       const button = (name: string) => page.getByRole('button', { name, exact: true });
