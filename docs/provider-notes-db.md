@@ -15,8 +15,12 @@ What was found out while building `src/db` and `src/queue`, so nobody has to fin
 - `startDb()` is safe to call from several processes at once: the loser of the start race sees the port answer.
 - `pg_ctl start -w` beside a server that is already up returns after 45 seconds with status 1 and writes nothing to
   `server.log`. So `startDb()` starts one only when the port refuses; a busy server that takes over 2 seconds to answer
-  is asked again.
+  is asked again. One that is on its way down (its `postmaster.pid` says so) is waited for and then started again.
 - The test helper calls `startDb()`, so `npm test` leaves the server running. `npm run db:stop` stops it.
+  Stopping writes out every new page first. With the 34 databases of a full run still there that took 60 to 112 seconds,
+  and `pg_ctl stop -w` gives up after 60 and reports a failure while the server is still going down. So the stop first
+  drops the databases the tests are done with (8 to 13 seconds in all) and then waits for as long as it takes. With
+  `fsync=off` it still took 40 seconds.
 
 ## Row-level security
 
@@ -45,7 +49,8 @@ What was found out while building `src/db` and `src/queue`, so nobody has to fin
   left by a killed test run (`slipway_test_*`) are not cleaned up; stop the server and delete `.pgdata`.
 - `drop database` forces a checkpoint, which writes out the new pages of every other database first. Dropped as each
   test file ended, with a second full run beside it, that took up to a minute and held up the files making theirs. So
-  a run only lists the databases it is done with (`tests/helpers/db.ts`), and the next run drops them before its tests.
+  a run only lists the databases it is done with (`tests/helpers/db.ts`). The next run drops them before its tests, or
+  `npm run db:stop` does.
 - The timed checkpoint does the same: started in the middle of a run it took 94 seconds to sync 6,658 files, and one
   `create database` stood still for over 50, with the lock on the template that the next ones wait for. The local
   server therefore has `checkpoint_timeout=1h` instead of 5 minutes.

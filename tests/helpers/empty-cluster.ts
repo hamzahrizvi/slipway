@@ -4,12 +4,11 @@
 // The online set-up test's cluster, as that test needs one of its own. Making one takes 10 seconds on a quiet PC and
 // nearly 2 minutes while other tests run, copying one takes seconds either way. So it is made once per checkout and
 // kept in node_modules, where `npm ci` clears it.
-// And the databases that the last run left to be dropped are dropped (./db.ts).
+// And the databases that the last run left to be dropped are dropped.
 import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import type { TestProject } from 'vitest/node';
-import { startDb } from '../../src/db/embedded.ts';
-import { dropListed } from './db.ts';
+import { dropListed, startDb } from '../../src/db/embedded.ts';
 
 const MODULES = path.resolve(import.meta.dirname, '../../node_modules');
 const CACHE = path.join(MODULES, '.cache');
