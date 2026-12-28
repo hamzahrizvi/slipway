@@ -44,8 +44,12 @@ export function checkWorld(world: World): WorldCheck {
     if (found.length > 1) out.duplicated.push(pi.id);
     if (found.length === 0) { out.lost.push(pi.id); continue; }
     const refunded = s.charges.find((ch) => ch.id === pi.latest_charge)?.amount_refunded ?? 0;
-    const amount = applyMapping(docs.payment_to_deal, { ...pi, amount: pi.amount - refunded }).amount;
-    if (found[0]!.properties.amount !== amount) out.mismatched.push(`${pi.id}.amount`);
+    // A payment's description never changes in Stripe, so a field that is empty there has to be empty on the deal too.
+    const doc = docs.payment_to_deal;
+    const want = applyMapping(doc, { ...pi, amount: pi.amount - refunded });
+    for (const k of [...doc.fields.map((f) => f.to), ...Object.keys(doc.constants ?? {})]) {
+      if ((found[0]!.properties[k] ?? '') !== (want[k] ?? '')) out.mismatched.push(`${pi.id}.${k}`);
+    }
     const contactId = pi.customer ? contactOf.get(pi.customer) : undefined;
     const on = h.associations.filter((a) => a.dealId === found[0]!.id).map((a) => a.contactId);
     if (contactId && (on.length !== 1 || on[0] !== contactId)) {

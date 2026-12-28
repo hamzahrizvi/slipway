@@ -5,6 +5,7 @@ minor version is made when a piece of the [roadmap](ROADMAP.md) is finished.
 
 ## Unreleased
 
+- The score compares every field of a deal, and a field put back in the simulated HubSpot has its old values
 - Groundwork for the history import: old customers and payments are brought in, and a stop loses no work
 - The browser tests run side by side, so a change is checked in much less time
 - An incident leads to the place where it is put right

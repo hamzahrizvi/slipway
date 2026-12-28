@@ -250,8 +250,14 @@ values of a mapping are not in it. Nothing reads it yet.
   a link from before this was kept, until its next sync.
 - When a mapped field is removed in HubSpot, it is remembered as empty in HubSpot on every link of that kind, because its
   values are gone. So nobody takes it for a person emptying the field record by record. It is noticed when HubSpot refuses a
-  write for it, and otherwise by the tick, which asks HubSpot every 30 seconds which fields it has. A field that was put back
-  is told by its `createdAt`: a link synced before that has lost its value. That look raises no
+  write for it, and otherwise by the tick, which asks HubSpot every 30 seconds which fields it has. Such a link also lists the
+  field under `removed`, beside the two sides, until the field is back.
+- HubSpot's answer to a write leaves out an empty field and a removed one alike. When it leaves one out of a record that was
+  there before, that job also asks HubSpot which fields it has, without an `attempts` row, and lists the missing ones under
+  `removed`, whether or not the link knew a value for them. Without an answer to that it lists all that were left out.
+- A field that is back is told by its `createdAt`. If it is newer than a link's last sync, the field was made anew and is empty
+  there. If not, it was restored with its old values: the tick reads them from HubSpot, 100 records in a call and at most 1,000
+  of each kind every 30 seconds, and remembers them. It writes nothing to HubSpot for that. The look raises no
   incident, waits while the connection is paused, and is not made for a customer with nothing remembered. It makes an
   `attempts` row only while the newest call to HubSpot on file was refused, turned away or not answered.
 
@@ -455,9 +461,8 @@ plan. `infra/render-and-neon.md` says how to put it online, take it down and put
 
 `npm run score -- --faults 50 --seed 7` plays seeded worlds, five faults each, one at a time, at the rhythm the
 demo server has while something is going on (a sweep and a tick every five seconds). After each fault everything must
-settle, every record must match, and the product must have named the right cause, side and provider with no incident of
-another cause. `--world <seed>`
-plays one world again. `npm run score:nightly` injects 500 and records the run in `score/history`.
+settle, every record must match (of a deal every field of the mapping, the fixed values and its contact), and the product
+must have named the right cause, side and provider with no incident of another cause. `--world <seed>` plays one world again. `npm run score:nightly` injects 500 and records the run in `score/history`.
 
 What it does not cover: trouble at Stripe itself, two faults at once on one customer (the pairs and the stories do), values
 cleared in Stripe, and an email changed to one that another contact already has. Several customers side by side are covered by

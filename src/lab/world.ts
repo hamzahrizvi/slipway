@@ -4,7 +4,6 @@ import { withTenant } from '../db/pool.ts';
 import type { Sql, Tx } from '../db/pool.ts';
 import { createFaultLayer, seeded } from '../faults/layer.ts';
 import { createGoLive } from '../golive/gates.ts';
-import { createHubSpotClient } from '../providers/hubspot.ts';
 import { createStripeClient } from '../providers/stripe.ts';
 import type { Job } from '../queue/jobs.ts';
 import { createHubSpotSim } from '../sim/hubspot.ts';
@@ -36,8 +35,6 @@ export async function createWorld(opts: {
    * Where worker_crash stops the worker: asked before every provider call and every database transaction of the job it
    * has, true stops it there. Default: before the first of them, so the job's lease brings all of it back.
    */
-  // ponytail: the demo runs on the default, because a worker stopped between a failed outage probe and the next one
-  // leaves the connection paused for ever (onError in src/sync/engine.ts). Once that is repaired it can stop anywhere.
   stopHere?: () => boolean;
 }): Promise<World> {
   const { sql, clock, seed } = opts;
@@ -164,13 +161,8 @@ export async function createWorld(opts: {
       token = hubspot.admin.issueToken();
       await engine.reconnect(tenantId, 'hubspot', { token });
     }
-    if (faultId === 'schema_drift') {
-      const { objectType, name } = DRIFT_PROPERTY;
-      if (hubspot.admin.snapshot().properties[objectType].some((p) => p.name === name)) return;
-      // The customer's admin does this with their own access: ours may have expired.
-      await createHubSpotClient({ transport: hubspot.handle, token: hubspot.admin.issueToken(), clock, onAttempt: () => {} })
-        .createProperty(objectType, { name, label: 'Deal Name', type: 'string', fieldType: 'text', groupName: 'dealinformation' });
-    }
+    // The customer's admin does this in HubSpot's settings.
+    if (faultId === 'schema_drift') hubspot.admin.restoreProperty(DRIFT_PROPERTY.objectType, DRIFT_PROPERTY.name);
   }
 
   return { tenantId, stripe, hubspot, faults, engine, golive, step, settle, cure };

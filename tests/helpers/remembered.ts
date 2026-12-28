@@ -6,11 +6,16 @@ import type { TestDb } from './db.ts';
 type Values = Record<string, string>;
 export interface Remembered { stripe: Values; hubspot: Values }
 
-/** Stripe id to what its link remembers, for every link of the world. */
-export async function remembered(db: TestDb, w: World): Promise<Record<string, Remembered | null>> {
+/** Stripe id to all that is stored with its link: the values, and which fields are to be read when they are back. */
+export async function raw(db: TestDb, w: World): Promise<Record<string, (Remembered & { removed?: string[] }) | null>> {
   const rows = await db.admin<{ id: string; remembered: Remembered | null }[]>`
     select stripe_id as id, remembered from links where tenant_id = ${w.tenantId}`;
   return Object.fromEntries(rows.map((r) => [r.id, r.remembered]));
+}
+
+/** Stripe id to the values that its link remembers, for every link of the world. */
+export async function remembered(db: TestDb, w: World): Promise<Record<string, Remembered | null>> {
+  return Object.fromEntries(Object.entries(await raw(db, w)).map(([id, r]) => [id, r && { stripe: r.stripe, hubspot: r.hubspot }]));
 }
 
 /** What it should be once everything has settled, read from the simulators: every mapped field, '' for an empty one. */
