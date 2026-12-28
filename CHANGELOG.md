@@ -5,6 +5,7 @@ minor version is made when a piece of the [roadmap](ROADMAP.md) is finished.
 
 ## Unreleased
 
+- Groundwork for two-way sync: one step decides everything about a contact, its name as one value
 - Trouble at Stripe itself raises an incident, and nothing is lost meanwhile
 - Groundwork for two-way sync: a contact's fields can be turned back into a Stripe customer's
 - A settings file and a one-page guide to host the demo on Render and Neon

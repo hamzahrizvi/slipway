@@ -20,7 +20,7 @@ events whose webhook never arrived.
 | `src/db` | product | Postgres start-up for dev and tests, migrations runner, tenant-scoped transactions |
 | `src/queue` | product | Job table access: enqueue (coalescing), claim, complete, fail with backoff, lease reaper |
 | `src/providers` | product | Stripe and HubSpot clients over a `Transport`, the `Transport` over the network (`fetchTransport`), webhook signature checks, error classification |
-| `src/mapping` | product | Apply, turn back and validate a `MappingDoc`; `reconcile`, the two-way write rule |
+| `src/mapping` | product | Apply and validate a `MappingDoc`; `reconcile`, the one step that decides everything about a contact both ways |
 | `src/diagnosis` | product | `diagnose(evidence)`: coded rules from evidence to findings |
 | `src/sync` | product | Receiver, job handlers, sweep, connection health (built after the above) |
 | `src/golive` | product | The eight go-live gates, checked by code, and the three hand-over documents |
@@ -170,28 +170,43 @@ answered `400` and raises no incident.
 
 ## Two-way rules
 
-`reconcile(settings, base, stripe, hubspot, policy)` in `src/mapping/reconcile.ts` is a plain function: no network, no
-database. Each field has a setting (`stripe` owns it, `hubspot` owns it, or `both` may change it); the customer has one
-policy (`stripe_wins`, `hubspot_wins`, `ask`). `base` is what both sides held at the last sync. A side that still holds
-`base` is unchanged, so our own write coming back is no change. `''` is an empty value. Nothing uses the function yet.
+`reconcile(mapping, settings, policy, remembered, customer, contact)` in `src/mapping/reconcile.ts` decides everything about a
+customer and its contact in one step. It is a plain function: no network, no database. It gives the change for Stripe, the
+values for HubSpot, what to remember for each side, and what waits for a person, with the value of each side. Nothing uses it yet.
 
-- **Not read is not emptied.** A field that is missing from one side's values was not read: it is written to neither side and
-  what was remembered stays. `applyMapping` leaves empty fields out, so whoever calls this puts `''` in for them first.
-- **One value in two forms is one value:** an email in capitals and in small letters, because HubSpot keeps small ones, and
-  half an emoji and the replacement sign (U+FFFD) that is sent to Stripe for it.
+Each field has a setting (`stripe` owns it, `hubspot` owns it, or `both` may change it; without one it is Stripe's); the
+customer has one policy (`stripe_wins`, `hubspot_wins`, `ask`). `remembered` is what each side held at the last sync, a value per
+side. A side that still holds its own is unchanged, so our own write coming back is no change.
 
-`turnBack(mapping, contact, customer)` in `src/mapping/mapping.ts` turns a contact's values, all or only the changed ones, into
-the change to make to the Stripe customer. Nothing uses it yet either.
-
-- It can change a customer's name, email, phone, city and country. Our own id fields, fixed values and everything of a payment
-  never flow back.
-- A value that the mapping gives already is no change, so capitals in an email and double spaces in a name stay in Stripe.
-- First and last name are joined with a space; an empty one is left out. The mapping splits at the first space, so of a
-  first name "Mary Ann" the "Ann" comes back as part of the last name. When only the first name is given and Stripe's name
-  begins with it already, nothing changes: otherwise "Ann" would be added again at every sync.
+- **Not read is not emptied.** `null` and `''` are empty, on either side. A field that is missing was not read: it is written to
+  neither side and what was remembered stays.
+- **An empty field wipes nothing unless it was emptied.** A field that is empty, and was empty at the last sync or has nothing
+  remembered, leaves the other side's value alone, whoever owns the field.
+- **Nor does a last name that Stripe did not have.** While Stripe's name is one word, the same as at the last sync, the last name
+  beside it in HubSpot is not emptied: it goes to Stripe with the first name, or stays only in HubSpot when the name is Stripe's.
+  Then only the first name is put back, and it is emptied instead when the last name already has Stripe's word, in capitals or
+  not, so that no word is doubled. When the last name was removed in Stripe ("Mira Van Oost" is now "Mira"), the name changed
+  there or nothing is remembered, the name goes across as a whole, and Stripe's empties the last name where Stripe's wins.
+- **A name is one value.** First and last name are joined with a space, an empty one left out, and compared with Stripe's name as a
+  whole. When one half was not read, the name was not read. While the whole is the same, HubSpot keeps its split: "Mary Ann" and
+  "Smith", or an empty first name and "Van Oost". A new name from Stripe is split at the first space, and only a half that differs
+  is written. A name that waits for a person is returned once, as `name`.
+- **A country goes to Stripe only as one of the 249 two-letter codes in ISO 3166-1,** in capitals, or empty. Anything else that would
+  go there, such as "Belgium", is written to neither side and waits for a person; the rest of the contact goes on. Stripe's
+  country still goes to HubSpot over it when the setting or the policy says so.
+- **One value in two forms is one value:** an email in capitals and in small letters, because HubSpot keeps small ones; a country
+  in capitals and in small letters; a name with one space or two; half an emoji and the replacement sign (U+FFFD) that is
+  sent to Stripe for it.
+- **An old value that waits to be replaced is nobody's change.** While a new email from Stripe waits for another contact, HubSpot
+  still has the old one. It never goes to Stripe, unless a person changed the email in HubSpot since. Stripe's is offered to
+  HubSpot again each time, except when only HubSpot may change the email. For this the caller has to remember what HubSpot
+  answered: what the function gives to remember is right once both writes went through.
+- It can change a customer's name, email, phone, city and country. Our own id fields, fixed values and everything of a payment never
+  flow back; our id and the fixed values are put back in HubSpot when they differ there. When a second field is filled from
+  a value that goes to Stripe, it gets the new value at once.
 - `validateMapping` takes the settings too, and reports each field that may flow back and cannot be turned back: a first name
   without a last name or with another setting than the last name, a value that the mapping changes (an amount, capitals), two
-  fields that flow into one, and a field that Slipway does not change in Stripe.
+  fields that flow into one, and a field that Slipway does not change in Stripe. `reconcile` writes such a field to neither side.
 
 What each side held is kept with every link, in `links.remembered`: for each field of the mapping the value Stripe had, as
 the mapping gives it, and the value HubSpot has, from its answer to the write. Both are always there, `''` when empty; the fixed
@@ -208,26 +223,31 @@ values of a mapping are not in it. Nothing reads it yet.
   is told by its `createdAt`: a link synced before that has lost its value. That look makes no `attempts` row and no
   incident, waits while the connection is paused, and is not made for a customer with nothing remembered.
 
-| Setting | `base` | Stripe / HubSpot against `base` | Write | Remember |
+The table goes from top to bottom: the first row that fits decides. "Before" is what was remembered, and "none" when that is
+missing for one side or both. A name counts as one field.
+
+| Setting | Before | Stripe and HubSpot now | Write | Remember |
 |---|---|---|---|---|
-| any | any | one side was not read | nothing | `base`, or nothing if there is none |
-| any | none | both hold the same, or both are empty | nothing | that value; an empty one too, so a value filled in later counts as a change |
-| `stripe` | none | Stripe has a value | Stripe's value to HubSpot, if HubSpot differs | Stripe's value |
-| `stripe` | none | Stripe is empty, HubSpot has a value | nothing: an empty value wipes nothing | nothing |
-| `hubspot` | none | HubSpot has a value | HubSpot's value to Stripe, if Stripe differs | HubSpot's value |
-| `hubspot` | none | HubSpot is empty, Stripe has a value | nothing: an empty value wipes nothing | nothing |
-| `both` | none | only one side has a value | that value to the empty side | that value |
-| `both` | none | two different values, `stripe_wins` or `hubspot_wins` | the winner's value to the other side | the winner's value |
-| `both` | none | two different values, `ask` | nothing; the field is returned with both values | nothing (it clashes again until a person decides) |
-| `stripe` | set | any | Stripe's value to HubSpot, if HubSpot differs (a change on HubSpot is put back) | Stripe's value |
-| `hubspot` | set | any | HubSpot's value to Stripe, if Stripe differs (a change on Stripe is put back) | HubSpot's value |
-| `both` | set | neither changed | nothing | `base` |
-| `both` | set | only Stripe changed | Stripe's value to HubSpot, emptying included | Stripe's value |
+| any | any | one side was not read | nothing | as before |
+| any | any | both hold the same, or both are empty | nothing | what each side holds; an empty value too, so one filled in later counts as a change |
+| `stripe` | none, or Stripe empty | Stripe is empty, HubSpot has a value | nothing: an empty value wipes nothing | as before |
+| `hubspot`, `both` | none, or Stripe empty | Stripe is empty, HubSpot has a value | HubSpot's value to Stripe | HubSpot's value |
+| `hubspot` | none, or HubSpot empty | HubSpot is empty, Stripe has a value | nothing: an empty value wipes nothing | as before |
+| `stripe`, `both` | none, or HubSpot empty | HubSpot is empty, Stripe has a value | Stripe's value to HubSpot | Stripe's value |
+| `stripe` | Stripe's name the same single word as now | HubSpot has a last name, the names differ | Stripe's first name to HubSpot; the last name there stays | what each side holds then |
+| `hubspot`, `both` | Stripe's name the same single word as now | HubSpot has a last name, the names differ | HubSpot's name to Stripe | HubSpot's name |
+| `stripe` | any | different | Stripe's value to HubSpot, emptying included (a change on HubSpot is put back) | Stripe's value |
+| `hubspot` | a different value on each side | HubSpot did not change | nothing: its old value waits to be replaced | as before |
+| `hubspot` | any | different | HubSpot's value to Stripe, emptying included (a change on Stripe is put back) | HubSpot's value |
+| `both` | set | HubSpot did not change | Stripe's value to HubSpot, emptying included | Stripe's value |
 | `both` | set | only HubSpot changed | HubSpot's value to Stripe, emptying included | HubSpot's value |
-| `both` | set | both changed to the same value | nothing | that value |
-| `both` | set | both changed to different values, `stripe_wins` | Stripe's value to HubSpot | Stripe's value |
-| `both` | set | both changed to different values, `hubspot_wins` | HubSpot's value to Stripe | HubSpot's value |
-| `both` | set | both changed to different values, `ask` | nothing; the field is returned with both values | `base` (it clashes again until a person decides) |
+| `both` | none, or both changed | different, `stripe_wins` | Stripe's value to HubSpot | Stripe's value |
+| `both` | none, or both changed | different, `hubspot_wins` | HubSpot's value to Stripe | HubSpot's value |
+| `both` | none, or both changed | different, `ask` | nothing; the field is returned with both values | as before (it clashes again until a person decides) |
+
+Where HubSpot's value would go to Stripe and is a country that is no code in use, the last row holds instead, whatever the
+setting and the policy. A value is remembered for each side as that side has it: of "Mary Ann" and "Smith" Stripe's is "Mary" and
+"Ann Smith", as the mapping gives it.
 
 Fields are decided one by one: a field waiting for a person does not hold back the others. Doing what the answer says
 and asking again gives nothing to write, except for fields that wait for a person.
