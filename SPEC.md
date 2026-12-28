@@ -37,7 +37,8 @@ Product code never imports lab code and never reads the `lab` database schema.
 
 ## Database
 
-Postgres. Migrations are plain `.sql` files in `migrations/`, applied in name order.
+Postgres 18 in UTF-8, online, on a developer machine and in the workflows alike (`tests/db/version.test.ts`). Migrations
+are plain `.sql` files in `migrations/`, applied in name order.
 
 Two roles: `slipway_app` (the product; row-level security applies; no access to schema `lab`) and
 `slipway_lab` (simulators, fault injection, scoring). Every product table has `tenant_id uuid not null` and a

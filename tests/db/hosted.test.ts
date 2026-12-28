@@ -12,7 +12,7 @@ import path from 'node:path';
 import postgres from 'postgres';
 import { expect, onTestFinished, test } from 'vitest';
 import { parse } from 'yaml';
-import { pgCtl } from '../../src/db/embedded.ts';
+import { MAJOR, pgCtl } from '../../src/db/embedded.ts';
 import { copyEmptyCluster } from '../helpers/empty-cluster.ts';
 
 const ROOT = path.resolve(import.meta.dirname, '../..');
@@ -64,6 +64,8 @@ test('set up online, the product signs in with its own password and those of the
   const root = postgres(`postgres://postgres:postgres@127.0.0.1:${port}/postgres`, { max: 1 });
   await root`create role slipway_admin login createdb createrole bypassrls password 'admin-for-this-test'`;
   await root`create database slipway owner slipway_admin`;
+  const [kind] = await root`select current_setting('server_version_num')::int / 10000 as major, pg_encoding_to_char(encoding) as encoding from pg_database where datname = 'slipway'`;
+  expect(kind).toEqual({ major: MAJOR, encoding: 'UTF8' });
 
   const url = (user: string, password: string) => `postgres://${user}:${encodeURIComponent(password)}@127.0.0.1:${port}/slipway`;
   const signIn = async (user: string, password: string) => {
