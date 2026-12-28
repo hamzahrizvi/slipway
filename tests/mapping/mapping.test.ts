@@ -1,9 +1,7 @@
-import * as fc from 'fast-check';
 import { describe, expect, it } from 'vitest';
 import type { HubSpotProperty, MappingDoc, StripeCustomer } from '../../src/core/types.ts';
-import { applyMapping, defaultMappings, turnBack, validateMapping } from '../../src/mapping/mapping.ts';
-import { reconcile } from '../../src/mapping/reconcile.ts';
-import type { Owner, Policy } from '../../src/mapping/reconcile.ts';
+import { applyMapping, defaultMappings, validateMapping } from '../../src/mapping/mapping.ts';
+import type { Owner } from '../../src/mapping/reconcile.ts';
 
 const customer: StripeCustomer = {
   id: 'cus_1',
@@ -81,6 +79,10 @@ describe('applyMapping', () => {
   it('skips null, missing and empty source values', () => {
     const sparse = { id: 'cus_2', email: null, name: '', phone: undefined, address: null };
     expect(applyMapping(defaultMappings().customer_to_contact, sparse)).toEqual({ stripe_customer_id: 'cus_2' });
+  });
+
+  it('does not take what every JavaScript object has for a value of the customer', () => {
+    expect(applyMapping(doc([{ from: 'metadata.constructor', to: 'note' }]), customer)).toEqual({});
   });
 
   it('gives a single-word name as first name and no last name', () => {
@@ -191,113 +193,5 @@ describe('validateMapping', () => {
       expect(named(two, { phone: 'both', city: 'hubspot' })).toEqual(['phone', 'city']);
       expect(named(two, { phone: 'both' })).toEqual([]);
     });
-  });
-});
-
-describe('turnBack', () => {
-  const mapping = defaultMappings().customer_to_contact;
-  /** Every mapped field as the mapping gives it, '' for an empty one: what both sides hold after a sync. */
-  const all = (c: StripeCustomer) => {
-    const out = applyMapping(mapping, c);
-    return Object.fromEntries(mapping.fields.map(({ to }) => [to, out[to] ?? '']));
-  };
-
-  it.each([
-    [{ firstname: 'Ada' }, { name: 'Ada Van Oost' }],
-    [{ lastname: 'Quill' }, { name: 'Mira Quill' }],
-    [{ firstname: 'Ada', lastname: 'Quill' }, { name: 'Ada Quill' }],
-    [{ firstname: '' }, { name: 'Van Oost' }],
-    [{ lastname: '' }, { name: 'Mira' }],
-    [{ firstname: '', lastname: '' }, { name: '' }],
-    [{ email: 'ada@example.test' }, { email: 'ada@example.test' }],
-    [{ phone: '+10000000002' }, { phone: '+10000000002' }],
-    [{ phone: '' }, { phone: '' }],
-    [{ city: 'Skagen' }, { address: { city: 'Skagen' } }],
-    [{ country: '' }, { address: { country: '' } }],
-    [{ city: 'Ghent', country: 'BE' }, { address: { city: 'Ghent', country: 'BE' } }],
-  ])('%o on the contact changes %o in Stripe and nothing else', (edit, want) => {
-    expect(turnBack(mapping, { ...all(customer), ...edit }, customer)).toEqual(want);
-    expect(turnBack(mapping, edit, customer)).toEqual(want); // also when only the changed fields are given
-  });
-
-  it('gives half an emoji as text that can be sent, and then has nothing left to change', () => {
-    const edit = { lastname: 'Half\ud83d', phone: '\ude00', city: 'Whole \u{1f600}' };
-    const change = turnBack(mapping, edit, customer);
-    expect(change).toEqual({ name: 'Mira Half\ufffd', phone: '\ufffd', address: { city: 'Whole \u{1f600}' } });
-    expect(() => encodeURIComponent(change.name! + change.phone)).not.toThrow();
-    const after = { ...customer, ...change, address: { ...customer.address!, ...change.address } };
-    expect(turnBack(mapping, edit, after)).toEqual({});
-  });
-
-  it('gives the same name there and back, for 1,000 random names with single spaces', async () => {
-    const word = fc.string({ unit: 'grapheme', minLength: 1, maxLength: 8 }).filter((w) => !/\s/.test(w));
-    const blank = { ...customer, name: null };
-    await fc.assert(
-      fc.property(fc.array(word, { minLength: 1, maxLength: 5 }), (words) => {
-        const name = words.join(' ');
-        expect(turnBack(mapping, applyMapping(mapping, { name }), blank)).toEqual({ name });
-      }),
-      { numRuns: 1_000 },
-    );
-  });
-
-  it('a first name of two words is added once, however often the two sides are looked at', () => {
-    // HubSpot owns the name and has no last name yet: that empty value wipes nothing, so it is never sent along.
-    const c = { ...customer, name: 'Mary Smith' };
-    expect(turnBack(mapping, { firstname: 'Mary Ann' }, c)).toEqual({ name: 'Mary Ann Smith' });
-    expect(turnBack(mapping, { firstname: 'Mary Ann' }, { ...c, name: 'Mary Ann Smith' })).toEqual({});
-  });
-
-  it('names come to rest with the two-way rule, whatever both sides held before', async () => {
-    const part = fc.constantFrom('', 'Mary', 'Mary Ann', 'Ann', 'Van  Oost', 'Smith');
-    const halves = fc.record({ firstname: part, lastname: part });
-    await fc.assert(
-      fc.property(fc.constantFrom<Owner>('stripe', 'hubspot', 'both'), fc.constantFrom<Policy>('stripe_wins', 'hubspot_wins', 'ask'),
-        fc.option(halves), halves, halves, (owner, policy, before, inStripe, inHubspot) => {
-          let c: StripeCustomer = { ...customer, name: `${inStripe.firstname} ${inStripe.lastname}` };
-          let hubspot: Record<string, string> = inHubspot;
-          let base: Record<string, string> = before ?? {};
-          const sync = () => {
-            const { firstname, lastname } = all(c);
-            const r = reconcile({ firstname: owner, lastname: owner }, base, { firstname: firstname!, lastname: lastname! }, hubspot, policy);
-            const change = turnBack(mapping, r.toStripe, c);
-            c = { ...c, name: change.name ?? c.name };
-            hubspot = { ...hubspot, ...r.toHubspot };
-            base = r.remember;
-            return { change, toHubspot: r.toHubspot };
-          };
-          for (let i = 0; i < 3; i++) sync();
-          expect(sync()).toEqual({ change: {}, toHubspot: {} });
-        }),
-      { numRuns: 2_000 },
-    );
-  });
-
-  it.each<[string, Partial<StripeCustomer>]>([
-    ['a plain customer', {}],
-    ['an email in capitals', { email: 'Mira@Example.TEST' }],
-    ['double spaces in the name', { name: ' Mira  Van  Oost ' }],
-    ['one word as a name', { name: 'Mira' }],
-    ['nothing filled in', { name: null, email: null, phone: null, address: null }],
-    ['half an emoji', { name: 'Half\ud83d Oost', phone: '\ude00' }],
-  ])('a contact as the mapping writes it gives no change and nothing to write: %s', (_name, part) => {
-    const c = { ...customer, ...part };
-    const stripe = all(c);
-    const hubspot = { ...stripe, email: stripe.email!.toLowerCase() }; // HubSpot keeps emails in small letters
-    expect(turnBack(mapping, hubspot, c)).toEqual({});
-    for (const owner of ['stripe', 'hubspot', 'both'] as const) {
-      const settings = Object.fromEntries(mapping.fields.map((f) => [f.to, owner]));
-      for (const base of [{}, stripe, hubspot]) {
-        const r = reconcile(settings, base, stripe, hubspot, 'ask');
-        expect([r.toStripe, r.toHubspot, r.ask]).toEqual([{}, {}, []]);
-      }
-    }
-  });
-
-  it('never gives our own id, a fixed value, half a name, a changed value or anything of a payment', () => {
-    expect(turnBack({ ...mapping, constants: { lifecyclestage: 'customer' } }, { stripe_customer_id: 'cus_2', lifecyclestage: 'lead' }, customer)).toEqual({});
-    expect(turnBack(doc([{ from: 'name', to: 'firstname', transform: 'first_name' }]), { firstname: 'Ada' }, customer)).toEqual({});
-    expect(turnBack(doc([{ from: 'address.country', to: 'country', transform: 'lower' }]), { country: 'be' }, customer)).toEqual({});
-    expect(turnBack(defaultMappings().payment_to_deal, { amount: '1.00', dealname: 'Other' }, customer)).toEqual({});
   });
 });
