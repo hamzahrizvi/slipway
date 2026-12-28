@@ -11,7 +11,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import EmbeddedPostgres from 'embedded-postgres';
 import postgres from 'postgres';
-import { expect, onTestFinished, test } from 'vitest';
+import { beforeAll, expect, onTestFinished, test } from 'vitest';
 import { parse } from 'yaml';
 
 const ROOT = path.resolve(import.meta.dirname, '../..');
@@ -47,12 +47,19 @@ async function edge(server: string): Promise<number> {
   return (gate.address() as AddressInfo).port;
 }
 
-test('set up online, the product signs in with its own password and those of the first migration are refused', { timeout: 120_000 }, async () => {
-  const databaseDir = mkdtempSync(path.join(tmpdir(), 'slipway-hosted-'));
-  const port = await freePort();
-  // As at Neon: the owner role is not a superuser. It may make databases and roles, and sees past row-level security.
-  const cluster = new EmbeddedPostgres({ databaseDir: path.join(databaseDir, 'data'), port, user: 'postgres', password: 'postgres', persistent: true, onLog: () => {}, onError: () => {} });
+const databaseDir = mkdtempSync(path.join(tmpdir(), 'slipway-hosted-'));
+let port: number;
+let cluster: EmbeddedPostgres;
+// Before the test's limit counts: writing the files of an empty cluster is most of the wait (83 of 111 seconds on a full PC),
+// and none of it is the product's.
+beforeAll(async () => {
+  port = await freePort();
+  cluster = new EmbeddedPostgres({ databaseDir: path.join(databaseDir, 'data'), port, user: 'postgres', password: 'postgres', persistent: true, onLog: () => {}, onError: () => {} });
   await cluster.initialise();
+}, 240_000);
+
+test('set up online, the product signs in with its own password and those of the first migration are refused', { timeout: 120_000 }, async () => {
+  // As at Neon: the owner role is not a superuser. It may make databases and roles, and sees past row-level security.
   await cluster.start();
   onTestFinished(async () => { await cluster.stop(); rmSync(databaseDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); });
   const root = postgres(`postgres://postgres:postgres@127.0.0.1:${port}/postgres`, { max: 1 });
