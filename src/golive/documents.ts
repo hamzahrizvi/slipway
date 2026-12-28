@@ -7,6 +7,7 @@ import type { Sql } from '../db/pool.ts';
 import { diagnose } from '../diagnosis/diagnose.ts';
 import { MAX_ATTEMPTS } from '../queue/jobs.ts';
 import { LEASE_MS, PROBE_EVERY_MS, SWEEP_GRACE_MS } from '../sync/engine.ts';
+import { connectionStates } from './connections.ts';
 import { describeRecords } from './records.ts';
 
 /** Names and emails in here come from other people's accounts, so everything goes through this. */
@@ -108,7 +109,7 @@ const EXAMPLES: Record<Cause, Partial<Evidence>> = {
 interface Now {
   liveAt: Date | null;
   accounts: string | null;
-  connections: { provider: string; status: string }[];
+  connections: Awaited<ReturnType<typeof connectionStates>>;
   open: { cause: Cause; detected_at: Date; affected: string[] }[];
   dead: { object_key: string; last_error: string | null }[];
   /** Whose records they are, by Stripe id. */
@@ -127,7 +128,10 @@ function runbook(now: Now): string {
   return `<h2>The connection</h2>${list([
     now.liveAt ? `Live since ${when(now.liveAt)}.` : 'Not live yet: changes in Stripe are stored and wait.',
     now.accounts ?? 'The accounts have not been checked yet.',
-    ...now.connections.map((c) => `${c.provider === 'stripe' ? 'Stripe' : 'HubSpot'} connection: ${c.status.replace('_', ', ')}.`),
+    ...now.connections.map((c) => [
+      `${c.provider === 'stripe' ? 'Stripe' : 'HubSpot'} connection: ${c.label}.`, ...(c.note ? [c.note] : []),
+      ...c.incidents.map((i) => `Open incident: ${CAUSE_TITLES[i.cause]}.`),
+    ].join(' ')),
   ])}
   <h2>What needs attention, as of this document</h2>${now.open.length || now.dead.length ? ul([
     ...now.open.map((i) => `Open incident since ${when(i.detected_at)}: ${h(CAUSE_TITLES[i.cause])}. Records: ${i.affected.map(named).join(', ') || 'none'}.`),
@@ -136,7 +140,7 @@ function runbook(now: Now): string {
   <h2>When something goes wrong</h2><p>The Incidents page names the cause. What each one looks like and what to do:</p>
   ${table(['Problem', 'What you see, for example', 'Whose side', 'What to do'], causes)}
   <h2>How to</h2>
-  <h3>Reconnect an account</h3><p>Connections page, Reconnect. Jobs that were held run by themselves afterwards. None of them has used up an attempt.</p>
+  <h3>Reconnect an account</h3><p>Connections page. Reconnect HubSpot renews the login. Reconnect Stripe renews the signing secret of its webhooks and nothing else: when Stripe refuses our key, Slipway needs a new key from Stripe. Jobs that were held run by themselves afterwards. None of them has used up an attempt.</p>
   <h3>Replay an incident</h3><p>Incidents page, Replay affected records. Each record is read from Stripe as it is at that moment and written to the same HubSpot record as before, so a replay is safe at any time and as often as you like.</p>
   <h3>Get a change through that was given up on</h3><p>Its incident names the record and the last error. Put that right, then Incidents page, Replay affected records. The incident closes once the record has gone through.</p>
   <h2>What it does by itself</h2>${list([
@@ -168,7 +172,7 @@ export async function renderDocument(sql: Sql, clock: Clock, tenantId: TenantId,
     return ['Runbook', runbook({
       liveAt: t!.live_at,
       accounts: gates.find((g) => g.id === 'credentials' && g.status === 'passed')?.evidence ?? null,
-      connections: await tx`select provider, status from connections order by provider desc`,
+      connections: await connectionStates(tx),
       open, dead,
       about: await describeRecords(tx, [...open.flatMap((i) => i.affected), ...dead.map((j) => j.object_key)]),
     }), t!] as const;

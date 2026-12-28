@@ -5,6 +5,11 @@ minor version is made when a piece of the [roadmap](ROADMAP.md) is finished.
 
 ## Unreleased
 
+- An incident leads to the place where it is put right
+- The tests do not run out of time while making their databases
+- Groundwork for two-way sync: a last name that Stripe never had is kept, and a value too long for Stripe waits for a person
+- Two faults at the same time are both named
+- Groundwork for two-way sync: one step decides everything about a contact, its name as one value
 - Trouble at Stripe itself raises an incident, and nothing is lost meanwhile
 - Groundwork for two-way sync: a contact's fields can be turned back into a Stripe customer's
 - A settings file and a one-page guide to host the demo on Render and Neon

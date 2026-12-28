@@ -587,6 +587,10 @@ test('with 20 customers and 20 payments, the record just changed is on the scree
   await together('Add customer', LONG);
   expect(await rows.count()).toBe(42);
 
+  // Slipway writes the outage's lines on a slower beat of its own. The last one is waited for before the next payment, or it
+  // now and then comes after that payment's line and takes its place at the top.
+  const outage = (line: string) => page.locator('.feed li').getByText(`${line}: Provider outage.`).waitFor({ timeout: 30_000 });
+  await outage('Slipway noticed'); // while it lasts: over sooner, it may never be noticed
   const before = await arrive();
   expect(before[2]).toContain(payment);
   await rows.nth(2).locator('code', { hasText: /^deal / }).waitFor();
@@ -599,6 +603,7 @@ test('with 20 customers and 20 payments, the record just changed is on the scree
   expect(await places()).toEqual(before);
 
   // Without a fault too, and with the longest name.
+  await outage('Resolved');
   await picker('Take a payment').selectOption({ label: LONG });
   await page.getByLabel('Amount in EUR').fill('52');
   await button('Take payment').click();
@@ -751,6 +756,68 @@ test('a slow answer from before a change does not take the changed record off th
   for (let n = 0; n < 20; n++) {
     expect(await first.innerText()).toContain('51.00 EUR');
     await page.waitForTimeout(20);
+  }
+});
+
+// ---------- an incident leads to the place where it is put right ----------
+
+test('on a phone: a wrong signature is waited for, then its incident leads to the button that ends it, and the card names it meanwhile', { timeout: 150_000 }, async () => {
+  const { page, button, goTo } = await live({ width: 390, height: 844 }, 11, 8);
+  const fits = async () => expect(await page.evaluate(SIDEWAYS)).toBe(0);
+  await button('Bad signature: off').click();
+  await page.locator('.feed').getByText(/Fault switched on: Bad signature\. Slipway notices after about half a minute\./).waitFor();
+  await button('Take payment').click();
+  await goTo('Incidents');
+  const none = page.getByText('No incidents so far. Some causes take up to a minute to be noticed.');
+  await none.waitFor({ timeout: 5_000 });
+  expect(await inView(none)).toBe(true);
+  await fits();
+  const incident = page.getByRole('article');
+  await incident.getByRole('heading', { name: /signature did not match/ }).waitFor({ timeout: 60_000 });
+  expect(await none.count()).toBe(0);
+  expect(await incident.getByText('Part of the demo').count()).toBe(0);
+  await fits();
+  await incident.getByRole('link', { name: 'Connections page' }).click();
+  const card = page.getByRole('article').filter({ has: page.getByRole('heading', { name: 'Stripe' }) });
+  await card.getByText('Connected, with a problem', { exact: true }).waitFor();
+  await fits();
+  await card.getByRole('link', { name: 'Webhook signature does not match' }).click();
+  await incident.getByRole('link', { name: 'Connections page' }).click();
+  await button('Reconnect Stripe').click();
+  await card.getByText('Connected', { exact: true }).waitFor({ timeout: 60_000 });
+  expect(await card.getByRole('link').count()).toBe(0);
+});
+
+test('a fault in the simulated HubSpot: the card says what a check found, and the incident says which fault stays on and where to switch it off', { timeout: 120_000 }, async () => {
+  const early = await (await visitor()).tab('break-it');
+  await early.button('Rate limit: off').click();
+  await early.button('Rate limit: on').waitFor();
+  await early.goTo('Go-live');
+  await early.button('Run this check').click();
+  await early.page.getByText(/HubSpot is turning calls away/).waitFor({ timeout: 30_000 });
+  await early.goTo('Connections');
+  await early.page.getByRole('article').getByText('Too many calls', { exact: true }).waitFor();
+
+  const { page, button, goTo } = await live({ width: 390, height: 844 }, 11, 8);
+  const incident = page.getByRole('article');
+  for (const [fault, title] of [['Field removed', 'A mapped field was removed or changed'], ['HubSpot down', 'Provider outage'], ['Rate limit', 'Rate limit reached']] as const) {
+    await button(`${fault}: off`).click();
+    await button(`${fault}: on`).waitFor();
+    await button('Take payment').click();
+    await goTo('Incidents');
+    await page.getByRole('link', { name: title }).click({ timeout: 30_000 });
+    await incident.locator('dd', { hasText: title }).waitFor();
+    const says = incident.locator('.note');
+    expect(await says.innerText()).toMatch(new RegExp(`^Part of the demo: .* until you switch off "${fault}" on Break it\\.$`));
+    expect(await page.evaluate(SIDEWAYS)).toBe(0);
+    await says.getByRole('link', { name: 'Break it' }).click();
+    await button(`${fault}: on`).click();
+    await button(`${fault}: off`).waitFor();
+    await goTo('Incidents');
+    await incident.waitFor();
+    await expect.poll(() => says.count(), soon).toBe(0);
+    await goTo('Break it');
+    await button('Take payment').waitFor();
   }
 });
 

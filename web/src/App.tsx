@@ -162,13 +162,6 @@ function Problem({ error, late, refusals, close }: Messages) {
 
 // ---------- 1. Connections ----------
 
-const CONNECTION_STATUS = {
-  active: ['ok', 'Connected'],
-  paused_auth: ['bad', 'Paused: login refused'],
-  paused_outage: ['wait', 'Paused: provider not answering'],
-  disconnected: ['bad', 'Disconnected'],
-} as const;
-
 function Connections() {
   const { data, act, messages } = useData(api.connections, 2000);
   return (
@@ -177,32 +170,34 @@ function Connections() {
       <p className="lead">The two accounts Slipway reads from and writes to.</p>
       <Problem {...messages} />
       <div className="cards">
-        {data?.map((c) => {
-          const [tone, label] = CONNECTION_STATUS[c.status];
-          return (
-            <article className="card" key={c.provider}>
-              <div className="row">
-                <h2>{PROVIDER[c.provider]}</h2>
-                <Mark tone={c.note && tone === 'ok' ? 'wait' : tone}>{c.note && tone === 'ok' ? 'Connected, with a problem' : label}</Mark>
-              </div>
-              <dl>
-                <dt>Account</dt>
-                <dd>{c.account}</dd>
-                <dt>Last event</dt>
-                <dd>{c.lastEvent && c.lastEventAt ? `${c.lastEvent}, ${when(c.lastEventAt)}` : 'None yet'}</dd>
-              </dl>
-              {c.note && <p className="note">{c.note}</p>}
-              <button type="button" onClick={(e) => act(api.reconnect(c.provider), e)}>
-                Reconnect {PROVIDER[c.provider]}
-              </button>
-              {/* Always there, so a screen reader hears what comes into it. */}
-              <p role="status">
-                {c.reconnectedAt && `${PROVIDER[c.provider]} was reconnected at ${time(c.reconnectedAt)}.`}
-                {c.stillDown && ` At that time ${PROVIDER[c.provider]} was still not answering, so changes wait until it does.`}
+        {data?.map((c) => (
+          <article className="card" key={c.provider}>
+            <div className="row">
+              <h2>{PROVIDER[c.provider]}</h2>
+              <Mark tone={c.tone}>{c.label}</Mark>
+            </div>
+            <dl>
+              <dt>Account</dt>
+              <dd>{c.account}</dd>
+              <dt>Last event</dt>
+              <dd>{c.lastEvent && c.lastEventAt ? `${c.lastEvent}, ${when(c.lastEventAt)}` : 'None yet'}</dd>
+            </dl>
+            {c.note && <p className="note">{c.note}</p>}
+            {c.incidents.map((i) => (
+              <p className="note" key={i.id}>
+                Open incident: <a href={`#/incidents/${i.id}`}>{CAUSE_TITLES[i.cause]}</a>
               </p>
-            </article>
-          );
-        })}
+            ))}
+            <button type="button" onClick={(e) => act(api.reconnect(c.provider), e)}>
+              Reconnect {PROVIDER[c.provider]}
+            </button>
+            {/* Always there, so a screen reader hears what comes into it. */}
+            <p role="status">
+              {c.reconnectedAt && `${PROVIDER[c.provider]} was reconnected at ${time(c.reconnectedAt)}.`}
+              {c.stillDown && ` At that time ${PROVIDER[c.provider]} was still not answering.`}
+            </p>
+          </article>
+        ))}
       </div>
     </section>
   );
@@ -565,6 +560,19 @@ function BreakIt() {
 
 const STATES = { open: ['bad', 'Open'], recovering: ['wait', 'Recovering'], resolved: ['ok', 'Resolved'] } as const;
 
+/** What to do, with the page it names as a link to it. */
+function Fix({ text }: { text: string }) {
+  const [before, after] = text.split('Connections page');
+  if (after === undefined) return text;
+  return (
+    <>
+      {before}
+      <a href="#/connections">Connections page</a>
+      {after}
+    </>
+  );
+}
+
 function Incidents({ id }: { id: string | undefined }) {
   const { data, act, messages } = useData(api.incidents, 2000);
   // The one that is open, else the one that was on the screen already: a new incident does not take its place.
@@ -591,7 +599,7 @@ function Incidents({ id }: { id: string | undefined }) {
         and gets an incident of its own, with the record and the last error: put that right, then replay it.
       </p>
       <Problem {...messages} />
-      {data?.length === 0 && <p>No incidents so far.</p>}
+      {data?.length === 0 && <p>No incidents so far. Some causes take up to a minute to be noticed.</p>}
       <div className="split">
         <ul className="list">
           {data?.map((i) => (
@@ -631,8 +639,16 @@ function Incidents({ id }: { id: string | undefined }) {
               <dt>Resolved</dt>
               <dd>{when(shown.resolvedAt)}</dd>
               <dt>What to do</dt>
-              <dd>{shown.fix}</dd>
+              <dd>
+                <Fix text={shown.fix} />
+              </dd>
             </dl>
+            {shown.demoFault && (
+              <p className="note">
+                <strong>Part of the demo:</strong> HubSpot is simulated here and has no screen of its own. The fault stays until you switch off
+                "{FAULTS[shown.demoFault].title}" on <a href="#/break-it">Break it</a>.
+              </p>
+            )}
             <h3>Affected records ({shown.affected.length})</h3>
             {shown.affected.length === 0 && <p>None: the problem was seen on a call that was not about one record.</p>}
             <ul className="plain">

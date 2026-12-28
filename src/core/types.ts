@@ -1,4 +1,5 @@
 // Shared contracts. Every module codes against these. Change deliberately, never in passing.
+import type { Trouble } from './connection.ts';
 
 export type Provider = 'stripe' | 'hubspot';
 export type TenantId = string; // uuid
@@ -326,18 +327,23 @@ export const SIDE_TITLES: Record<Side, string> = {
 };
 
 const UNTIL_OFF = 'It stays on until you switch it off';
-/** The ten faults, in plain words: the name on the button, and under it what happens, what sets it off and when it ends. */
-export const FAULTS: Record<FaultId, { title: string; simulates: string }> = {
+const HALF_A_MINUTE = 'Slipway notices after about half a minute.';
+const CRASH = 'The worker stops as it starts its next job. Slipway notices after about a minute.';
+/**
+ * The ten faults, in plain words: the name on the button, and under it what happens, what sets it off and when it ends.
+ * `slow`: what Activity adds when one that Slipway does not notice at once is switched on.
+ */
+export const FAULTS: Record<FaultId, { title: string; simulates: string; slow?: string }> = {
   duplicate_webhook: { title: 'Duplicate webhook', simulates: `Stripe sends every event more than once. Any change sets it off. ${UNTIL_OFF}.` },
   out_of_order: { title: 'Out of order', simulates: 'An event arrives after a newer event for the same record. A customer added or edited sets it off. It ends by itself once it has happened.' },
-  dropped_webhook: { title: 'Dropped webhook', simulates: `Stripe sends its events but none arrives. Any change sets it off. ${UNTIL_OFF}.` },
-  bad_signature: { title: 'Bad signature', simulates: `The Stripe signing secret was changed, so every webhook fails its signature check. Any change sets it off. ${UNTIL_OFF} or reconnect Stripe.` },
+  dropped_webhook: { title: 'Dropped webhook', simulates: `Stripe sends its events but none arrives. Any change sets it off. ${HALF_A_MINUTE} ${UNTIL_OFF}.`, slow: HALF_A_MINUTE },
+  bad_signature: { title: 'Bad signature', simulates: `The Stripe signing secret was changed, so every webhook fails its signature check. Any change sets it off. ${HALF_A_MINUTE} ${UNTIL_OFF} or reconnect Stripe.`, slow: HALF_A_MINUTE },
   auth_expired: { title: 'Expired login', simulates: `The HubSpot token has expired, so HubSpot refuses every call. Any change sets it off. ${UNTIL_OFF} or reconnect HubSpot.` },
   rate_limit: { title: 'Rate limit', simulates: `HubSpot refuses every call because too many were made. Any change sets it off. ${UNTIL_OFF}.` },
   provider_down: { title: 'HubSpot down', simulates: `Every call to HubSpot fails. Any change sets it off. ${UNTIL_OFF}.` },
   timeout_after_success: { title: 'Timeout after success', simulates: `HubSpot saves each write, but its first answer never comes back. Any change sets it off. ${UNTIL_OFF}.` },
   schema_drift: { title: 'Field removed', simulates: `A HubSpot admin deleted the deal name, a field that the mapping writes to. A payment sets it off; customers still sync. ${UNTIL_OFF}.` },
-  worker_crash: { title: 'Worker crash', simulates: 'The Slipway worker stops halfway through the next job. Any change sets it off. It ends by itself once it has happened.' },
+  worker_crash: { title: 'Worker crash', simulates: `${CRASH} Any change sets it off. It ends by itself once it has happened.`, slow: CRASH },
 };
 
 /** The answer key for each fault. Lab code and the scorer may read this; diagnosis must never import it. */
@@ -512,7 +518,7 @@ export const GATE_TITLES: Record<GateId, string> = {
   permissions: 'Permissions checked',
   required_fields: 'Required fields exist',
   mapping: 'Mapping valid',
-  dry_run: 'Dry run on 20 records',
+  dry_run: 'Dry run',
   test_run: 'Test run',
   sign_off: 'Named sign-off',
   live: 'Live',
@@ -538,6 +544,11 @@ export interface GoLive {
    * Passing 'live' is what lets the queue start on this customer's jobs.
    */
   check(tenantId: TenantId, gate: GateId, signedOffBy?: string): Promise<Gate[]>;
+  /**
+   * Asks one account, with the key or login on file, whether it takes our calls now. Null: it does. The call is kept and
+   * raises no incident, as those of the checks.
+   */
+  ask(tenantId: TenantId, provider: Provider): Promise<Trouble>;
   /** One of the hand-over documents as a complete HTML page. */
   document(tenantId: TenantId, id: DocumentId): Promise<string>;
 }
