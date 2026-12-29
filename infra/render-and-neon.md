@@ -15,8 +15,14 @@ on these two only. When a screen names anything else, stop there. Not tried on t
    When Render asks GitHub for access, add this repository and leave what is already there.
 4. Read the list Render shows. It must say that it creates **one** web service, `slipway`, on the Free plan, and
    nothing more. If it finds something in the workspace that matches, let it make a new one and never take over the old.
-   Paste the string from step 2 at `DATABASE_URL_ADMIN`. Render makes `APP_DB_PASSWORD` itself.
+   Paste the string from step 2 at `DATABASE_URL_ADMIN`. Render makes `APP_DB_PASSWORD` itself. The two test keys go at
+   `STRIPE_SECRET_KEY` (a sandbox's, `sk_test_...`) and `HUBSPOT_TOKEN`. Left empty, it is the demo alone.
 5. Press Deploy Blueprint. When the log of `slipway` says `listening on`, open the address at the top of its page.
+6. In the settings of the Blueprint set **Auto Sync to No**: Render applies a changed `render.yaml` before our checks have run.
+7. In the settings of the service `slipway` copy the **Deploy Hook**. On GitHub, in the repository: Settings > Secrets and
+   variables > Actions > New repository secret, name `RENDER_DEPLOY_HOOK`. It is a password: paste it nowhere else.
+
+Render asks for the keys only this once. To add or change one later: service `slipway`, Environment, then save and deploy.
 
 ## Which of Neon's two addresses, and who signs in
 
@@ -55,25 +61,30 @@ does all its work as `slipway_app`, at the same address. Never set `DATABASE_URL
 **What only these checks can tell.** Render says that every request passes through Cloudflare, and Cloudflare says that it
 writes the visitor's address into `CF-Connecting-IP`. Render's pages do not say that this header reaches the server,
 what becomes of a made-up one, or whether a made-up `X-Forwarded-For` is kept (the server does not read it). If check 3
-or 4 fails, give `VISITOR_ADDRESS_HEADER` the empty value `""` in `render.yaml`: all visitors then share one limit.
+or 4 fails, change the line `value: cf-connecting-ip` in `render.yaml` to `value: ""`. Once that commit's checks have passed,
+press Manual sync on the page of the Blueprint. All visitors then share one limit.
 
 ## Updates
 
-- Each commit on `main` whose checks passed is kept as the image `ghcr.io/hamzahrizvi/slipway:main`. Render does not
-  fetch it by itself yet. To update: service `slipway`, Manual Deploy > Deploy latest reference. It uses no build minutes.
-- A commit that changes `render.yaml` is applied by Render at once. To stop that, set Auto Sync to No in the settings of
-  the Blueprint.
-- **An update ends the visits under way.** For some seconds a visitor's changes stay Pending and Connections is empty.
-  Then the page says "This demo has ended and its customers were deleted. A new one has started", and they begin again.
+- **By themselves:** each commit on `main` whose checks passed goes online. The job `online` of its run on GitHub asks Render
+  for it, and is red when Render refuses. Only a changed `render.yaml` waits for you: press Manual sync on the Blueprint.
+- **An update ends the visits under way.** The old server works until the new one answers. Within ten seconds after that the
+  page says "This demo has ended and its customers were deleted. A new one has started", and the visitor begins again.
   With 15 updates spread over a day that cuts short about one in ten visits of ten minutes; with one a day, one in 140.
+- **Back to an earlier commit:** on GitHub, Actions > ci, open the run of that commit (up to 30 days old), and at its job
+  `online` press Re-run. Or at Render: service `slipway`, Deploys, Rollback beside it (up to 7 days). The next commit on
+  `main` goes online again all the same: to stay with the old one, stop the updates after it, or revert the commit on `main`.
+- **Stop the updates:** delete the secret `RENDER_DEPLOY_HOOK` on GitHub. Commits are still checked and kept, and the job says
+  "Not put online". To update by hand: service `slipway`, Manual Deploy > Deploy latest reference.
 
 ## Take it down, and put it back
 
+- **Stop the updates first,** as above, or every commit on `main` gets a red run.
 - **For a while:** service `slipway`, Settings, Suspend. To put it back: Resume.
 - **For good:** 1. At Render disconnect the Blueprint `slipway` first, or it makes the service again. 2. Delete the
   service `slipway`. 3. In Neon delete the project from step 1 if nothing but Slipway is in it: Settings > General. Neon
   can bring it back for 7 days. Nothing of value is lost: every customer in it is invented.
-- **To put it back:** steps 1 to 5 again. The address can be another one than before.
+- **To put it back:** steps 1 to 7 again. The address can be another one than before.
 
 The demo sleeps after 15 minutes without a visitor, and the next one waits about a minute. The free hours (750 a month)
 and the free traffic are counted for the whole Render workspace, so other things in it share them.

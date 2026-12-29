@@ -1,5 +1,5 @@
 // The composition root: the one place that joins the product to the lab for the public demo.
-// Settings come from the environment, all optional:
+// Settings come from the environment, all optional. `npm start`, and nothing else, adds those of a .env file when there is one:
 //   DATABASE_URL_ADMIN  the owner's connection, used for migrations. Absent: the local dev Postgres is started.
 //   DATABASE_URL        the product's connection (role slipway_app). Absent: the admin URL with that role and
 //                       APP_DB_PASSWORD, or the dev password that migration 001 gives the role.
@@ -13,6 +13,7 @@
 //   STRIPE_SECRET_KEY, HUBSPOT_TOKEN, PUBLIC_URL  the secret key of a Stripe sandbox, the token of a HubSpot test account and
 //                       the address at which the internet reaches this server. All three: the server also keeps one lasting
 //                       customer on those accounts (src/demo/lasting.ts). A Stripe key that is no test key stops the start.
+//   RENDER_EXTERNAL_URL  set by Render itself: the address of this server there. It stands in for PUBLIC_URL.
 //   STRIPE_API_URL, HUBSPOT_API_URL  where the two are called instead, for a trial against simulators behind web servers.
 //   PORT (8080), HOST (0.0.0.0), MAX_SANDBOXES (30), SANDBOX_TTL_MS (3600000)
 import { randomBytes } from 'node:crypto';
@@ -32,7 +33,7 @@ const quiet = { onnotice: () => {} };
 
 let accounts: ReturnType<typeof readAccounts>;
 try {
-  accounts = readAccounts(env, console.log);
+  accounts = readAccounts({ ...env, PUBLIC_URL: env.PUBLIC_URL || env.RENDER_EXTERNAL_URL }, console.log);
 } catch (e) {
   console.error((e as Error).message); // names the setting and never shows its value
   process.exit(1);
@@ -73,11 +74,16 @@ const app = buildServer({
   receiveStripe: lasting?.receive,
   logger: true,
 });
-console.log('demo customers left behind and deleted:', await deleteLeftoverSandboxes(sql));
+console.log('demo customers left behind and deleted:', await deleteLeftoverSandboxes(sql, clock.now()));
 const stopLoop = startLoop(app.worlds, { visits: { clock, of: app.visit } });
 
 for (const signal of ['SIGINT', 'SIGTERM'] as const) {
   process.once(signal, async () => {
+    // Render ends the process by force after 30 seconds. What this one had no time for, the next start puts right.
+    setTimeout(() => { console.error('stopped before everything had ended'); process.exit(1); }, 25_000).unref();
+    // A connection that gets its last answer from now on would stay open for over a minute, and the server with it.
+    setInterval(() => app.server.closeIdleConnections(), 250).unref();
+    setTimeout(() => app.server.closeAllConnections(), 10_000).unref(); // a request that does not end
     stopLoop();
     const resting = lasting?.stop();
     await app.close();

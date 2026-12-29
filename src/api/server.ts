@@ -5,7 +5,7 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { isIP } from 'node:net';
 import path from 'node:path';
 import Fastify from 'fastify';
-import type { FastifyRequest } from 'fastify';
+import type { FastifyReply, FastifyRequest } from 'fastify';
 import fastifyStatic from '@fastify/static';
 import type { Sql } from 'postgres';
 import { CAUSE_TITLES, FAULTS, TransportError } from '../core/types.ts';
@@ -62,6 +62,17 @@ interface Sandbox {
 
 const COOKIE = 'slipway_session';
 const EXPIRED = 'This sandbox has expired. Start a new one.';
+const DOCUMENT = '/api/golive/documents/:name';
+/** The page shows names typed by others. They are escaped, and this stops a script even if one got through. */
+const NO_SCRIPT = "default-src 'none'; style-src 'unsafe-inline'";
+/** A document opens in a tab of its own, so there the visitor reads the refusal itself. */
+const ENDED_PAGE = `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>This demo has ended - Slipway</title>
+<style>body{font:16px/1.5 system-ui,sans-serif;max-width:40rem;margin:2rem auto;padding:0 1rem;color:#111;background:#fff}</style>
+<h1>This demo has ended</h1>
+<p>The document was written from the records of a demo that is over, and they were deleted with it. A demo lasts an hour, or
+until Slipway is updated. In a new one you can go live again and open the document from there.</p>
+<p><a href="/#/go-live">Back to the demo</a></p></html>`;
 const WRITES_PER_WINDOW = 30;
 const WINDOW_MS = 10_000;
 const ROOT = path.resolve(import.meta.dirname, '../..');
@@ -110,13 +121,18 @@ export function buildServer(opts: ServerOptions) {
   const deleteExpired = () => {
     for (const tenantId of toDelete) {
       if (deleting.has(tenantId)) continue;
-      deleting.set(tenantId, withSystem(sql, (tx) => tx`delete from tenants where id = ${tenantId}`)
+      deleting.set(tenantId, Promise.resolve().then(() => withSystem(sql, (tx) => tx`delete from tenants where id = ${tenantId}`))
         .then(() => { toDelete.delete(tenantId); })
         .catch((err) => app.log.error(err, 'could not delete an expired demo customer; trying again'))
         .finally(() => { deleting.delete(tenantId); }));
     }
   };
-  app.addHook('onClose', async () => { await Promise.all(deleting.values()); });
+  // A server that stops takes its visitors' customers with it: no other server knows their cookies.
+  app.addHook('onClose', async () => {
+    for (const s of sandboxes.values()) s.expiresAt = 0;
+    dropExpired();
+    await Promise.all(deleting.values());
+  });
 
   const dropExpired = () => {
     const now = clock.now().getTime();
@@ -307,11 +323,20 @@ export function buildServer(opts: ServerOptions) {
     if (count > WRITES_PER_WINDOW) refuse(429, 'Too many changes in a short time. Wait a few seconds and try again.');
   });
 
+  /** The answer to a visitor without a demo: in words for the page, or as a page of its own where a document was asked for. */
+  const refusal = (req: FastifyRequest, reply: FastifyReply, error: string): string => {
+    const page = req.routeOptions.url === DOCUMENT;
+    reply.code(401).type(page ? 'text/html; charset=utf-8' : 'application/json; charset=utf-8');
+    if (page) reply.header('content-security-policy', NO_SCRIPT);
+    return page ? ENDED_PAGE : JSON.stringify({ error });
+  };
+
   // Our own refusals and Fastify's 4xx answers go out as written. Anything else is a fault of ours: logged, not shown.
   // A request that was under way when its sandbox expired fails because its customer is gone: that is an expiry, not a fault.
   app.setErrorHandler((err: { statusCode?: number; refusal?: boolean; message: string }, req, reply) => {
-    if (using.get(req)?.expired) return reply.status(401).send({ error: EXPIRED });
+    if (using.get(req)?.expired) return reply.send(refusal(req, reply, EXPIRED));
     const status = err.statusCode && (err.refusal || (err.statusCode >= 400 && err.statusCode < 500)) ? err.statusCode : 500;
+    if (status === 401) return reply.send(refusal(req, reply, err.message));
     if (status === 500) req.log.error(err);
     return reply.status(status).send({ error: status === 500 ? 'Something went wrong on the server.' : err.message });
   });
@@ -320,9 +345,7 @@ export function buildServer(opts: ServerOptions) {
   app.addHook('onSend', async (req, reply, payload) => {
     const s = using.get(req);
     if (s?.news === false && req.method !== 'GET') s.news = true;
-    if (!s?.expired) return payload;
-    reply.code(401).type('application/json; charset=utf-8');
-    return JSON.stringify({ error: EXPIRED });
+    return s?.expired ? refusal(req, reply, EXPIRED) : payload;
   });
 
   // ---------- sandbox ----------
@@ -424,12 +447,11 @@ export function buildServer(opts: ServerOptions) {
     return gates;
   });
 
-  app.get('/api/golive/documents/:name', async (req, reply) => {
+  app.get(DOCUMENT, async (req, reply) => {
     const { world } = visitor(req);
     const { name } = req.params as { name: string };
     if (name !== 'mapping' && name !== 'test-report' && name !== 'runbook') refuse(404, 'No such document.');
-    // The page shows names typed by others. They are escaped, and this stops a script even if one got through.
-    reply.header('content-security-policy', "default-src 'none'; style-src 'unsafe-inline'").type('text/html; charset=utf-8');
+    reply.header('content-security-policy', NO_SCRIPT).type('text/html; charset=utf-8');
     return world.golive.document(world.tenantId, name);
   });
 

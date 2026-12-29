@@ -67,8 +67,10 @@ every start gives `slipway_app` that password and leaves `slipway_lab` without o
 
 A demo sandbox is deleted when it expires: the server deletes its `tenants` row, which takes every row that hangs off it
 (`audit_log`, linked to nothing, keeps its rows). A request that was under way at that moment is answered `401` "has
-expired", whether it failed or read a customer with no rows left. When a server starts it deletes every tenant that has
-`expires_at`, since the sandboxes of a server that stopped have no visitor left; a tenant without it is never touched.
+expired", whether it failed or read a customer with no rows left. A server that is told to stop deletes its own sandboxes, as
+no other server knows their visitors. One that is cut off cannot, so a server that starts deletes every tenant whose
+`expires_at` is more than a minute ago. The others may belong to a server that still runs beside it, and a tenant without it
+is never touched.
 
 ## Queue rules
 
@@ -455,11 +457,12 @@ Without them it is the demo alone. It has been tried against the simulators behi
 |---|---|
 | `STRIPE_SECRET_KEY` | The secret key of a Stripe sandbox, `sk_test_` or `rk_test_`. Anything else stops the start, also when the others are missing |
 | `HUBSPOT_TOKEN` | The token of a HubSpot test account, with the scopes of the permissions check and `crm.schemas.contacts.write` and `crm.schemas.deals.write` |
-| `PUBLIC_URL` | Where the internet reaches this server. Stripe calls `/webhooks/stripe` there |
+| `PUBLIC_URL` | Where the internet reaches this server. Stripe calls `/webhooks/stripe` there. Not needed on Render, which sets its own `RENDER_EXTERNAL_URL` |
 | `STRIPE_API_URL`, `HUBSPOT_API_URL` | Only for a trial: a simulator behind a web server, called instead of the real one |
 
-They come from the environment only, and spaces and line breaks around them are cut off. With some of the three missing a log
-line says which, and the server starts without this customer.
+They come from the environment, and spaces and line breaks around them are cut off. On a developer machine `npm start` adds
+what a `.env` file in the checkout sets and the environment does not; the Docker image, the tests, the score and every other
+command do not read that file. With some of the three missing a log line says which, and the server starts without this customer.
 
 - **One customer:** its id is fixed and it has no `expires_at`. Every start gives it the keys of that start and lifts a pause for a
   refused key, because nobody can press Reconnect for it.
@@ -494,8 +497,14 @@ plan. `infra/render-and-neon.md` says how to put it online, take it down and put
 - **The limit on changes** (30 in ten seconds) counts by the address in the header that `VISITOR_ADDRESS_HEADER` names,
   which the gateway before the server must overwrite: `cf-connecting-ip` on Render, `x-visitor-address` on AWS. When it is
   not one plain address, the connection's own counts, which is the gateway's, so such visitors share one limit.
-- **An update** starts the new server beside the old one. The new one deletes the old one's visitors, so for some seconds
-  their changes stay `Pending`; once Render sends them to the new server, the page says that the demo has ended and starts another.
+- **Online by itself:** the last job of `ci.yml` asks Render, through its deploy address (the secret `RENDER_DEPLOY_HOOK`), to
+  run the image of exactly that commit. Only a push to `main` whose checks passed gets there. Without the secret it says so and
+  stays green; a refusal, or no answer, makes the run fail.
+- **An update** starts the new server beside the old one, which keeps its visitors until Render sends their requests to the new one.
+  Then the page says that the demo has ended and starts another: within half a second on Break it, two on Connections and
+  Incidents and ten on Go-live and Score, which go on showing the old demo until then. A minute later Render stops the old
+  server with `SIGTERM` and gives it 30 seconds. It answers what it is answering, cuts off after 10 seconds what does not end,
+  deletes its visitors' customers, and ends after 25 seconds at the latest.
 - **AWS:** the Terraform files in `infra` are written and validated, and not running. Only a person can start `deploy.yml`.
 
 ## The score

@@ -19,3 +19,9 @@ services:
         value: cf-connecting-ip
       - key: MAX_SANDBOXES # visitors at once: measured to fit 512 MB and a tenth of a processor, see SPEC.md
         value: 30
+      # The customer on real test accounts, see SPEC.md. With one of the two empty the server is the demo alone. Render gives
+      # the server its public address by itself.
+      - key: STRIPE_SECRET_KEY # the secret key of a Stripe sandbox, sk_test_...
+        sync: false
+      - key: HUBSPOT_TOKEN # the token of a HubSpot test account
+        sync: false
