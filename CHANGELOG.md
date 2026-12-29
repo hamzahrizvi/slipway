@@ -5,6 +5,7 @@ minor version is made when a piece of the [roadmap](ROADMAP.md) is finished.
 
 ## Unreleased
 
+- A change on main whose checks passed goes live on the demo by itself
 - The browser tests give the same result on a busy computer as on a quiet one, and a failure shows its page
 - One lasting customer can be connected to real Stripe and HubSpot test accounts
 - The tests and the local demo run on Postgres 18 in UTF-8, so names in any script reach HubSpot
