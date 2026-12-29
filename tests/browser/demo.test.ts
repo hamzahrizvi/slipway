@@ -1,11 +1,11 @@
 // The whole demo, as a visitor walks it; a change that is refused, and one that is made. Every step presses what a person
 // would press and waits for what they would read, so a missing button or result stops the walk there, and the error names it.
 import type { Locator } from 'playwright-core';
-import { expect, onTestFailed, onTestFinished, test } from 'vitest';
+import { expect, onTestFinished, test } from 'vitest';
 import { GATE_TITLES } from '../../src/core/types.ts';
 import { inView, LONG, SIDEWAYS, soon, startDemo } from './start-demo.ts';
 
-const demo = startDemo();
+const demo = startDemo([1, 1, 1]);
 // HOLD_FIRST_JOB=1 forces the case that otherwise happens now and then, just after go-live: a job for the first customer
 // is still waiting when the login is broken, so the incident lists two records and not one. The job is put back for an
 // hour before the login is broken and made due once it is, so nothing is skipped or slowed: it is a trial, not a pause.
@@ -13,7 +13,7 @@ const holdFirstJob = process.env.HOLD_FIRST_JOB === '1';
 
 // The time limit is part of what is promised: the walk itself stays under a minute.
 test('a visitor takes the customer live, breaks the connection, puts it right and replays the incident', { timeout: 60_000 }, async () => {
-  const page = await demo.browser.newPage();
+  const page = await (await demo.visitor()).empty();
   // A step waits at most 30 seconds, and never past 57 of the walk's 60: so a step that never comes fails with its own
   // name (the button, the line) and not with the limit of the whole test. Playwright fixes a wait's limit when it
   // starts, so the limit is renewed twice a second.
@@ -22,8 +22,6 @@ test('a visitor takes the customer live, breaks the connection, puts it right an
   page.setDefaultTimeout(left());
   const renew = setInterval(() => page.setDefaultTimeout(left()), 500);
   onTestFinished(() => clearInterval(renew));
-  // What the visitor was looking at when it stopped, next to the step the error names.
-  onTestFailed(async () => console.error('the page when it stopped:', page.url(), await page.locator('main').innerText().catch(String)));
   const broken: string[] = [];
   page.on('pageerror', (e) => broken.push(e.message));
 
@@ -126,11 +124,10 @@ test('a visitor takes the customer live, breaks the connection, puts it right an
 // A refused change says why, and the message stays until the next change works or it is closed. The refusals on the
 // pages other than Break it are made by the browser's own routing, because a fresh sandbox cannot be made to refuse them.
 test('a refused change keeps its message, and a page that cannot load shows its message only until it can', { timeout: 60_000 }, async () => {
-  const page = await demo.browser.newPage({ viewport: { width: 390, height: 844 } });
+  const page = await (await demo.visitor({ width: 390, height: 844 })).empty();
   page.setDefaultTimeout(15_000);
   page.on('console', (m) => m.type() === 'error' && console.error('console:', m.text()));
   page.on('pageerror', (e) => console.error('pageerror:', e.message));
-  onTestFailed(async () => console.error('the page when it stopped:', page.url(), await page.locator('body').innerText().catch(String)));
   const alerts = page.getByRole('alert');
   const refuse = (url: string, status = 409) => page.route(url, (r) => r.request().method() === 'GET' ? r.fallback() : r.fulfill({ status, json: { error: 'Refused for the test.' } }));
   const open = (name: string) => page.getByRole('navigation').getByRole('link', { name, exact: true }).click();

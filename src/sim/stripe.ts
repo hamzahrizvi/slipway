@@ -340,6 +340,10 @@ export function createStripeSim(opts: { clock: Clock; seed: number; retrySchedul
       return json(200, endpoint);
     }
 
+    if (route === 'GET webhook_endpoints' && !id) {
+      return page(endpoints.map(({ secret: _, ...shown }) => shown).reverse(), query, 'webhook_endpoint'); // the secret is told once, at creation
+    }
+
     // Deleting an endpoint is how a customer cures a rotated secret: delete the old one, create a new one.
     if (route === 'DELETE webhook_endpoints' && id) {
       const index = endpoints.findIndex((e) => e.id === id);

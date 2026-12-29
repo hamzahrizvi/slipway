@@ -2,7 +2,7 @@
 import { expect, test } from 'vitest';
 import { inView, soon, startDemo } from './start-demo.ts';
 
-const demo = startDemo();
+const demo = startDemo([1, 5, 5, 1, 6]);
 const AWAY = 'Problem: The demo cannot be reached just now. It may be being updated. Try again in a few minutes.';
 const ENDED = /^This demo has ended and its customers were deleted\. A new one has started/;
 const PAGE_NAMES = ['Connections', 'Go-live', 'Break it', 'Incidents', 'Score'];
