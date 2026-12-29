@@ -25,7 +25,7 @@ it says that the demo may be waking up, or that a go-live check is still running
 | `POST /api/connections/:provider/reconnect` | none | `Connection` (the reconnected one); `409` for `stripe` while Stripe refuses our key, and then nothing was renewed |
 | `GET /api/golive` | none | `Gate[]`, all eight, in checklist order |
 | `POST /api/golive/:gate/check` | `{ signedOffBy?: string }` (required for `sign_off`) | `Gate[]` after the check; `409` if an earlier gate has not passed |
-| `GET /api/golive/documents/:name` | none | An HTML page: `mapping`, `test-report` or `runbook` |
+| `GET /api/golive/documents/:name` | none | An HTML page: `mapping`, `test-report` or `runbook`. Its `401` is a page too: the demo has ended, with a link back |
 | `GET /api/lab` | none | `LabState` |
 | `POST /api/lab/customers` | `{ name: string, email: string }` | `LabState` |
 | `PATCH /api/lab/customers/:id` | `{ name?: string, email?: string }` | `LabState` |

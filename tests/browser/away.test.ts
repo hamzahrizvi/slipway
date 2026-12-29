@@ -1,8 +1,11 @@
 // The demo has ended, is waking up, or is away, or nobody looks at it.
-import { expect, test } from 'vitest';
+import { createServer, request } from 'node:http';
+import { expect, onTestFinished, test } from 'vitest';
+import { listen } from '../contract/world.ts';
+import { startServer } from '../helpers/server.ts';
 import { inView, soon, startDemo } from './start-demo.ts';
 
-const demo = startDemo([1, 1, 5, 5, 1, 6]);
+const demo = startDemo([1, 1, 5, 1, 5, 1, 6]);
 const AWAY = 'Problem: The demo cannot be reached just now. It may be being updated. Try again in a few minutes.';
 const ENDED = /^This demo has ended and its customers were deleted\. A new one has started/;
 const PAGE_NAMES = ['Connections', 'Go-live', 'Break it', 'Incidents', 'Score'];
@@ -115,6 +118,61 @@ test('a demo that has ended: the page says so until the line is closed, and show
   await page.getByRole('row').filter({ hasText: 'Ilse Brandvold' }).first().waitFor();
   await page.waitForTimeout(1_500);
   expect(await alerts.count()).toBe(0);
+});
+
+test('an update: a page left open says without a reload that its demo has ended, and so does a document asked for from it', { timeout: 120_000 }, async () => {
+  // As at Render: one address, whose visits go to the first server and then, while that one still runs, to the second.
+  const { server, listening } = await startServer(demo, {});
+  await listening;
+  let now = demo.address;
+  const gate = createServer((req, res) => {
+    req.pipe(request(now + req.url, { method: req.method, headers: req.headers }, (answer) => {
+      res.writeHead(answer.statusCode!, answer.headers);
+      answer.pipe(res);
+    }).on('error', () => res.destroy()));
+  });
+  const address = `http://127.0.0.1:${await listen(gate)}/`;
+  onTestFinished(() => { gate.close(); gate.closeAllConnections(); });
+
+  const { context, empty } = await demo.visitor();
+  const page = await empty();
+  page.setDefaultTimeout(15_000);
+  const button = (name: string) => page.getByRole('button', { name, exact: true });
+  const passed = page.locator('main').getByText('Passed', { exact: true });
+  const goLive = async () => {
+    await button('Run the remaining checks').click();
+    await page.getByLabel('Name of the person signing off').fill('Ada Example');
+    await button('Record sign-off').click();
+    await button('Go live').click();
+    await passed.nth(7).waitFor();
+  };
+  /** Presses the link of a document, and gives the tab it opens when that says that the demo has ended. */
+  const refusedDocument = async (name: string) => {
+    const opened = context.waitForEvent('page');
+    await page.getByRole('link', { name, exact: true }).click();
+    const tab = await opened;
+    await tab.getByRole('heading', { name: 'This demo has ended', exact: true }).waitFor(soon);
+    expect(await tab.locator('body').innerText()).not.toMatch(/error|[{}]/);
+    return tab;
+  };
+  await page.goto(`${address}#/go-live`);
+  await goLive();
+  await page.evaluate('window.sameLoad = true');
+
+  now = server.address;
+  await refusedDocument('runbook'); // before the page itself has noticed
+  const line = page.getByRole('alert').getByText(ENDED);
+  await line.waitFor();
+  expect(await page.getByRole('alert').count()).toBe(1);
+  await goLive();
+  expect(await page.evaluate('window.sameLoad')).toBe(true);
+
+  // The hour is over, and the browser has dropped the cookie with it. The way back leads to a new demo.
+  await context.clearCookies();
+  const tab = await refusedDocument('test report');
+  await tab.getByRole('link', { name: 'Back to the demo' }).click();
+  await tab.getByRole('heading', { level: 1, name: 'Go-live' }).waitFor(soon);
+  await tab.getByRole('button', { name: 'Run the remaining checks' }).waitFor(soon);
 });
 
 test('while the server is away every page says so under its heading, in plain words, until it is back', { timeout: 120_000 }, async () => {
