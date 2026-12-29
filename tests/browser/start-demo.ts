@@ -133,13 +133,16 @@ export function startDemo(tabs: number[]) {
       }));
       return { b, visitors };
     };
+    let two = false;
     const second = sleep(60_000, undefined, { ref: false }).then(async () => {
       if (started || over) return new Promise<never>(() => {});
+      two = true;
       console.error('the browser is not ready after a minute, another one is started');
       await report(browser?.contexts() ?? []);
       return open();
     });
-    ({ b: browser, visitors: ready } = await Promise.race([open(), second]));
+    // The first one can still give up while the second one starts: that is then no reason to fail.
+    ({ b: browser, visitors: ready } = await Promise.race([open().catch((e) => { if (two) return second; throw e; }), second]));
     started = true;
   }, 240_000);
 
@@ -153,10 +156,12 @@ export function startDemo(tabs: number[]) {
   }, 240_000);
 
   beforeEach(() => steps.forget());
-  // Before the pages are closed, and here for all of them: a test may stop before it has any.
+  // Before the pages are closed, and here for all of them: a test may stop before it has any. While
+  // they close, the browser may stand still: waited for here, that is not taken from the next test's time. But not for longer
+  // than this may take: on a full processor it took over a minute, and a test that had passed failed on it.
   afterEach(async ({ task }) => {
     if (task.result?.state === 'fail') await report(used);
-    await Promise.all(used.splice(0).map((c) => c.close()));
+    await Promise.race([Promise.all(used.splice(0).map((c) => c.close())), sleep(45_000, undefined, { ref: false })]);
   });
 
   // The answers to a press, on a slow or lost connection, with the keyboard, and in two tabs. Each part has a visitor of its own.
