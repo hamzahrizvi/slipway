@@ -60,12 +60,13 @@ async function until(what: string, so: () => unknown, ms = 30_000): Promise<numb
   return Date.now() - from;
 }
 
+// A start takes 2 seconds, and took 40 on a full PC whose packages had just been installed: the limit of hosted.test.ts.
 test('a live key stops the start, with a message that says why and does not show it', async () => {
   const { server } = await run({ STRIPE_SECRET_KEY: 'sk_live_madeup1' });
   expect(await server.gone).toEqual([1, null]);
   expect(server.said).toContain('live key');
   expect(server.said).not.toContain('madeup1');
-}, 60_000);
+}, 120_000);
 
 test('without the settings there is no lasting customer and no webhook address', async () => {
   const { server, listening } = await run({});
@@ -73,7 +74,7 @@ test('without the settings there is no lasting customer and no webhook address',
   expect(server.said).not.toContain('lasting');
   expect((await fetch(`${server.address}/webhooks/stripe`, { method: 'POST', body: '{}' })).status).toBe(404);
   expect(await db.admin`select 1 from tenants`).toHaveLength(0);
-}, 60_000);
+}, 120_000);
 
 test('the lasting customer on the real server', { timeout: 240_000 }, async () => {
   const stripe = createStripeSim({ clock, seed: 9 });
