@@ -8,7 +8,7 @@
 import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import type { TestProject } from 'vitest/node';
-import { dropListed, startDb } from '../../src/db/embedded.ts';
+import { dropListed, makeCluster, startDb } from '../../src/db/embedded.ts';
 
 const MODULES = path.resolve(import.meta.dirname, '../../node_modules');
 const CACHE = path.join(MODULES, '.cache');
@@ -24,8 +24,7 @@ export default async function setup(project: TestProject): Promise<void> {
   if (existsSync(FINISHED)) return;
   mkdirSync(CACHE, { recursive: true });
   const dir = mkdtempSync(path.join(CACHE, 'empty-cluster-'));
-  const { default: EmbeddedPostgres } = await import('embedded-postgres');
-  await new EmbeddedPostgres({ databaseDir: path.join(dir, 'data'), user: 'postgres', password: 'postgres', persistent: true, onLog: () => {}, onError: () => {} }).initialise();
+  await makeCluster(path.join(dir, 'data'));
   writeFileSync(FINISHED, path.basename(dir));
 }
 
