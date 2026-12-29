@@ -502,9 +502,9 @@ plan. `infra/render-and-neon.md` says how to put it online, take it down and put
   stays green; a refusal, or no answer, makes the run fail.
 - **An update** starts the new server beside the old one, which keeps its visitors until Render sends their requests to the new one.
   Then the page says that the demo has ended and starts another: within half a second on Break it, two on Connections and
-  Incidents and ten on Go-live and Score, which go on showing the old demo until then. A minute later Render stops the old
-  server with `SIGTERM` and gives it 30 seconds. It answers what it is answering, cuts off after 10 seconds what does not end,
-  deletes its visitors' customers, and ends after 25 seconds at the latest.
+  Incidents and ten on the first page, Go-live and Score, which go on showing the old demo until then. A minute later
+  Render stops the old server with `SIGTERM` and gives it 30 seconds. It answers what it is answering, cuts off after
+  10 seconds what does not end, deletes its visitors' customers, and ends after 25 seconds at the latest.
 - **AWS:** the Terraform files in `infra` are written and validated, and not running. Only a person can start `deploy.yml`.
 
 ## The score
