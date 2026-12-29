@@ -209,6 +209,59 @@ describe('objects', () => {
     expect(keyGone.json.message).toContain('"error":"PROPERTY_DOESNT_EXIST","name":"stripe_customer_id"');
   });
 
+  describe('an archived property that is put back', () => {
+    const list = async () => (await call('GET', '/crm/v3/properties/contacts')).json.results as { name: string; createdAt?: string }[];
+    const city = async (id: string) => (await call('GET', `/crm/v3/objects/contacts/${id}?properties=city,plan`)).json.properties;
+    let old: string;
+    let bare: string;
+    beforeEach(async () => {
+      await call('POST', '/crm/v3/properties/contacts', { ...uniqueProp('plan'), hasUniqueValue: false });
+      old = (await upsert('contacts', 'email', 'a@b.test', { city: 'Oldtown', plan: 'gold' })).json.results[0].id;
+      bare = (await upsert('contacts', 'email', 'c@d.test')).json.results[0].id;
+      nowMs += 60_000;
+      for (const name of ['city', 'plan']) sim.admin.archiveProperty('contacts', name);
+      nowMs += 60_000;
+    });
+
+    it('restored: every record has its old value again, and the property its old creation date', async () => {
+      expect(await city(old)).toEqual({});
+      const gone = sim.admin.createContact({ email: 'e@f.test' });
+      for (const name of ['city', 'plan', 'never_there']) sim.admin.restoreProperty('contacts', name);
+      expect(await city(old)).toEqual({ city: 'Oldtown', plan: 'gold' });
+      expect(await city(bare)).toEqual({});
+      expect(await city(gone.id)).toEqual({});
+      expect((await list()).find((p) => p.name === 'plan')!.createdAt).toBe('2030-01-01T00:00:00.000Z');
+      expect((await list()).find((p) => p.name === 'city')).not.toHaveProperty('createdAt');
+      expect((await list()).map((p) => p.name)).not.toContain('never_there');
+      expect((await call('PATCH', `/crm/v3/objects/contacts/${old}`, { properties: { city: 'Newtown' } })).status).toBe(200);
+
+      // Restoring what is there already changes nothing.
+      sim.admin.restoreProperty('contacts', 'city');
+      expect(await city(old)).toEqual({ city: 'Newtown', plan: 'gold' });
+      expect((await list()).filter((p) => p.name === 'city')).toHaveLength(1);
+    });
+
+    it('made anew under the same name: empty on every record, with a new creation date, and the old one is not to be had back', async () => {
+      await call('POST', '/crm/v3/properties/contacts', { ...uniqueProp('plan'), hasUniqueValue: false });
+      sim.admin.restoreProperty('contacts', 'plan');
+      expect(await city(old)).toEqual({});
+      expect((await list()).filter((p) => p.name === 'plan')).toMatchObject([{ createdAt: '2030-01-01T00:02:00.000Z' }]);
+    });
+  });
+
+  it('batch read returns the records it has with the properties asked for, and names the ones it has not', async () => {
+    const id = (await upsert('contacts', 'email', 'a@b.test', { city: 'Oldtown', firstname: 'Ada' })).json.results[0].id;
+    const read = (ids: string[]) => call('POST', '/crm/v3/objects/contacts/batch/read', { inputs: ids.map((x) => ({ id: x })), properties: ['city'] });
+    expect(await read([id])).toMatchObject({ status: 200, json: { status: 'COMPLETE' } });
+    expect((await read([id])).json.results).toMatchObject([{ id, properties: { city: 'Oldtown' } }]);
+    expect((await read([id])).json.results[0].properties).toEqual({ city: 'Oldtown' });
+    const some = await read([id, '999']);
+    expect(some.status).toBe(207);
+    expect(some.json).toMatchObject({ results: [{ id }], numErrors: 1, errors: [{ category: 'OBJECT_NOT_FOUND', context: { ids: ['999'] } }] });
+    expect((await read([])).status).toBe(400);
+    expect((await read(Array(101).fill(id))).status).toBe(400);
+  });
+
   it('a renamed property keeps its values under the new name and refuses the old one', async () => {
     const made = await upsert('contacts', 'stripe_customer_id', 'cus_1', { city: 'Oldtown' });
     const id = made.json.results[0].id;

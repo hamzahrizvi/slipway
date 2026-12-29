@@ -20,29 +20,34 @@ const { values } = parseArgs({
     stories: { type: 'string' }, story: { type: 'string' }, pairs: { type: 'string' }, pair: { type: 'string' },
   },
 });
-const whole = (name: string, value: string | undefined, fallback: number): number => {
-  const n = value === undefined ? fallback : Number(value);
-  if (!Number.isInteger(n) || n < 0) throw new Error(`--${name} must be a whole number`);
-  return n;
+const startedAt = new Date();
+const whole = (name: Exclude<keyof typeof values, 'record'>, fallback = 0): number => {
+  const text = values[name] ?? String(fallback);
+  if (!/^\d+$/.test(text) || !Number.isSafeInteger(Number(text))) throw new Error(`--${name} must be a whole number`);
+  return Number(text);
 };
+// All of them now, before any database is made: whoever is refused leaves nothing behind.
+const given = {
+  seed: whole('seed', startedAt.getTime() % 2 ** 31), faults: whole('faults', 50), world: whole('world'),
+  stories: whole('stories'), story: whole('story'), pairs: whole('pairs'), pair: whole('pair'),
+};
+const { seed } = given;
 
 const LANES = 4;
 const one = values.world !== undefined || values.story !== undefined || values.pair !== undefined;
 const dbs = await Promise.all(Array.from({ length: one ? 1 : LANES }, createTestDb));
-const startedAt = new Date();
-const seed = whole('seed', values.seed, startedAt.getTime() % 2 ** 31);
 const seconds = () => Math.round((Date.now() - startedAt.getTime()) / 1000);
 try {
   if (values.world !== undefined) {
-    console.log(JSON.stringify(await playWorld(dbs[0]!.sql, whole('world', values.world, 0)), null, 2));
+    console.log(JSON.stringify(await playWorld(dbs[0]!.sql, given.world), null, 2));
   } else if (values.story !== undefined) {
-    const story = await playStory(dbs[0]!.sql, whole('story', values.story, 0));
+    const story = await playStory(dbs[0]!.sql, given.story);
     console.log(told(story));
     console.log(`Left out of the stories: ${LEFT_OUT}.`);
     if (story.wrong.length) process.exitCode = 1;
   } else if (values.stories !== undefined) {
     const stories = await runStories({
-      lanes: dbs.map((d) => d.sql), seed, stories: whole('stories', values.stories, 0),
+      lanes: dbs.map((d) => d.sql), seed, stories: given.stories,
       onStory: (played) => { if (played.length % 100 === 0) console.log(`${played.length} stories, ${played.filter((s) => s.wrong.length).length} failed, ${seconds()} s`); },
     });
     const failed = stories.filter((s) => s.wrong.length);
@@ -51,12 +56,12 @@ try {
     console.log(`Left out of the stories: ${LEFT_OUT}.`);
     if (failed.length || !stories.length) process.exitCode = 1;
   } else if (values.pair !== undefined) {
-    const pair = await playPair(dbs[0]!.sql, whole('pair', values.pair, 0));
+    const pair = await playPair(dbs[0]!.sql, given.pair);
     console.log(JSON.stringify(pair, null, 2));
     if (!passed(pair)) process.exitCode = 1;
   } else if (values.pairs !== undefined) {
     const pairs = await runPairs({
-      lanes: dbs.map((d) => d.sql), seed, pairs: whole('pairs', values.pairs, 0),
+      lanes: dbs.map((d) => d.sql), seed, pairs: given.pairs,
       onPair: (played) => { if (played.length % 50 === 0) console.log(`${played.length} pairs, ${seconds()} s`); },
     });
     const failed = pairs.filter((p) => !passed(p));
@@ -72,7 +77,7 @@ try {
     if (failed.length || !pairs.length) process.exitCode = 1;
   } else {
     const run = await runScore({
-      lanes: dbs.map((d) => d.sql), seed, startedAt, faults: whole('faults', values.faults, 50),
+      lanes: dbs.map((d) => d.sql), seed, startedAt, faults: given.faults,
       onWorld: (done) => { if (done.length % 50 === 0) console.log(`${done.length} faults, ${done.filter((e) => e.correct).length} named correctly`); },
     });
     console.table(run.byFault);
