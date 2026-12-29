@@ -2,7 +2,7 @@
 import { expect, test } from 'vitest';
 import { inView, SIDEWAYS, soon, startDemo } from './start-demo.ts';
 
-const demo = startDemo();
+const demo = startDemo([1, 1, 1, 1, 1, 1, 1]);
 const PHONE = { width: 390, height: 844 };
 const WIDE = { width: 1280, height: 800 };
 const STEPS = ['Go live', 'Take a payment', 'Break it', 'Read the incident'];
