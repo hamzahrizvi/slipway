@@ -118,7 +118,10 @@ export async function openLasting(opts: { sql: Sql; clock: Clock; accounts: Acco
     // that is seen in the list is deleted, because its secret is lost: what is made after that needs a new key.
     if (!good && (others.length || !has.webhookTry)) has = await file({ webhookTry: randomUUID() });
     for (const { id } of others) await unlessGone(stripe.deleteWebhookEndpoint(id));
-    if (good) return;
+    if (good) {
+      secret = has.webhookSecret; // another server may have made it since this one started
+      return;
+    }
     try {
       const made = await stripe.createWebhookEndpoint(url, STRIPE_EVENTS, has.webhookTry);
       if (!made.secret) throw new Error('Stripe gave no signing secret'); // the next try finds it in the list and replaces it

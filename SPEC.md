@@ -470,7 +470,8 @@ line says which, and the server starts without this customer.
   checklist: this customer has no page, and starting the server with its keys is the word to go.
 - **One registration at Stripe.** Stripe tells a signing secret once, so a registration for our address whose secret is not on file
   is deleted and made anew. A lost answer is asked for again under the same idempotency key. A registration that is on file, for the
-  same address and enabled, is kept. So two servers with databases of their own must not share an address and a Stripe account.
+  same address and enabled, is kept, and a server that starts while another sets up takes that one's signing secret from the file.
+  Two servers with databases of their own must not share an address and a Stripe account.
 - **When someone changes the signing secret at Stripe,** the sweep brings the changes in, half a minute later. To put it right, delete
   the registration at Stripe and start the server again.
 - **Webhooks:** the signature is checked over the body as it came, up to 256 KB, before the database is asked for anything. Until

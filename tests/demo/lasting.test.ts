@@ -178,6 +178,31 @@ it('a registration that Stripe carries out late, after the set-up has asked agai
   expect(await s.inbox()).toEqual(['accepted', 'accepted']);
 });
 
+it('a server that starts while another is still setting up takes Stripe\'s webhooks too, once it says it is set up', async () => {
+  const s = setup();
+  let answer = () => {};
+  s.wire.stripe = async (req, next) => {
+    if (req.method === 'POST') await new Promise<void>((done) => { answer = done; });
+    return next(req);
+  };
+  await s.start();
+  const first = s.server();
+  const settingUp = first.beat();
+  await expect.poll(() => s.calls.at(-1)?.to).toBe('stripe POST /v1/webhook_endpoints');
+  await s.start(); // a deploy: the new server beside the old one, on the same database
+  await s.pass(1_000);
+  answer();
+  await settingUp;
+  await s.pass(20_000);
+  await first.stop();
+  expect(s.log.filter((line) => line.includes('set up, Stripe sends its webhooks'))).toHaveLength(2);
+  expect(await s.registered()).toEqual([ADDRESS]);
+  const payment = s.pay();
+  await s.pass(3_000);
+  expect(s.deals()).toEqual([payment]);
+  expect(await s.inbox()).toEqual(['accepted', 'accepted']);
+});
+
 it('a registration that Stripe answers without its secret is replaced by one whose secret we have', async () => {
   const s = setup();
   let first = true;
