@@ -183,6 +183,34 @@ test('when no answer of the server\'s comes, a change and a page each say so in 
   expect(ended).not.toHaveBeenCalled();
 });
 
+// ---------- the steps of the first page ----------
+
+test('a step is done for every tab and after a reload, and not in the next demo', async () => {
+  const page = await openPage();
+  server();
+  await page.realApi.gates();
+  page.stepDone('break-it');
+  page.stepDone('break-it');
+  page.stepDone('incident');
+  expect(page.stepsDone()).toEqual(['break-it', 'incident']);
+  expect((await openPage()).stepsDone()).toEqual(['break-it', 'incident']);
+  server();
+  await page.realApi.gates().catch(() => {});
+  expect(page.stepsDone()).toEqual([]);
+  page.stepDone('incident');
+  expect(page.stepsDone()).toEqual(['incident']);
+});
+
+test('where the browser stores nothing, the steps are done as long as the page is open', async () => {
+  vi.stubGlobal('localStorage', { getItem: () => { throw new Error('no'); }, setItem: () => { throw new Error('no'); } });
+  const page = await openPage();
+  server();
+  await page.realApi.gates();
+  page.stepDone('break-it');
+  expect(page.stepsDone()).toEqual(['break-it']);
+  expect((await openPage()).stepsDone()).toEqual([]);
+});
+
 // ---------- a demo that has ended ----------
 
 const AWAY = 'The demo cannot be reached just now. It may be being updated. Try again in a few minutes.';

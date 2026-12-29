@@ -162,6 +162,23 @@ const setMark = () => {
   kept = String(Math.random());
   try { localStorage.setItem(MARK, kept); } catch { /* the other tabs then find out when they are refused */ }
 };
+
+// Two steps of the first page are known only here: that a fault was switched on, since Activity forgets old lines, and that an
+// incident was read. They are kept beside the mark of the demo they were done in, so a new demo starts with none.
+const STEPS = 'slipway_steps';
+let keptSteps = '';
+export const stepsDone = (): string[] => {
+  let all = keptSteps;
+  try { all = localStorage.getItem(STEPS) ?? all; } catch { /* only this tab knows them then */ }
+  const [demo, ...steps] = all.split(' ');
+  return demo === mark() ? steps : [];
+};
+export const stepDone = (step: string) => {
+  if (stepsDone().includes(step)) return;
+  keptSteps = [mark(), ...stepsDone(), step].join(' ');
+  try { localStorage.setItem(STEPS, keptSteps); } catch { /* the same */ }
+};
+
 /** The mark of the sandbox this page has shown. Undefined until the first answer. */
 let shown: string | undefined;
 let tell = () => {};
@@ -574,3 +591,4 @@ export function createDemoApi(): Api {
 /** The server is the default. Build or run with VITE_API=demo to get the in-memory demo instead. */
 export const DEMO = import.meta.env.VITE_API === 'demo';
 export const api: Api = DEMO ? createDemoApi() : realApi;
+if (DEMO) setMark(); // it starts anew with every load of the page
