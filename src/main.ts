@@ -28,7 +28,8 @@ const quiet = { onnotice: () => {} };
 let adminUrl = env.DATABASE_URL_ADMIN;
 if (!adminUrl) {
   // Local dev, as in src/db/migrate.ts: the product lives in its own database, "slipway".
-  const local = new URL(await (await import('./db/embedded.ts')).startDb());
+  const { startDb } = await import('./db/embedded.ts');
+  const local = new URL(await startDb().catch((e: Error) => { console.error(e.message); process.exit(1); }));
   const root = postgres(local.href, { max: 1, ...quiet });
   if (!(await root`select 1 from pg_database where datname = 'slipway'`).length) await root`create database slipway`;
   await root.end();

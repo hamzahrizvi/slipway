@@ -38,6 +38,9 @@ npm start
 
 Open http://localhost:8080. The first start takes longest, because it creates the database.
 
+To update later: `npm run db:stop` first, as Windows lets nobody replace the files of a server that runs. Then
+`git pull`, and the last three lines again.
+
 Then: **Go-live**, run the remaining checks, sign off and go live. **Break it**, switch on a fault and add a customer.
 **Incidents**, read what happened.
 
