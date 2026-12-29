@@ -10,12 +10,13 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import postgres from 'postgres';
-import { expect, onTestFinished, test, vi } from 'vitest';
+import { afterAll, beforeAll, describe, expect, onTestFinished, test, vi } from 'vitest';
 import type { TestContext } from 'vitest';
 import { DONE_LIST, MAJOR, pgCtl, startDb } from '../../src/db/embedded.ts';
 import { copyEmptyCluster } from '../helpers/empty-cluster.ts';
 
 const ROOT = path.resolve(import.meta.dirname, '../..');
+const WINDOWS = process.platform === 'win32';
 
 /** A checkout of its own, whose database is on that port. `run` is what its npm run db:start and db:stop do, `ends` is how
  *  they end, with all they say. Only one version of Postgres is installed, so a checkout that finds an old server is one that
@@ -169,157 +170,148 @@ test('when npm ci broke off half-way, a start says in one line what to run', asy
   expect(start.stderr).toContain('run npm run db:stop, then npm ci');
 });
 
-test.concurrent('a start asked for while a stop still drops databases ends with a server that stays up', { timeout: 120_000 }, async (t) => {
-  const { home, data, run, pid } = checkoutOn(t, await freePort());
-  copyEmptyCluster(data);
-  const url = await run('start');
-  const first = pid();
-  const sql = postgres(url, { max: 2 });
-  await sql`create database slipway_test_done`;
-  writeFileSync(path.join(home, path.basename(DONE_LIST)), 'slipway_test_done\n');
-  // While this transaction is open, the stop cannot drop the database and waits.
-  const held = await sql.reserve();
-  await held`begin`;
-  await held`comment on database slipway_test_done is 'held'`;
-  const stopped = run('stop');
-  const waits = async () => Boolean((await sql`select 1 from pg_stat_activity where query like 'drop database%' and wait_event_type = 'Lock'`).length);
-  await vi.waitUntil(waits, { timeout: 60_000, interval: 100 });
-  const started = run('start');
-  await new Promise((done) => setTimeout(done, 2_000)); // long enough for that start to see the server that is still up
-  await held`commit`;
-  held.release();
-  await sql.end();
-  expect(await stopped).toBe('the database server is stopped');
-  expect(await started).toBe(url);
-  await query(url, (up) => up`select 1`);
-  expect(pid()).not.toBe(first);
-});
+// The rest needs a server that can be killed, refuse and fail. They share one checkout, one after the other, whether its
+// server is up or not: on a busy PC, making each of them its own took longer than a test may.
+describe('one checkout', () => {
+  const cleanups: (() => Promise<unknown>)[] = [];
+  let it: ReturnType<typeof checkoutOn>;
+  beforeAll(async () => {
+    it = checkoutOn({ onTestFinished: (undo) => void cleanups.push(async () => undo({} as TestContext)) }, await freePort(), MAJOR, WINDOWS);
+    copyEmptyCluster(it.data);
+    appendFileSync(path.join(it.data, 'postgresql.conf'), '\nfsync = off\n'); // else it syncs a thousand files after each time it was killed
+  }, 120_000);
+  afterAll(async () => { for (const undo of cleanups) await undo(); }, 120_000);
 
-// A connection made while pg_ctl held the whole process ran out of time: "write CONNECT_TIMEOUT".
-test.concurrent('two programs begun at the same moment with the server stopped both get their connections', { timeout: 120_000 }, async (t) => {
-  const { checkout, data, ends } = checkoutOn(t, await freePort());
-  copyEmptyCluster(data);
-  writeFileSync(path.join(checkout, 'four.ts'), `
-    import postgres from 'postgres';
-    import { startDb } from './src/db/embedded.ts';
-    await Promise.all([1, 2, 3, 4].map(async () => {
-      const sql = postgres(await startDb(), { max: 1 });
-      await sql\`select pg_sleep(0.1)\`;
-      await sql.end();
-    }));
-    console.log('done');`);
-  const done = { code: 0, stdout: 'done\n', stderr: '' };
-  expect(await Promise.all([ends('four.ts'), ends('four.ts')])).toEqual([done, done]);
-});
-
-test.concurrent('databases on the list of a run that is gone go with the next stop, and one that cannot be dropped is said and stays listed', { timeout: 120_000 }, async (t) => {
-  const { home, data, run, ends } = checkoutOn(t, await freePort());
-  copyEmptyCluster(data);
-  const names = ['slipway_dev', 'slipway_test_at_work', 'slipway_test_half_way', 'slipway_test_killed', 'slipway_test_stuck'];
-  const folders = await query(await run('start'), async (sql) => {
-    for (const name of names) await sql.unsafe(`create database ${name}`);
-    await sql`alter database slipway_test_stuck is_template true`; // refuses to be dropped
-    return sql<{ name: string; oid: number }[]>`select datname as name, oid from pg_database where datname like 'slipway%' order by 1`;
+  // A connection made while pg_ctl held the whole process ran out of time: "write CONNECT_TIMEOUT".
+  test('two programs begun at the same moment with the server stopped both get their connections', { timeout: 120_000 }, async () => {
+    writeFileSync(path.join(it.checkout, 'four.ts'), `
+      import postgres from 'postgres';
+      import { startDb } from './src/db/embedded.ts';
+      await Promise.all([1, 2, 3, 4].map(async () => {
+        const sql = postgres(await startDb(), { max: 1 });
+        await sql\`select pg_sleep(0.1)\`;
+        await sql.end();
+      }));
+      console.log('done');`);
+    const done = { code: 0, stdout: 'done\n', stderr: '' };
+    expect(await Promise.all([it.ends('four.ts'), it.ends('four.ts')])).toEqual([done, done]);
   });
-  const lists = path.basename(DONE_LIST);
-  const list = (process: number | string, ...names: string[]) => writeFileSync(path.join(home, `${lists}.${process}`), `${names.join('\n')}\n`);
-  list(gone(), 'slipway_test_killed', 'slipway_test_never_made', 'slipway_dev'); // no test database, whatever a list says
-  list(`${gone()}.taken-to-drop`, 'slipway_test_half_way', 'slipway_test_stuck');
-  list(process.pid, 'slipway_test_at_work');
 
-  expect(await ends('src/db/embedded.ts', 'stop')).toEqual({ code: 0, stdout: 'the database server is stopped\n', stderr: expect.stringMatching(/^test databases are left[^\n]*\n$/) });
-  // Each database is a folder.
-  expect(folders.filter(({ oid }) => existsSync(path.join(data, 'base', String(oid)))).map((d) => d.name)).toEqual(['slipway_dev', 'slipway_test_at_work', 'slipway_test_stuck']);
-  const left = readdirSync(home).filter((file) => file.startsWith(lists)).map((file) => readFileSync(path.join(home, file), 'utf8'));
-  expect(left.sort()).toEqual(['slipway_test_at_work\n', 'slipway_test_stuck\n']);
-});
+  // As when it was started from an administrator window. Here whatever would carry the signal refuses it, and the server is a real one.
+  test('a server that refuses the stop is said to run still, and db:stop ends with an error', { timeout: 120_000 }, async () => {
+    writeFileSync(path.join(it.checkout, 'refuse.mjs'), `
+      import net from 'node:net';
+      import { syncBuiltinESMExports } from 'node:module';
+      const refused = Object.assign(new Error('refused'), { code: 'EPERM' });
+      const { connect } = net;
+      net.connect = (...to) => {
+        if (!String(to[0]).includes('pgsignal_')) return connect(...to);
+        const socket = new net.Socket();
+        process.nextTick(() => socket.destroy(refused));
+        return socket;
+      };
+      syncBuiltinESMExports();
+      const kill = process.kill.bind(process);
+      process.kill = (pid, signal) => { if (signal) throw refused; return kill(pid, signal); };`);
+    const url = await it.run('start');
+    const stop = await it.ends('--import', './refuse.mjs', 'src/db/embedded.ts', 'stop');
+    expect(stop).toEqual({ code: 1, stdout: '', stderr: expect.stringMatching(ONE_LINE) });
+    expect(stop.stderr).toContain(`the database server still runs and refuses to stop (process ${it.pid()})`);
+    await query(url, (sql) => sql`select 1`);
+  });
 
-// As when it was started from an administrator window. Here whatever would carry the signal refuses it, and the server is a real one.
-test.concurrent('a server that refuses the stop is said to run still, and db:stop ends with an error', { timeout: 120_000 }, async (t) => {
-  const { checkout, data, run, ends, pid } = checkoutOn(t, await freePort());
-  copyEmptyCluster(data);
-  writeFileSync(path.join(checkout, 'refuse.mjs'), `
-    import net from 'node:net';
-    import { syncBuiltinESMExports } from 'node:module';
-    const refused = Object.assign(new Error('refused'), { code: 'EPERM' });
-    const { connect } = net;
-    net.connect = (...to) => {
-      if (!String(to[0]).includes('pgsignal_')) return connect(...to);
-      const socket = new net.Socket();
-      process.nextTick(() => socket.destroy(refused));
-      return socket;
-    };
-    syncBuiltinESMExports();
-    const kill = process.kill.bind(process);
-    process.kill = (pid, signal) => { if (signal) throw refused; return kill(pid, signal); };`);
-  const url = await run('start');
-  const stop = await ends('--import', './refuse.mjs', 'src/db/embedded.ts', 'stop');
-  expect(stop).toEqual({ code: 1, stdout: '', stderr: expect.stringMatching(ONE_LINE) });
-  expect(stop.stderr).toContain(`the database server still runs and refuses to stop (process ${pid()})`);
-  await query(url, (sql) => sql`select 1`);
-});
+  test('a stop drops what is on the lists of runs that are gone and says what it cannot, and a start asked for meanwhile ends with a server that stays up', { timeout: 120_000 }, async () => {
+    const url = await it.run('start');
+    const first = it.pid();
+    const sql = postgres(url, { max: 2 });
+    for (const name of ['at_work', 'killed', 'stuck']) await sql.unsafe(`create database slipway_test_${name}`);
+    await sql`alter database slipway_test_stuck is_template true`; // refuses to be dropped
+    const lists = path.basename(DONE_LIST);
+    const list = (process: number | string, ...names: string[]) => writeFileSync(path.join(it.home, `${lists}.${process}`), `${names.join('\n')}\n`);
+    list(gone(), 'slipway_test_killed', 'slipway_test_never_made', 'template1'); // no test database, whatever a list says
+    list(`${gone()}.taken-to-drop`, 'slipway_test_stuck');
+    list(process.pid, 'slipway_test_at_work');
 
-test.concurrent('just after the server was killed, db:stop leaves none of its processes, and starts no other server', { timeout: 120_000 }, async (t) => {
-  const { data, modules, run, pid } = checkoutOn(t, await freePort(), MAJOR, process.platform === 'win32');
-  copyEmptyCluster(data);
-  await run('start');
-  const server = pid();
-  // Windows starts each of the server's processes asleep. When the server is killed before it wakes it, it stays.
-  const asleep = process.platform === 'win32' ? await putToSleep(t, server) : undefined;
-  process.kill(server, 'SIGKILL');
-  expect(await run('stop')).toBe('the database server is stopped');
-  expect(readFileSync(`${data}.log`, 'utf8').match(/starting PostgreSQL/g)).toHaveLength(1);
-  for (const one of [server, asleep]) if (one) expect(() => process.kill(one, 0)).toThrow();
-  // npm ci replaces the server's files, and Windows refuses that for one that runs.
-  if (asleep) {
-    const program = path.join(modules, '@embedded-postgres/windows-x64/native/bin/postgres.exe');
-    renameSync(program, `${program}.away`);
-    appendFileSync(`${program}.away`, '');
-    renameSync(`${program}.away`, program);
+    // While this transaction is open, the stop cannot drop that database and waits.
+    const held = await sql.reserve();
+    await held`begin`;
+    await held`comment on database slipway_test_killed is 'held'`;
+    const stopped = it.ends('src/db/embedded.ts', 'stop');
+    const waits = async () => (await sql`select 1 from pg_stat_activity where query like 'drop database%' and wait_event_type = 'Lock'`).length > 0;
+    await vi.waitUntil(waits, { timeout: 60_000, interval: 100 });
+    const started = it.run('start');
+    await new Promise((done) => setTimeout(done, 2_000)); // long enough for that start to see the server that is still up
+    await held`commit`;
+    held.release();
+    await sql.end();
+
+    expect(await stopped).toEqual({ code: 0, stdout: 'the database server is stopped\n', stderr: expect.stringMatching(/^test databases are left[^\n]*\n$/) });
+    expect(await started).toBe(url);
+    expect(it.pid()).not.toBe(first);
+    const there = await query(url, (up) => up`select datname from pg_database where datname like 'slipway%' or datname = 'template1' order by 1`);
+    expect(there.map((d) => d.datname)).toEqual(['slipway_test_at_work', 'slipway_test_stuck', 'template1']);
+    const left = readdirSync(it.home).filter((file) => file.startsWith(lists)).map((file) => readFileSync(path.join(it.home, file), 'utf8'));
+    expect(left.sort()).toEqual(['slipway_test_at_work\n', 'slipway_test_stuck\n']);
+  });
+
+  // Windows starts each of the server's processes asleep. When the server is killed before it wakes one, that one stays.
+  test('a server that was killed is started again although one of its processes keeps the port', { timeout: 120_000 }, async () => {
+    const url = await it.run('start');
+    const killed = it.pid();
+    if (WINDOWS) await putToSleep(killed);
+    process.kill(killed, 'SIGKILL');
+    expect(await it.run('start')).toBe(url);
+    await query(url, (sql) => sql`select 1`);
+    expect(it.pid()).not.toBe(killed);
+  });
+
+  test('just after the server was killed, db:stop leaves none of its processes, and starts no other server', { timeout: 120_000 }, async () => {
+    await it.run('start');
+    const starts = () => readFileSync(`${it.data}.log`, 'utf8').match(/starting PostgreSQL/g)!.length;
+    const [before, killed] = [starts(), it.pid()];
+    const asleep = WINDOWS ? await putToSleep(killed) : undefined;
+    process.kill(killed, 'SIGKILL');
+    expect(await it.run('stop')).toBe('the database server is stopped');
+    expect(starts()).toBe(before);
+    for (const one of [killed, asleep]) if (one) expect(() => process.kill(one, 0)).toThrow();
+    // npm ci replaces the server's files, and Windows refuses that for one that runs.
+    if (WINDOWS) {
+      const program = path.join(it.modules, '@embedded-postgres/windows-x64/native/bin/postgres.exe');
+      renameSync(program, `${program}.away`);
+      appendFileSync(`${program}.away`, '');
+      renameSync(`${program}.away`, program);
+    }
+  });
+
+  test('a folder that was only half made is made again, and one that is whole is never called half-made', { timeout: 120_000 }, async () => {
+    await it.run('stop');
+    appendFileSync(path.join(it.data, 'postgresql.conf'), '\nno_such_setting = 1\n');
+    const start = await it.ends('src/db/embedded.ts', 'start');
+    expect(start).toEqual({ code: 1, stdout: '', stderr: expect.stringMatching(ONE_LINE) });
+    expect(start.stderr).toContain(`${it.data}.log`);
+    expect(start.stderr).not.toMatch(/delete/);
+    expect(existsSync(path.join(it.data, 'PG_VERSION'))).toBe(true);
+
+    writeFileSync(`${it.data}.unfinished`, ''); // as a start leaves it that was killed while it made the folder
+    // Making one for real takes up to two minutes on a busy PC.
+    mkdirSync(path.join(it.modules, 'embedded-postgres'));
+    copyEmptyCluster(`${it.data}.whole`);
+    writeFileSync(path.join(it.modules, 'embedded-postgres/index.js'), `const { renameSync } = require('node:fs');
+      module.exports = class { constructor(o) { this.to = o.databaseDir; } async initialise() { renameSync(this.to + '.whole', this.to); } };`);
+    await query(await it.run('start'), (sql) => sql`select 1`);
+    expect(existsSync(`${it.data}.unfinished`)).toBe(false);
+  });
+
+  /** Suspends one of the processes of this server and returns its number. */
+  async function putToSleep(server: number): Promise<number> {
+    const script = `$ErrorActionPreference = 'Stop'
+      $child = (Get-CimInstance Win32_Process -Filter 'ParentProcessId=${server} and CommandLine like "%io_worker%"' | Select-Object -First 1).ProcessId
+      Add-Type -Name Sleeper -Namespace Slipway -MemberDefinition '[DllImport("ntdll.dll")] public static extern int NtSuspendProcess(IntPtr process);'
+      if ([Slipway.Sleeper]::NtSuspendProcess((Get-Process -Id $child).Handle) -ne 0) { throw 'not suspended' }
+      $child`;
+    const asleep = Number((await promisify(execFile)('powershell', ['-NoProfile', '-Command', script], { windowsHide: true })).stdout);
+    expect(asleep).toBeGreaterThan(0);
+    onTestFinished(() => { try { process.kill(asleep, 'SIGKILL'); } catch { /* gone, as it should be */ } });
+    return asleep;
   }
-});
-
-test.concurrent('a server that was killed is started again although one of its processes keeps the port', { timeout: 120_000 }, async (t) => {
-  const { data, run, pid } = checkoutOn(t, await freePort(), MAJOR, process.platform === 'win32');
-  copyEmptyCluster(data);
-  const url = await run('start');
-  const killed = pid();
-  if (process.platform === 'win32') await putToSleep(t, killed);
-  process.kill(killed, 'SIGKILL');
-  expect(await run('start')).toBe(url);
-  await query(url, (sql) => sql`select 1`);
-  expect(pid()).not.toBe(killed);
-});
-
-/** Suspends one of the processes of this server and returns its number. */
-async function putToSleep(t: Pick<TestContext, 'onTestFinished'>, server: number): Promise<number> {
-  const script = `$ErrorActionPreference = 'Stop'
-    $child = (Get-CimInstance Win32_Process -Filter 'ParentProcessId=${server} and CommandLine like "%io_worker%"' | Select-Object -First 1).ProcessId
-    Add-Type -Name Sleeper -Namespace Slipway -MemberDefinition '[DllImport("ntdll.dll")] public static extern int NtSuspendProcess(IntPtr process);'
-    if ([Slipway.Sleeper]::NtSuspendProcess((Get-Process -Id $child).Handle) -ne 0) { throw 'not suspended' }
-    $child`;
-  const asleep = Number((await promisify(execFile)('powershell', ['-NoProfile', '-Command', script], { windowsHide: true })).stdout);
-  expect(asleep).toBeGreaterThan(0);
-  t.onTestFinished(() => { try { process.kill(asleep, 'SIGKILL'); } catch { /* gone, as it should be */ } });
-  return asleep;
-}
-
-test.concurrent('a folder that was only half made is made again, and one that is whole is never called half-made', { timeout: 120_000 }, async (t) => {
-  const { data, modules, ends, run } = checkoutOn(t, await freePort());
-  copyEmptyCluster(data);
-  // Making one for real takes up to two minutes on a busy PC.
-  mkdirSync(path.join(modules, 'embedded-postgres'));
-  writeFileSync(path.join(modules, 'embedded-postgres/index.js'), `const { chmodSync, cpSync } = require('node:fs');
-    module.exports = class { constructor(o) { this.to = o.databaseDir; } async initialise() { cpSync(${JSON.stringify(`${data}.whole`)}, this.to, { recursive: true }); chmodSync(this.to, 0o700); } };`);
-  cpSync(data, `${data}.whole`, { recursive: true });
-  appendFileSync(path.join(data, 'postgresql.conf'), '\nno_such_setting = 1\n');
-  const start = await ends('src/db/embedded.ts', 'start');
-  expect(start).toEqual({ code: 1, stdout: '', stderr: expect.stringMatching(ONE_LINE) });
-  expect(start.stderr).toContain(`${data}.log`);
-  expect(start.stderr).not.toMatch(/delete/);
-  expect(existsSync(path.join(data, 'PG_VERSION'))).toBe(true);
-
-  writeFileSync(`${data}.unfinished`, ''); // as a start leaves it that was killed while it made the folder
-  await query(await run('start'), (sql) => sql`select 1`);
-  expect(existsSync(`${data}.unfinished`)).toBe(false);
 });
