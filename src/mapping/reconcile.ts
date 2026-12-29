@@ -37,6 +37,8 @@ const COUNTRIES = new Set((
   'NC NE NF NG NI NL NO NP NR NU NZ OM PA PE PF PG PH PK PL PM PN PR PS PT PW PY QA RE RO RS RU RW SA SB SC SD SE SG SH SI ' +
   'SJ SK SL SM SN SO SR SS ST SV SX SY SZ TC TD TF TG TH TJ TK TL TM TN TO TR TT TV TW TZ UA UG UM US UY UZ VA VC VE VG VI ' +
   'VN VU WF WS YE YT ZA ZM ZW').split(' '));
+/** The most characters Stripe takes, by its field. A longer value may cost the contact's other changes too. */
+const LIMITS: Record<string, number> = { name: 256, email: 512, phone: 20 };
 const isCountry = (unit: Unit) => unit[0].from === 'address.country';
 
 /** The value of a unit, '' when it is empty, or undefined when it, or one half of the name, was not read. */
@@ -102,8 +104,11 @@ export function reconcile(
     const h = whole(contact, unit);
     const was = { s: whole(remembered?.stripe ?? {}, unit), h: whole(remembered?.hubspot ?? {}, unit) };
     const who = owner(unit[0]);
+    const [first, last] = unit;
+    const firstName = (values: Values) => (values[first.to] ?? '').trim();
 
-    const decide = (): 'nothing' | 'alike' | 'stripe' | 'first name' | 'hubspot' | 'ask' => {
+    // 'first name': Stripe's goes to HubSpot, whose last name stays. 'joined': and the two together go to Stripe.
+    const decide = (): 'nothing' | 'alike' | 'stripe' | 'first name' | 'joined' | 'hubspot' | 'ask' => {
       if (s === undefined || h === undefined) return 'nothing';
       if (who !== 'stripe' && unit.some((f) => cannotTurnBack(doc, f.to, settings))) return 'nothing'; // `validateMapping` reports it
       if (same(unit, s, h)) return 'alike';
@@ -111,24 +116,42 @@ export function reconcile(
       // A field that is empty, and was empty or unknown before, wipes nothing: the other side fills it if it may.
       if (s === '' && (!known || was.s === '')) return who === 'stripe' ? 'nothing' : 'hubspot';
       if (h === '' && (!known || was.h === '')) return who === 'hubspot' ? 'nothing' : 'stripe';
-      // Nor does a last name that Stripe did not have before either: its name is one word still, HubSpot's has a last name too.
-      const last = unit[1]?.to;
-      if (last && known && inStripe[last] === '' && contact[last]?.trim() && same(unit, s, was.s!)) return who === 'stripe' ? 'first name' : 'hubspot';
+      const stripeChanged = !known || !same(unit, s, was.s!);
+      // Nor does a last name in HubSpot that Stripe never had: Stripe has none now and had none before. When all that HubSpot has
+      // is Stripe's old name of one word, kept there as the last name, Stripe did have it.
+      const had = known && (remembered!.stripe[last?.to ?? ''] || same(unit, h, was.s!));
+      if (last && inStripe[last.to] === '' && contact[last.to]?.trim() && !had) {
+        if (who === 'stripe') return 'first name';
+        const [inS, inH] = [firstName(inStripe), firstName(contact)];
+        if (who === 'hubspot' || (known && !stripeChanged) || same(unit, inS, inH)) return 'hubspot';
+        // Only the first names are left to differ: HubSpot's is unchanged, or empty with nothing remembered.
+        if (same(unit, inH, known ? firstName(remembered!.hubspot) : '')) return 'joined';
+        return policy === 'ask' ? 'ask' : policy === 'stripe_wins' ? 'joined' : 'hubspot';
+      }
       const hubspotChanged = !known || !same(unit, h, was.h!);
       // Stripe's value has not reached HubSpot yet (an email that waits): the old one there is nobody's change.
       if (who === 'hubspot') return hubspotChanged || same(unit, was.s!, was.h!) ? 'hubspot' : 'nothing';
       if (who === 'stripe' || !hubspotChanged) return 'stripe';
-      if (known && same(unit, s, was.s!)) return 'hubspot';
+      if (!stripeChanged) return 'hubspot';
       return policy === 'ask' ? 'ask' : policy === 'stripe_wins' ? 'stripe' : 'hubspot';
     };
     let what = decide();
 
-    let value = (h ?? '').toWellFormed(); // half an emoji cannot be sent
+    let inHubspot = contact; // as HubSpot will hold it, unless it gets Stripe's value
+    if ((what === 'first name' || what === 'joined') && !same(unit, firstName(inStripe), firstName(contact))) {
+      const words = (v: string) => ` ${v.toWellFormed().toLowerCase()} `;
+      const name = firstName(inStripe);
+      // The last name that stays may have Stripe's word already: put beside it, the word would be doubled.
+      inHubspot = { ...contact, [first.to]: words(contact[last!.to]!).includes(words(name)) ? '' : name };
+    }
+    let value = (whole(inHubspot, unit) ?? '').toWellFormed(); // half an emoji cannot be sent
+    if (what === 'joined' && same(unit, value, s!)) what = 'first name'; // Stripe has it all
     if (what === 'hubspot' && isCountry(unit)) {
       const code = value.trim();
       value = code.toUpperCase();
       if (code && !(code.length === 2 && COUNTRIES.has(value))) what = 'ask'; // one letter can have two capitals: \u00df
     }
+    if ((what === 'hubspot' || what === 'joined') && [...value].length > (LIMITS[first.from] ?? Infinity)) what = 'ask';
     if (what === 'ask') out.ask.push({ field: unit.length === 2 ? unit[0].from : unit[0].to, stripe: s!, hubspot: h! });
     if (what === 'nothing' || what === 'ask') {
       // Still open, or not read: what was remembered stays, so that the next look sees the same changes.
@@ -139,7 +162,7 @@ export function reconcile(
       }
       continue;
     }
-    if (what === 'hubspot') {
+    if (what === 'hubspot' || what === 'joined') {
       const [field, part] = unit[0].from.split('.') as ['name' | 'email' | 'phone'] | ['address', 'city' | 'country'];
       if (part) {
         out.toStripe.address = { ...out.toStripe.address, [part]: value };
@@ -153,9 +176,7 @@ export function reconcile(
     }
     for (const { to } of unit) {
       const has = contact[to] ?? '';
-      let value = what === 'stripe' || (what === 'first name' && to === unit[0].to) ? inStripe[to]! : has;
-      // The last name that stays may have Stripe's word already: a first name put back beside it would double it.
-      if (what === 'first name' && value !== has && ` ${contact[unit[1]!.to]} `.toLowerCase().includes(` ${value} `.toLowerCase())) value = '';
+      const value = what === 'stripe' ? inStripe[to]! : (inHubspot[to] ?? '');
       if (value !== has) out.toHubspot[to] = value;
       out.remember.stripe[to] = inStripe[to]!;
       out.remember.hubspot[to] = value;

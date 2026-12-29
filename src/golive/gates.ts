@@ -1,13 +1,15 @@
 // The go-live checklist. Every gate is checked by code against the two live accounts and leaves its evidence
 // behind. Until the last one passes, the queue holds the customer's jobs (tenants.live_at, see claim()).
+import type { Trouble } from '../core/connection.ts';
 import { ProviderError } from '../core/types.ts';
 import type {
-  DocumentId, Gate, GateId, GoLive, HubSpotClient, HubSpotObjectType, HubSpotProperty, MappingDoc, StripeClient,
+  DocumentId, Gate, GateId, GoLive, HubSpotClient, HubSpotObjectType, HubSpotProperty, MappingDoc, Provider, StripeClient,
   StripeCustomer, StripePaymentIntent, TenantId, Transport,
 } from '../core/types.ts';
 import { withTenant } from '../db/pool.ts';
 import type { Tx } from '../db/pool.ts';
 import { applyMapping, validateMapping } from '../mapping/mapping.ts';
+import { troubleOf } from './connections.ts';
 import { renderDocument } from './documents.ts';
 import { HISTORY } from './records.ts';
 import { clientsFor, createHandlers, HOLDER, OUR_PROPERTIES } from '../sync/engine.ts';
@@ -35,7 +37,10 @@ const NAMES = { stripe: 'Stripe', hubspot: 'HubSpot' };
 
 function plain(e: ProviderError): string {
   const who = NAMES[e.provider];
-  if (e.errorClass === 'auth') return `${who} refused our access (${e.status}). Reconnect ${who}, then run this check again.`;
+  if (e.errorClass === 'auth') {
+    return `${who} refused our access (${e.status}). ${e.provider === 'stripe'
+      ? 'Slipway needs a new Stripe key before this check can pass.' : `Press Reconnect ${who} on the Connections page, then run this check again.`}`;
+  }
   if (e.errorClass === 'rate_limit') return `${who} is turning calls away for exceeding its rate limit. Wait a moment, then run this check again.`;
   if (e.status === null || e.errorClass === 'server') return `${who} did not answer properly (${e.errorClass}). Run this check again when it is back.`;
   return `${who} refused a call: ${e.code ?? e.errorClass}.`;
@@ -111,7 +116,7 @@ export function createGoLive(deps: EngineDeps): GoLive {
       const readable = async (what: string, call: () => Promise<unknown>) => {
         try { await call(); } catch (e) {
           if (!(e instanceof ProviderError)) throw e;
-          if (e.errorClass === 'auth') missing.push(`Stripe: read ${what}`);
+          if (e.status === 403) missing.push(`Stripe: read ${what}`); // a 401 is about the key itself
           // "No such payment" is a yes: we were allowed to look. Not yet confirmed against the real Stripe.
           else if (e.errorClass !== 'not_found') throw e;
         }
@@ -313,7 +318,19 @@ export function createGoLive(deps: EngineDeps): GoLive {
     return gates(tenantId);
   }
 
+  async function ask(tenantId: TenantId, provider: Provider): Promise<Trouble> {
+    const c = await clientsFor(deps, tenantId, null, true);
+    try {
+      // What the sweep asks of Stripe, and a read at HubSpot: a fault that loses the answers to writes is not in its way.
+      await (provider === 'stripe' ? c.stripe.listEvents({ limit: 1 }) : c.hubspot.listProperties('contacts'));
+      return null;
+    } catch (e) {
+      if (!(e instanceof ProviderError)) throw e;
+      return troubleOf(e.errorClass);
+    }
+  }
+
   const document = async (tenantId: TenantId, id: DocumentId) => renderDocument(sql, clock, tenantId, id, await gates(tenantId));
 
-  return { gates, check, document };
+  return { gates, check, ask, document };
 }

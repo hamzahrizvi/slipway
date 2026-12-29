@@ -135,6 +135,27 @@ test('in the demo too the last change comes first, and Activity names the paymen
   expect(feed.filter((l) => l.text.includes('Joren New (cus_1002)')).map((l) => l.kind)).toEqual(['effect', 'action']);
 });
 
+test('in the demo too an incident leads to where it is put right, and the card names it', async () => {
+  vi.useFakeTimers();
+  const demo = createDemoApi();
+  const card = async (n: number) => (await demo.connections())[n]!;
+  const incident = async () => (await demo.incidents())[0]!;
+  await demo.injectFault('bad_signature');
+  await demo.editCustomer('cus_1001', { name: 'Ilse New' });
+  expect((await incident()).fix).toContain('Reconnect Stripe on the Connections page');
+  expect(await card(0)).toMatchObject({ label: 'Connected, with a problem', incidents: [{ id: (await incident()).id, cause: 'SIGNATURE_MISMATCH' }] });
+  await demo.reconnect('stripe');
+  expect(await card(0)).toMatchObject({ label: 'Connected', note: null, incidents: [] });
+  await demo.injectFault('provider_down');
+  await demo.editCustomer('cus_1002', { name: 'Joren New' });
+  await vi.advanceTimersByTimeAsync(5_000);
+  expect(await incident()).toMatchObject({ state: 'open', demoFault: 'provider_down' });
+  expect(await card(1)).toMatchObject({ label: 'Paused: provider not answering' });
+  await demo.clearFault('provider_down');
+  expect(await incident()).toMatchObject({ state: 'resolved', demoFault: null });
+  vi.useRealTimers();
+});
+
 test('when no answer of the server\'s comes, a change and a page each say so in plain words', async () => {
   const html = (status: number) => async () => new Response('<h1>Loading</h1>', { status });
   const lost: Record<string, () => Promise<Response>> = {

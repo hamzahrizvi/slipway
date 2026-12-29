@@ -2,7 +2,7 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } from 'node:crypto';
 import { ProviderError } from '../core/types.ts';
 import type {
-  Attempt, Clock, ErrorClass, Evidence, Flow, HubSpotClient, HubSpotObject, HttpResponse, MappingDoc, Provider, StripeClient,
+  Attempt, Clock, ErrorClass, Evidence, Flow, HubSpotClient, HubSpotObject, HubSpotObjectType, HttpResponse, MappingDoc, Provider, StripeClient,
   StripeCustomer, StripeEvent, StripePaymentIntent, SyncEngine, TenantId, Transport,
 } from '../core/types.ts';
 import { withSystem, withTenant } from '../db/pool.ts';
@@ -18,6 +18,8 @@ import type { Job } from '../queue/jobs.ts';
 export const LEASE_MS = 60_000;
 export const CIRCUIT_AT = 3; // failures in a row before the circuit opens
 const NO_ANSWER: ErrorClass[] = ['server', 'connection', 'timeout'];
+/** How a call fails when the account does not take our calls at the moment. */
+const NOT_TAKEN: ErrorClass[] = ['auth', 'rate_limit', ...NO_ANSWER];
 export const PROBE_EVERY_MS = 15_000;
 const FLOW_RETRY_MS = 60_000;
 /** An event younger than this may still be on its way as a webhook, so the sweep does not call it missed yet. */
@@ -104,6 +106,12 @@ export async function clientsFor(deps: EngineDeps, tenantId: TenantId, jobId: st
   };
 }
 
+/** HubSpot for a look at its fields. Those calls are not kept in `attempts`: they are no work for a record. */
+async function quietHubSpot(deps: EngineDeps, tenantId: TenantId): Promise<HubSpotClient> {
+  const { token = '' } = (await secretsFor(deps, tenantId)).hubspot;
+  return createHubSpotClient({ transport: deps.transportFor(tenantId, 'hubspot'), token, clock: deps.clock, onAttempt: () => {} });
+}
+
 /** The HubSpot properties that are ours. The unique ones are what makes a write safe to repeat. */
 export const OUR_PROPERTIES = [
   { type: 'contacts', name: 'stripe_customer_id', groupName: 'contactinformation', unique: true },
@@ -168,13 +176,14 @@ export async function provisionTenant(
 
 /**
  * Nothing but timeouts from HubSpot can be an outage or answers lost on the way back. The next answer
- * tells which, so diagnosis waits for one, but not for ever. Stripe is only read from: nothing to wait for.
+ * tells which, so diagnosis waits for one, but not for ever. While a stopped worker holds the test call nobody asks:
+ * that silence is ours, and the minute starts again after it (`held`). Stripe is only read from: nothing to wait for.
  */
-function undecided(attempts: Attempt[], provider: Provider, now: Date): boolean {
+function undecided(attempts: Attempt[], provider: Provider, now: Date, held: boolean): boolean {
   if (provider === 'stripe') return false;
   const mine = attempts.filter((a) => a.provider === provider);
   return mine.length > 0 && mine.every((a) => a.errorClass === 'timeout')
-    && mine.every((a) => now.getTime() - a.at.getTime() < TIMEOUT_VERDICT_MS);
+    && (held || mine.every((a) => now.getTime() - a.at.getTime() < TIMEOUT_VERDICT_MS));
 }
 
 /** SQL for an incident's records plus these, each once. */
@@ -254,33 +263,62 @@ interface Link {
 /**
  * Where a customer ended up. `emailHeldBy` is the other contact that has its email, and `held` the email seen on that
  * one. `behind` is the customer whose contact it shares although the email they have in common is not on that contact
- * yet. `email` is what its own contact has now, when that is known. `has` is all that HubSpot says its own contact has.
+ * yet. `email` is what its own contact has now, when that is known. `has` is all that HubSpot says its own contact has,
+ * and `created` that this write made it.
  */
 interface Place {
   id: string; shared: boolean; emailHeldBy?: string; held?: string | null; behind?: string; email?: string | null;
-  has?: HubSpotObject['properties'];
+  has?: HubSpotObject['properties']; created?: boolean;
 }
 /** What we need to know about a contact to tell whose it is. */
 export const HOLDER = ['email', 'stripe_customer_id', 'stripe_customer_deleted'];
 /** The most customers with one email whose contact is looked for in HubSpot by their Stripe id: a call each. */
 const LOOK_UP_MAX = 10;
-/** What each side held at the last sync, by HubSpot property. Stripe's values as the mapping gives them; '' is empty. */
-interface Remembered { stripe: Record<string, string>; hubspot: Record<string, string> }
-const ODD_TEXT = String.raw`\\u(0000|d[89a-f])`; // how JSON.stringify writes a zero character and half an emoji
+/**
+ * What each side held at the last sync, by HubSpot property. Stripe's values as the mapping gives them; '' is empty.
+ * `removed`: the fields that HubSpot did not have then or later. They are '' here, and are read again once they are back.
+ */
+interface Remembered { stripe: Record<string, string>; hubspot: Record<string, string>; removed?: string[] }
+/** The same as a write just showed it. `absent`: the mapped fields that HubSpot's answer did not have, empty or removed. */
+type Held = Remembered & { absent: string[] };
 const emailHash = (email: string | null | undefined) => (email ? createHash('sha256').update(email.toLowerCase()).digest('hex') : null);
+
+/** How many records are read from HubSpot in one call, and at most in one look at its fields. */
+const READ_BATCH = 100;
+const READ_BACK_MAX = 1_000;
+// Looked for in the text as it is stored: Postgres cannot look into json with a zero character or half an emoji in it.
+const quoted = (field: string) => JSON.stringify(field).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const namedRemoved = (field: string) => String.raw`"removed": ?\[[^\]]*${quoted(field)}`;
+const knownEmpty = (field: string) => String.raw`"hubspot": ?\{[^}]*${quoted(field)}: ?""`;
+
+/** What is stored: without `removed` when there is none. */
+const remembering = ({ stripe, hubspot }: Remembered, removed: string[]): Remembered =>
+  ({ stripe, hubspot, ...(removed.length ? { removed } : {}) });
+
+/** Stores what these links remember now, except where that was changed after `was` was read. */
+const rewrite = (tx: Tx, rows: { id: string; was: string; now: Remembered }[]) => tx`
+  update links l set remembered = r.now::json
+  from unnest(${rows.map((r) => r.id)}::bigint[], ${rows.map((r) => r.was)}::text[], ${rows.map((r) => JSON.stringify(r.now))}::text[]) r (id, was, now)
+  where l.id = r.id and l.remembered::text = r.was and r.now <> r.was`;
 
 /**
  * Remembers a field as empty in HubSpot on every link of this type: when a field is removed, its value is gone from every
- * record. Not remembering that would make it look as if a person had emptied it on each of them. With `before`, only on
- * links synced earlier than that.
+ * record. Not remembering that would make it look as if a person had emptied it on each of them. With `madeAnew`, the time
+ * at which a new field was made under the old name, only on links synced earlier than that: it is empty for good there.
+ * Otherwise the field is still away, and its values are read again if it is restored.
  */
-// Postgres cannot look into json with a zero character or half an emoji in it: such a link forgets everything.
-const forgetField = (tx: Tx, stripeType: string, field: string, before: Date | null) => tx`
-  update links set remembered = case when remembered::text !~ ${ODD_TEXT}
-    then jsonb_set(remembered::jsonb, array['hubspot', ${field}], '""', false)::json end
-  where stripe_type = ${stripeType} and (${before}::timestamptz is null or synced_at < ${before})
-    and case when remembered::text !~ ${ODD_TEXT}
-      then remembered::jsonb #>> array['hubspot', ${field}] <> '' else remembered is not null end`;
+async function forgetField(tx: Tx, stripeType: string, field: string, madeAnew: Date | null): Promise<void> {
+  const rows = await tx<{ id: string; was: string }[]>`
+    select id, remembered::text as was from links where stripe_type = ${stripeType} and remembered is not null and ${madeAnew
+      ? tx`synced_at < ${madeAnew} and (remembered::text ~ ${namedRemoved(field)} or remembered::text !~ ${knownEmpty(field)})`
+      : tx`remembered::text !~ ${namedRemoved(field)}`}`;
+  if (!rows.length) return;
+  await rewrite(tx, rows.map(({ id, was }) => {
+    const r = JSON.parse(was) as Remembered;
+    const others = (r.removed ?? []).filter((f) => f !== field);
+    return { id, was, now: remembering({ ...r, hubspot: { ...r.hubspot, [field]: '' } }, madeAnew ? others : [...others, field]) };
+  }));
+}
 
 /** What the call answers, or undefined when the provider no longer has the record. */
 export async function unlessGone<T>(call: Promise<T>): Promise<T | undefined> {
@@ -306,29 +344,49 @@ export function createHandlers(deps: EngineDeps) {
       where stripe_type = ${stripeType} and stripe_id = ${stripeId}`);
     return row;
   };
-  const saveLink = (
+  const saveLink = async (
     tx: Tx, tenantId: TenantId, stripeType: string, stripeId: string, hubspotType: string,
     l: { id: string; shared?: boolean; emailHeldBy?: string | null; held?: string | null; contactId?: string | null },
-    remembered: Remembered | null,
-  ) => tx`
-    insert into links (tenant_id, stripe_type, stripe_id, hubspot_type, hubspot_id, shared, email_held_by, synced_hash, contact_id, synced_at, remembered)
-    values (${tenantId}, ${stripeType}, ${stripeId}, ${hubspotType}, ${l.id}, ${l.shared ?? false}, ${l.emailHeldBy ?? null},
-      ${emailHash(l.held)}, ${l.contactId ?? null}, ${clock.now()}, ${remembered && JSON.stringify(remembered)}::text::json)
-    on conflict (tenant_id, stripe_type, stripe_id) do update set hubspot_id = excluded.hubspot_id, shared = excluded.shared,
-      email_held_by = excluded.email_held_by, synced_hash = excluded.synced_hash, contact_id = excluded.contact_id,
-      synced_at = excluded.synced_at, remembered = excluded.remembered`;
+    held: Held | null,
+  ): Promise<void> => {
+    // A field that had a value and is not in HubSpot's answer was removed too, also when it is back since (whatBothHold).
+    const [link] = held?.absent.length ? await tx<{ remembered: Remembered | null }[]>`
+      select remembered from links where stripe_type = ${stripeType} and stripe_id = ${stripeId} and hubspot_id = ${l.id} for update` : [];
+    const old = link?.remembered;
+    const remembered = held && remembering(held, held.absent.filter((f) => held.removed?.includes(f) || old?.hubspot[f] || old?.removed?.includes(f)));
+    await tx`
+      insert into links (tenant_id, stripe_type, stripe_id, hubspot_type, hubspot_id, shared, email_held_by, synced_hash, contact_id, synced_at, remembered)
+      values (${tenantId}, ${stripeType}, ${stripeId}, ${hubspotType}, ${l.id}, ${l.shared ?? false}, ${l.emailHeldBy ?? null},
+        ${emailHash(l.held)}, ${l.contactId ?? null}, ${clock.now()}, ${remembered && JSON.stringify(remembered)}::text::json)
+      on conflict (tenant_id, stripe_type, stripe_id) do update set hubspot_id = excluded.hubspot_id, shared = excluded.shared,
+        email_held_by = excluded.email_held_by, synced_hash = excluded.synced_hash, contact_id = excluded.contact_id,
+        synced_at = excluded.synced_at, remembered = excluded.remembered`;
+  };
 
   /**
    * What each side holds after a write that went through. `has` is the record in HubSpot's answer to that write: it has
    * values in HubSpot's own form (an email in small letters) and ones that we did not write. Reading the record afterwards
-   * would take what a person changed in between for what we wrote.
+   * would take what a person changed in between for what we wrote. The answer leaves out an empty field and a removed one
+   * alike, and a removed one may have a value that comes back with it. So HubSpot is asked which fields it has, unless
+   * this write made the record (`created`): then it had nothing before. Without an answer all of them are read later.
    */
-  // ponytail: a field that the answer leaves out counts as empty. If the real HubSpot answers with only the fields that were
-  // written (docs/provider-notes-sim-hubspot.md), read the others before the write.
-  const whatBothHold = (doc: MappingDoc, props: Record<string, string>, has: Record<string, string | null>): Remembered => {
+  // ponytail: a field that the answer leaves out counts as empty (saveLink). If the real HubSpot answers with only the fields
+  // that were written (docs/provider-notes-sim-hubspot.md), read the others before the write.
+  const whatBothHold = async (
+    tenantId: TenantId, type: HubSpotObjectType, doc: MappingDoc, props: Record<string, string>, has: Record<string, string | null>, created = false,
+  ): Promise<Held> => {
     const all = (from: Record<string, string | null>) =>
       Object.fromEntries(doc.fields.map(({ to }) => [to, (Object.hasOwn(from, to) ? from[to] : null) ?? '']));
-    return { stripe: all(props), hubspot: all(has) };
+    const absent = doc.fields.map((f) => f.to).filter((to) => !Object.hasOwn(has, to));
+    let removed: string[] = [];
+    if (absent.length && !created) {
+      const there = await (await quietHubSpot(deps, tenantId)).listProperties(type).catch((e) => {
+        if (!(e instanceof ProviderError)) throw e;
+        return [];
+      });
+      removed = absent.filter((to) => !there.some((p) => p.name === to));
+    }
+    return { stripe: all(props), hubspot: all(has), absent, removed };
   };
 
   /** For a write that HubSpot refused because a field no longer exists. Always throws `e` again. */
@@ -434,7 +492,7 @@ export function createHandlers(deps: EngineDeps) {
         if (at && !(at.shared && (await ownContact(c, id)))) return at;
       }
       const contact = await c.hubspot.upsert('contacts', 'stripe_customer_id', id, props);
-      return { id: contact.id, shared: false, email: props.email, has: contact.properties };
+      return { id: contact.id, shared: false, email: props.email, has: contact.properties, created: contact.created };
     } catch (e) {
       if (!email || !(e instanceof ProviderError) || e.errorClass !== 'conflict') throw e;
       holderId ??= (e.detail as { existingId?: string } | undefined)?.existingId;
@@ -451,7 +509,7 @@ export function createHandlers(deps: EngineDeps) {
   }
 
   /** Stores where a customer is now, and queues everything that depends on it. */
-  const note = (tenantId: TenantId, id: string, link: Link | undefined, at: Place, remembered: Remembered | null) =>
+  const note = (tenantId: TenantId, id: string, link: Link | undefined, at: Place, remembered: Held | null) =>
     withTenant(sql, tenantId, async (tx) => {
       await saveLink(tx, tenantId, 'customer', id, 'contacts', at, remembered);
       // Its job may be done, waiting, or lost with its event. Once it has run, it wakes this customer again.
@@ -493,7 +551,7 @@ export function createHandlers(deps: EngineDeps) {
     const doc = await activeDoc(tenantId, 'customer_to_contact');
     const at = await place(c, tenantId, customer, link, doc).catch(fieldGone(tenantId, 'customer'));
     // On another customer's contact nothing was written, so there is nothing to remember.
-    await note(tenantId, id, link, at, at.has ? whatBothHold(doc, applyMapping(doc, customer), at.has) : null);
+    await note(tenantId, id, link, at, at.has ? await whatBothHold(tenantId, 'contacts', doc, applyMapping(doc, customer), at.has, at.created) : null);
     return at;
   }
 
@@ -508,9 +566,9 @@ export function createHandlers(deps: EngineDeps) {
     if (pi.status !== 'succeeded') return;
     const doc = await activeDoc(tenantId, 'payment_to_deal');
     const props = await dealProps(c, tenantId, pi, doc);
-    const { id: dealId, properties: has } = await c.hubspot.upsert('deals', 'stripe_payment_intent_id', id, props)
+    const { id: dealId, properties: has, created } = await c.hubspot.upsert('deals', 'stripe_payment_intent_id', id, props)
       .catch(fieldGone(tenantId, 'payment_intent'));
-    const remembered = whatBothHold(doc, props, has);
+    const remembered = await whatBothHold(tenantId, 'deals', doc, props, has, created);
     let on = (await linkOf(tenantId, 'payment_intent', id))?.contactId ?? null;
     const save = (contactId: string | null) =>
       withTenant(sql, tenantId, (tx) => saveLink(tx, tenantId, 'payment_intent', id, 'deals', { id: dealId, contactId }, remembered));
@@ -574,21 +632,39 @@ export function createSyncEngine(deps: EngineDeps, tenants: TenantId[]): SyncEng
 
   /**
    * Finds the fields that were removed in HubSpot since a link was synced, also when no write was refused for it. One that
-   * was put back is a new field: it is younger than the link. The calls are not kept in `attempts`: they are no work for a
-   * record, and what is wrong with the connection is told by the calls that are.
+   * is younger than the link was made anew under the old name, and is empty. Any other that is back was restored with its
+   * old values, and what the records have is read (`waiting`: some link needs that). Only read, because a new sync of
+   * each record would undo what people changed there. What is wrong with the connection is told by the calls for records,
+   * which are kept in `attempts`, and these are not (quietHubSpot). Only while the newest of those failed (`failing`)
+   * they are kept too, or nothing would tell a customer without changes that HubSpot answers again.
    */
   // ponytail: compares HubSpot's clock with ours, so a field removed and put back within moments of a record's sync can
   // go unnoticed on that record until its next sync. Keep the time in HubSpot's answer to the write if that ever matters.
-  async function lookForRemoved(tenantId: TenantId, flows: { type: string; doc: MappingDoc; oldest: Date }[]): Promise<void> {
-    const { token = '' } = (await secretsFor(deps, tenantId)).hubspot;
-    const hubspot = createHubSpotClient({ transport: deps.transportFor(tenantId, 'hubspot'), token, clock, onAttempt: () => {} });
-    for (const { type, doc, oldest } of flows) {
-      const asked = clock.now();
-      const has = new Map((await hubspot.listProperties(type === 'customer' ? 'contacts' : 'deals')).map((p) => [p.name, p]));
-      for (const { to } of doc.fields) {
-        const field = has.get(to);
-        const goneBefore = field ? field.createdAt && new Date(field.createdAt) : asked;
-        if (goneBefore && goneBefore > oldest) await withTenant(sql, tenantId, (tx) => forgetField(tx, type, to, goneBefore));
+  // And what a person changes in a restored field before it is read is taken for its old value.
+  async function lookForRemoved(tenantId: TenantId, flows: { type: string; doc: MappingDoc; oldest: Date; failing: boolean; waiting: boolean }[]): Promise<void> {
+    const hubspot = flows[0]!.failing ? (await clientsFor(deps, tenantId, null, true)).hubspot : await quietHubSpot(deps, tenantId);
+    for (const { type, doc, oldest, waiting } of flows) {
+      const objectType = type === 'customer' ? 'contacts' : 'deals';
+      const has = new Map((await hubspot.listProperties(objectType)).map((p) => [p.name, p]));
+      const madeAt = (to: string) => (has.get(to)?.createdAt ? new Date(has.get(to)!.createdAt!) : null);
+      const fields = doc.fields.map((f) => f.to);
+      const empty = fields.filter((to) => !has.has(to) || (madeAt(to) ?? oldest) > oldest);
+      const back = fields.filter((to) => has.has(to));
+      if (!empty.length && !waiting) continue;
+      const links = await withTenant(sql, tenantId, async (tx) => {
+        for (const to of empty) await forgetField(tx, type, to, madeAt(to));
+        return tx<{ id: string; record: string; was: string }[]>`
+          select id, hubspot_id as record, remembered::text as was from links
+          where stripe_type = ${type} and remembered::text ~ any(${back.map(namedRemoved)}::text[]) order by id limit ${READ_BACK_MAX}`;
+      });
+      for (let i = 0; i < links.length; i += READ_BATCH) {
+        const some = links.slice(i, i + READ_BATCH);
+        const records = new Map((await hubspot.getMany(objectType, some.map((l) => l.record), back)).map((o) => [o.id, o.properties]));
+        await withTenant(sql, tenantId, (tx) => rewrite(tx, some.map(({ id, record, was }) => {
+          const r = JSON.parse(was) as Remembered;
+          for (const f of r.removed!) if (back.includes(f)) r.hubspot[f] = records.get(record)?.[f] ?? '';
+          return { id, was, now: remembering(r, r.removed!.filter((f) => !back.includes(f))) };
+        })));
       }
     }
   }
@@ -774,8 +850,12 @@ export function createSyncEngine(deps: EngineDeps, tenants: TenantId[]): SyncEng
           ? await tx<{ id: string; tenant_id: string; object_key: string }[]>`select id, tenant_id, object_key from jobs where id = any(${reaped}::uuid[])`
           : [];
         const served = await tx<{ id: string }[]>`select id from tenants where id = any(${tenants}::uuid[])`;
-        const paused = await tx<{ tenant_id: string; provider: Provider }[]>`
-          select tenant_id, provider from connections where tenant_id = any(${tenants}::uuid[]) and status = 'paused_outage'`;
+        // `held`: a worker has the test call, or it was taken back from a stopped one (which sets run_at) less than a minute ago.
+        const paused = await tx<{ tenant_id: string; provider: Provider; held: boolean }[]>`
+          select c.tenant_id, c.provider, exists (select 1 from jobs j where j.tenant_id = c.tenant_id and j.kind = 'probe'
+            and j.object_key = c.provider and (j.state = 'running'
+              or (j.last_error is not null and j.run_at > ${new Date(now.getTime() - TIMEOUT_VERDICT_MS)}))) as held
+          from connections c where c.tenant_id = any(${tenants}::uuid[]) and c.status = 'paused_outage'`;
         // A connection paused for an outage always has a test call coming; one that lost its call gets a new one.
         for (const c of paused) await probe(tx, c.tenant_id, c.provider, now);
         for (const { id } of served) {
@@ -786,7 +866,8 @@ export function createSyncEngine(deps: EngineDeps, tenants: TenantId[]): SyncEng
               a.provider = 'stripe' and a.error_class <> 'auth' and a.at >= (
                 select ${refusedAt(tx)} from connections c where c.tenant_id = ${id} and c.provider = 'stripe') as moot
             from attempts a left join jobs j on j.id = a.job_id where a.tenant_id = ${id} and not a.diagnosed`;
-          const attempts = unread.filter((a) => !undecided(unread, a.provider, now));
+          const held = (p: Provider) => paused.some((c) => c.tenant_id === id && c.provider === p && c.held);
+          const attempts = unread.filter((a) => !undecided(unread, a.provider, now, held(a.provider)));
           await tx`update attempts set diagnosed = true where id = any(${attempts.map((a) => a.id)}::bigint[])`;
           await tx`
             delete from inbox_events where tenant_id = ${id} and disposition = 'rejected'
@@ -888,11 +969,14 @@ export function createSyncEngine(deps: EngineDeps, tenants: TenantId[]): SyncEng
               and not (cause = 'SIGNATURE_MISMATCH' and exists (select 1 from connections c where c.tenant_id = i.tenant_id
                 and c.provider = i.provider and c.webhook_secret_at > ${new Date(now.getTime() - SWEEP_GRACE_MS)}))
               and not (provider = 'stripe' and cause in ('AUTH_EXPIRED', 'PROVIDER_OUTAGE', 'RATE_LIMITED')
-                and coalesce(${lastAtStripe(tx, id)}, '') = any(${['auth', 'rate_limit', ...NO_ANSWER]}::text[]))`;
+                and coalesce(${lastAtStripe(tx, id)}, '') = any(${NOT_TAKEN}::text[]))`;
         }
         // Only where something is remembered, and not while HubSpot may not be called.
-        return tx<{ tenant: TenantId; type: string; doc: MappingDoc; oldest: Date }[]>`
-          select l.tenant_id as tenant, l.stripe_type as type, m.doc, min(l.synced_at) as oldest
+        return tx<{ tenant: TenantId; type: string; doc: MappingDoc; oldest: Date; failing: boolean; waiting: boolean }[]>`
+          select l.tenant_id as tenant, l.stripe_type as type, m.doc, min(l.synced_at) as oldest,
+            bool_or(l.remembered::text like '%"removed":%') as waiting, coalesce((
+            select a.error_class from attempts a where a.tenant_id = l.tenant_id and a.provider = 'hubspot'
+            order by a.at desc, a.id desc limit 1) = any(${NOT_TAKEN}::text[]), false) as failing
           from links l
           join mappings m on m.tenant_id = l.tenant_id and m.active
             and m.flow = case l.stripe_type when 'customer' then 'customer_to_contact' else 'payment_to_deal' end

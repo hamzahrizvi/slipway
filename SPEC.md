@@ -16,14 +16,15 @@ events whose webhook never arrived.
 
 | Path | Kind | What it owns |
 |---|---|---|
-| `src/core` | shared | Types, clock, small helpers |
+| `src/core` | shared | Types, clock, small helpers, and the words for how a connection is doing |
 | `src/db` | product | Postgres start-up for dev and tests, migrations runner, tenant-scoped transactions |
 | `src/queue` | product | Job table access: enqueue (coalescing), claim, complete, fail with backoff, lease reaper |
 | `src/providers` | product | Stripe and HubSpot clients over a `Transport`, the `Transport` over the network (`fetchTransport`), webhook signature checks, error classification |
 | `src/mapping` | product | Apply and validate a `MappingDoc`; `reconcile`, the one step that decides everything about a contact both ways |
 | `src/diagnosis` | product | `diagnose(evidence)`: coded rules from evidence to findings |
 | `src/sync` | product | Receiver, job handlers, sweep, connection health (built after the above) |
-| `src/golive` | product | The eight go-live gates, checked by code, and the three hand-over documents |
+| `src/golive` | product | The eight go-live gates, checked by code, the three hand-over documents, and how the two connections are doing |
+| `src/history` | product | The import of what Stripe had before the customer connected. Nothing starts or runs it yet |
 | `src/api` | product | Fastify routes (built after the above) |
 | `src/demo` | demo | The loop that runs every visitor's world, the clean-up of the last server's visitors, and the lasting customer (`lasting.ts`, product code) with a loop of its own |
 | `src/sim` | lab | Simulated Stripe and HubSpot |
@@ -37,7 +38,8 @@ Product code never imports lab code and never reads the `lab` database schema.
 
 ## Database
 
-Postgres. Migrations are plain `.sql` files in `migrations/`, applied in name order.
+Postgres 18 in UTF-8, online, on a developer machine and in the workflows alike (`tests/db/version.test.ts`). Migrations
+are plain `.sql` files in `migrations/`, applied in name order.
 
 Two roles: `slipway_app` (the product; row-level security applies; no access to schema `lab`) and
 `slipway_lab` (simulators, fault injection, scoring). Every product table has `tenant_id uuid not null` and a
@@ -56,9 +58,10 @@ every start gives `slipway_app` that password and leaves `slipway_lab` without o
 | `inbox_events` | Every webhook received, and the events the sweep and the test run found in Stripe's log | unique `(tenant_id, provider, event_id)`; `disposition` (`accepted`, `duplicate`, `rejected`, `recovered`); raw body, of a rejected one only the event id it names |
 | `jobs` | The queue | `kind`, `object_key`, `state` (`ready`, `running`, `done`, `dead`), `run_at`, `attempts`, `locked_by`, `locked_at`, `last_error`, `diagnosed` (a dead job that has raised its incident); unique partial index on `(tenant_id, kind, object_key) where state = 'ready'` |
 | `links` | Stripe id to HubSpot id | unique `(tenant_id, stripe_type, stripe_id)`; `synced_at`; `email_held_by`, the contact that has a customer's email, and `synced_hash`, a hash of the email seen on it then; `remembered`, what each side held at the last sync (see Two-way rules) |
-| `attempts` | Every outbound call, except the regular look at HubSpot's list of fields (see Two-way rules) | the `Attempt` type plus `tenant_id`, `job_id` |
+| `attempts` | Every outbound call, except the regular look at HubSpot's list of fields while HubSpot answers (see Two-way rules) | the `Attempt` type plus `tenant_id`, `job_id` |
 | `incidents` | Open and past findings | `cause`, `side`, `provider`, `state` (`open`, `recovering`, `resolved`), `detected_at`, `resolved_at`, `summary`, `fix` |
 | `gate_results` | Go-live checklist | `gate`, `passed`, `evidence jsonb`, `checked_at` |
+| `imports` | The history import, one per customer | `state` (`running`, `stopped`, `finished`), `customers_done`, `payments_done`, and its place: `phase` and `page` (see History import) |
 | `audit_log` | Who did what | append-only: a trigger refuses `UPDATE` and `DELETE` |
 | `lab.fault_log` | The answer key | readable by `slipway_lab` only |
 
@@ -84,7 +87,8 @@ expired", whether it failed or read a customer with no rows left. When a server 
   stored and jobs queued meanwhile. The checklist sets it, and for the lasting customer its set-up.
 - **Failure:** backoff with jitter, capped; after the last attempt the job is `dead` with its last error.
 - **Given up:** the next tick turns a dead job into a `GAVE_UP` incident that names the record and the last error in
-  plain words; whose side it is on follows from that error. A record has at most one open: another give-up updates it.
+  plain words; whose side it is on follows from that error. A refusal with a status that has no class of its own (402, 423) is
+  told with its number. A record has at most one open: another give-up updates it.
   It closes when a later job for that record goes through, replayed or not, and never just because the queue is quiet.
 - **Lease:** a `running` job whose `locked_at` is older than the lease goes back to `ready`, put there by a worker that
   serves its customer. Handlers are therefore idempotent.
@@ -140,8 +144,33 @@ so what changed meanwhile arrives afterwards, once. The tick goes on as always: 
   rejected, because the rejected request is no longer kept. Its record still arrives.
 - An answer 200 from HubSpot without a list of fields counts as no answer. The next look asks again.
 
+- No button enters a new Stripe key yet. Reconnect Stripe renews only the signing secret of the webhooks, so the incident, the
+  card on Connections and the go-live check ask for a new key and do not name it. Pressing it asks Stripe first. While the
+  key is refused nothing is renewed, and the answer (`409`) says that.
+
 `tests/scenarios/stripe-trouble.test.ts` plays each of the four with the demo's own loop, through `faults.breakStripe`. A
 visitor cannot switch them on, and the score and the stories do not play them.
+
+## How a connection reads
+
+The card on Connections and the runbook's line about it use the same words (`describeConnection` in `src/core/connection.ts`),
+from three things in the database: the connection's status, its open incidents, and how the newest call to that account
+ended. The first row that fits decides:
+
+| State | Reads |
+|---|---|
+| Paused | "Paused: " and why: login or key refused, provider not answering, too many calls |
+| An incident about it is open | "Connected, with a problem" |
+| The newest call was refused, turned away for too many calls, or not answered | "Login refused" ("Key refused" at Stripe), "Too many calls", "Provider not answering" |
+| None of these | "Connected" |
+
+- Beside it stand the open incidents by name and, when the newest call failed like that, a sentence that says so and what
+  to do. Of an account that is paused for a refused key it only says that, whatever a call ran into since.
+- Every call that is kept counts, whoever made it: a job, a sweep, a go-live check, or the one call that a press of Reconnect
+  makes to see whether the account answers. So it stands before go-live too, and until a later call is answered. A quiet
+  customer that is live hears of that within a minute: from the sweep, or from the look at HubSpot's fields. Before
+  the test run nothing asks HubSpot but a check or a press of Reconnect.
+- The call of Reconnect and those of the checks raise no incident and pause nothing.
 
 ## Rejected webhooks
 
@@ -182,11 +211,15 @@ side. A side that still holds its own is unchanged, so our own write coming back
   neither side and what was remembered stays.
 - **An empty field wipes nothing unless it was emptied.** A field that is empty, and was empty at the last sync or has nothing
   remembered, leaves the other side's value alone, whoever owns the field.
-- **Nor does a last name that Stripe did not have.** While Stripe's name is one word, the same as at the last sync, the last name
-  beside it in HubSpot is not emptied: it goes to Stripe with the first name, or stays only in HubSpot when the name is Stripe's.
-  Then only the first name is put back, and it is emptied instead when the last name already has Stripe's word, in capitals or
-  not, so that no word is doubled. When the last name was removed in Stripe ("Mira Van Oost" is now "Mira"), the name changed
-  there or nothing is remembered, the name goes across as a whole, and Stripe's empties the last name where Stripe's wins.
+- **Nor does a last name that Stripe never had.** While Stripe's name is one word, and was at the last sync or nothing is
+  remembered, the last name in HubSpot is never emptied, also when Stripe's one word changes or is emptied. When the name is
+  Stripe's, only the first name in HubSpot follows Stripe. When it is HubSpot's, Stripe gets HubSpot's name. When both may
+  change it, only the first names can clash, and both sides end with the whole: 'Mira' changed to 'Ada' in Stripe beside 'Mira' and
+  'Van Oost' in HubSpot gives 'Ada Van Oost' on both, whatever the policy. No word is doubled: when the last name already has
+  Stripe's word, in capitals or not, the first name is left empty.
+- **A last name that Stripe had goes the usual way.** Removed in Stripe ("Mira Van Oost" is now "Mira"), it is emptied in HubSpot where
+  Stripe's value goes there. The same holds for a name of one word that HubSpot keeps as the last name, with no first name: a
+  new name in Stripe replaces it.
 - **A name is one value.** First and last name are joined with a space, an empty one left out, and compared with Stripe's name as a
   whole. When one half was not read, the name was not read. While the whole is the same, HubSpot keeps its split: "Mary Ann" and
   "Smith", or an empty first name and "Van Oost". A new name from Stripe is split at the first space, and only a half that differs
@@ -194,6 +227,9 @@ side. A side that still holds its own is unchanged, so our own write coming back
 - **A country goes to Stripe only as one of the 249 two-letter codes in ISO 3166-1,** in capitals, or empty. Anything else that would
   go there, such as "Belgium", is written to neither side and waits for a person; the rest of the contact goes on. Stripe's
   country still goes to HubSpot over it when the setting or the policy says so.
+- **A value too long for Stripe is not sent.** Stripe takes a name of 256 characters, an email of 512 and a phone of 20, and may refuse
+  the contact's other changes along with a longer one. A longer value that would go there is written to neither side and
+  waits for a person; the rest of the contact goes on. A first and last name are measured joined, an emoji as one character.
 - **One value in two forms is one value:** an email in capitals and in small letters, because HubSpot keeps small ones; a country
   in capitals and in small letters; a name with one space or two; half an emoji and the replacement sign (U+FFFD) that is
   sent to Stripe for it.
@@ -219,9 +255,16 @@ values of a mapping are not in it. Nothing reads it yet.
   a link from before this was kept, until its next sync.
 - When a mapped field is removed in HubSpot, it is remembered as empty in HubSpot on every link of that kind, because its
   values are gone. So nobody takes it for a person emptying the field record by record. It is noticed when HubSpot refuses a
-  write for it, and otherwise by the tick, which asks HubSpot every 30 seconds which fields it has. A field that was put back
-  is told by its `createdAt`: a link synced before that has lost its value. That look makes no `attempts` row and no
-  incident, waits while the connection is paused, and is not made for a customer with nothing remembered.
+  write for it, and otherwise by the tick, which asks HubSpot every 30 seconds which fields it has. Such a link also lists the
+  field under `removed`, beside the two sides, until the field is back.
+- HubSpot's answer to a write leaves out an empty field and a removed one alike. When it leaves one out of a record that was
+  there before, that job also asks HubSpot which fields it has, without an `attempts` row, and lists the missing ones under
+  `removed`, whether or not the link knew a value for them. Without an answer to that it lists all that were left out.
+- A field that is back is told by its `createdAt`. If it is newer than a link's last sync, the field was made anew and is empty
+  there. If not, it was restored with its old values: the tick reads them from HubSpot, 100 records in a call and at most 1,000
+  of each kind every 30 seconds, and remembers them. It writes nothing to HubSpot for that. The look raises no
+  incident, waits while the connection is paused, and is not made for a customer with nothing remembered. It makes an
+  `attempts` row only while the newest call to HubSpot on file was refused, turned away or not answered.
 
 The table goes from top to bottom: the first row that fits decides. "Before" is what was remembered, and "none" when that is
 missing for one side or both. A name counts as one field.
@@ -234,8 +277,11 @@ missing for one side or both. A name counts as one field.
 | `hubspot`, `both` | none, or Stripe empty | Stripe is empty, HubSpot has a value | HubSpot's value to Stripe | HubSpot's value |
 | `hubspot` | none, or HubSpot empty | HubSpot is empty, Stripe has a value | nothing: an empty value wipes nothing | as before |
 | `stripe`, `both` | none, or HubSpot empty | HubSpot is empty, Stripe has a value | Stripe's value to HubSpot | Stripe's value |
-| `stripe` | Stripe's name the same single word as now | HubSpot has a last name, the names differ | Stripe's first name to HubSpot; the last name there stays | what each side holds then |
-| `hubspot`, `both` | Stripe's name the same single word as now | HubSpot has a last name, the names differ | HubSpot's name to Stripe | HubSpot's name |
+| `stripe` | none, or no last name in Stripe | a last name in HubSpot that Stripe never had | Stripe's first name to HubSpot where it differs; the last name there stays | what each side holds then |
+| `hubspot` | none, or no last name in Stripe | a last name in HubSpot that Stripe never had | HubSpot's name to Stripe | HubSpot's name |
+| `both` | none, or no last name in Stripe | a last name in HubSpot that Stripe never had; the first names are the same, or Stripe's did not change | HubSpot's name to Stripe | HubSpot's name |
+| `both` | none, or no last name in Stripe | a last name in HubSpot that Stripe never had; HubSpot's first name did not change, or is empty with nothing remembered | Stripe's first name to HubSpot, and that with HubSpot's last name to Stripe | the joined name |
+| `both` | none, or no last name in Stripe | a last name in HubSpot that Stripe never had; the first names differ in any other way | `stripe_wins`: as the row above; `hubspot_wins`: HubSpot's name to Stripe; `ask`: nothing, the name is returned with both values | what each side holds then; `ask`: as before |
 | `stripe` | any | different | Stripe's value to HubSpot, emptying included (a change on HubSpot is put back) | Stripe's value |
 | `hubspot` | a different value on each side | HubSpot did not change | nothing: its old value waits to be replaced | as before |
 | `hubspot` | any | different | HubSpot's value to Stripe, emptying included (a change on Stripe is put back) | HubSpot's value |
@@ -245,12 +291,17 @@ missing for one side or both. A name counts as one field.
 | `both` | none, or both changed | different, `hubspot_wins` | HubSpot's value to Stripe | HubSpot's value |
 | `both` | none, or both changed | different, `ask` | nothing; the field is returned with both values | as before (it clashes again until a person decides) |
 
-Where HubSpot's value would go to Stripe and is a country that is no code in use, the last row holds instead, whatever the
-setting and the policy. A value is remembered for each side as that side has it: of "Mary Ann" and "Smith" Stripe's is "Mary" and
-"Ann Smith", as the mapping gives it.
+Where a value would go from HubSpot to Stripe and is a country that is no code in use, or is too long for Stripe, the last row
+holds instead, whatever the setting and the policy. A value is remembered for each side as that side has it: of "Mary Ann" and
+"Smith" Stripe's is "Mary" and "Ann Smith", as the mapping gives it.
 
 Fields are decided one by one: a field waiting for a person does not hold back the others. Doing what the answer says
 and asking again gives nothing to write, except for fields that wait for a person.
+
+**What the switch to two ways has to do first.** Before anything is written, it shows a person every field that is empty in Stripe
+and filled in HubSpot, a last name beside a name of one word in Stripe included. One-way sync leaves a value in HubSpot when it is
+removed in Stripe, so such a value looks like one typed in HubSpot, and `reconcile` would bring it back to Stripe once
+HubSpot may change the field. The switch is not built.
 
 ## Customers with one email
 
@@ -297,10 +348,39 @@ HubSpot allows one contact per email; Stripe allows any number of customers with
 
 - The mapping document, test report and runbook are HTML pages written from the database at the moment they are
   opened. They are drafts until go-live. The runbook's advice is the answer of the diagnosis rules themselves.
+  It never speaks of the demo's switches.
 - The test run also stores what Stripe's event log still has from before the customer connected: customers added and
   changed, and payments, the newest 100. They are there to name records (see Replay): no job is queued for them, they
   are no evidence, and they do not count as the last event received. Stripe's log goes back 30 days. They are stored
   without an event id, so a webhook of one of them that Stripe delivers late is accepted and synced, not taken for a repeat.
+
+## History import
+
+`createHistoryImport(deps)` in `src/history/import.ts` brings in the customers and then the payments that Stripe has. `start`
+and `stop` set its state; `step` queues the next page when it is time for one, and has to be called again and again. No page,
+web call or loop does that yet.
+
+- **What it does itself** is list Stripe's records, newest first, and queue the ones without a link. The ordinary jobs bring
+  them over, so everything under Sync rules holds. A record that has its link is not written again, except a payment from
+  the go-live test run: a test run that broke off can have left its deal without a contact. Only a live customer's import
+  starts.
+- **One page at a time:** the next page waits until no job of the customer waits or runs, whatever brought it, and no
+  connection is on hold. So a payment that comes in goes to HubSpot before the next page is queued. A page is saved in the
+  transaction that queues it, so a stop anywhere loses nothing, and all the import knows is in its row.
+- **Size of a page:** as many records as fit when each takes 20 calls to HubSpot and the customer makes no more than 80 in ten
+  seconds, everything else it does counted. That is four at most. The other 20 calls stay free for what comes in meanwhile.
+- **Two customers with one email** never share a page, so the newest one's details stand on the contact, also after a stop.
+- **Done** counts records that are in HubSpot, page by page: the page in the queue is not in it yet, and
+  neither is a record that never got in, or a payment that did not succeed. Records that came in since the connection are,
+  if they are in Stripe's list when the import gets there.
+- **A customer deleted in Stripe while it marks the place:** the one before it in the page does, and with none left the import
+  begins at the top and counts again, without writing anything twice.
+- **Stripe refuses the list:** it tries again after a pause that grows. After three failures in a row, or a refused key, the
+  connection is paused as for any job, and the import goes on when it is active again.
+
+`npm run test:import` plays the full size, 2,000 customers and 1,500 payments, in some minutes. It prints the time per record in
+the first and the last tenth, and fails when the last is more than twice the first. The normal tests play the same with 200
+and 150, without the time.
 
 ## Replay
 
@@ -421,17 +501,35 @@ plan. `infra/render-and-neon.md` says how to put it online, take it down and put
 
 `npm run score -- --faults 50 --seed 7` plays seeded worlds, five faults each, one at a time, at the rhythm the
 demo server has while something is going on (a sweep and a tick every five seconds). After each fault everything must
-settle, every record must match, and the product must have named the right cause, side and provider with no incident of
-another cause. `--world <seed>`
-plays one world again. `npm run score:nightly` injects 500 and records the run in `score/history`.
+settle, every record must match (of a deal every field of the mapping, the fixed values and its contact), and the product
+must have named the right cause, side and provider with no incident of another cause. `--world <seed>` plays one world again. `npm run score:nightly` injects 500 and records the run in `score/history`.
 
-What it does not cover: trouble at Stripe itself, two faults at once on one customer (the stories do), values cleared in Stripe, and an email changed
-to one that another contact already has. Several customers side by side are covered by `tests/scenarios/two-visitors.test.ts`.
+What it does not cover: trouble at Stripe itself, two faults at once on one customer (the pairs and the stories do), values
+cleared in Stripe, and an email changed to one that another contact already has. Several customers side by side are covered by
+`tests/scenarios/two-visitors.test.ts`.
 
 A stopped worker (`worker_crash`) stops during the next job it gets. In the score and the stories that is before any one of
 the job's provider calls or database transactions, chosen from the seed; in the demo it is before the first of them. Nothing
 it would have done after that happens. Where it stops, the job stays `running` until its lease ends, except for a probe that
 was already let go of. `createWorld({ stopHere })` picks the point.
+
+## Two faults at once
+
+`npm run score -- --pairs 200 --seed 7` plays pairs: two different faults on a new customer, the second switched on while the
+first is on, put right in either order, with work in between. It prints how often each cause was named. A pair passes when
+both causes are named with the right side and provider, no incident has another cause and every record matches.
+
+A fault that was put right before it touched anything cannot be named: with every call to HubSpot refused, nobody meets the
+field that is missing behind it. Nor can two that look like something else: an outage in which fewer than three calls failed,
+and lost answers followed by an outage without any answer in between, which is how an outage can begin. Such a pair passes and
+is listed with the reason, after a check of the calls, webhooks and jobs that Slipway stored. Any other fault that was not
+named fails the pair, and the command exits 1.
+`--pair <seed>` plays one pair again.
+
+How the diagnosis tells lost answers from an outage: an answer that is no server error, "not found" and a refused login
+included, shows that HubSpot is up, so timeouts beside one are `AMBIGUOUS_TIMEOUT`. With nothing but timeouts it waits a minute
+for such an answer. When a worker stopped while it held the test call, nobody asked HubSpot: the minute starts again once that call
+is taken back, so an outage that shows as nothing but timeouts is then named a good minute later.
 
 ## Random stories
 

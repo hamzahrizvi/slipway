@@ -5,6 +5,14 @@ minor version is made when a piece of the [roadmap](ROADMAP.md) is finished.
 
 ## Unreleased
 
+- The tests and the local demo run on Postgres 18 in UTF-8, so names in any script reach HubSpot
+- The score compares every field of a deal, and a field put back in the simulated HubSpot has its old values
+- Groundwork for the history import: old customers and payments are brought in, and a stop loses no work
+- The browser tests run side by side, so a change is checked in much less time
+- An incident leads to the place where it is put right
+- The tests do not run out of time while making their databases
+- Groundwork for two-way sync: a last name that Stripe never had is kept, and a value too long for Stripe waits for a person
+- Two faults at the same time are both named
 - Groundwork for two-way sync: one step decides everything about a contact, its name as one value
 - Trouble at Stripe itself raises an incident, and nothing is lost meanwhile
 - Groundwork for two-way sync: a contact's fields can be turned back into a Stripe customer's

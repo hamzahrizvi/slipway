@@ -9,10 +9,11 @@ import { createServer } from 'node:net';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import EmbeddedPostgres from 'embedded-postgres';
 import postgres from 'postgres';
-import { beforeAll, expect, onTestFinished, test } from 'vitest';
+import { expect, onTestFinished, test } from 'vitest';
 import { parse } from 'yaml';
+import { MAJOR, pgCtl } from '../../src/db/embedded.ts';
+import { copyEmptyCluster } from '../helpers/empty-cluster.ts';
 
 const ROOT = path.resolve(import.meta.dirname, '../..');
 
@@ -47,29 +48,35 @@ async function edge(server: string): Promise<number> {
   return (gate.address() as AddressInfo).port;
 }
 
-const databaseDir = mkdtempSync(path.join(tmpdir(), 'slipway-hosted-'));
-let port: number;
-let cluster: EmbeddedPostgres;
-// Before the test's limit counts: writing the files of an empty cluster is most of the wait (83 of 111 seconds on a full PC),
-// and none of it is the product's.
-beforeAll(async () => {
-  port = await freePort();
-  cluster = new EmbeddedPostgres({ databaseDir: path.join(databaseDir, 'data'), port, user: 'postgres', password: 'postgres', persistent: true, onLog: () => {}, onError: () => {} });
-  await cluster.initialise();
-}, 240_000);
-
 test('set up online, the product signs in with its own password and those of the first migration are refused', { timeout: 120_000 }, async () => {
+  const databaseDir = mkdtempSync(path.join(tmpdir(), 'slipway-hosted-'));
+  const port = await freePort();
+  const data = path.join(databaseDir, 'data');
+  const log = path.join(databaseDir, 'server.log');
+  copyEmptyCluster(data);
+  onTestFinished(async () => {
+    // Not the package's own stop(): it kills process by process, and a child the server starts meanwhile stays behind and keeps the folder.
+    await pgCtl(['stop', '-w', '-m', 'immediate', '-D', data]);
+    rmSync(databaseDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+  });
+  expect(await pgCtl(['start', '-w', '-D', data, '-l', log, '-o', `-p ${port}`])).toBe(0);
   // As at Neon: the owner role is not a superuser. It may make databases and roles, and sees past row-level security.
-  await cluster.start();
-  onTestFinished(async () => { await cluster.stop(); rmSync(databaseDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); });
   const root = postgres(`postgres://postgres:postgres@127.0.0.1:${port}/postgres`, { max: 1 });
   await root`create role slipway_admin login createdb createrole bypassrls password 'admin-for-this-test'`;
   await root`create database slipway owner slipway_admin`;
+  const [kind] = await root`select current_setting('server_version_num')::int / 10000 as major, pg_encoding_to_char(encoding) as encoding from pg_database where datname = 'slipway'`;
+  expect(kind).toEqual({ major: MAJOR, encoding: 'UTF8' });
 
   const url = (user: string, password: string) => `postgres://${user}:${encodeURIComponent(password)}@127.0.0.1:${port}/slipway`;
   const signIn = async (user: string, password: string) => {
     const sql = postgres(url(user, password), { max: 1 });
     try { return (await sql`select current_user as name`)[0]!.name as string; } catch (e) { return (e as { code: string }).code; } finally { await sql.end(); }
+  };
+
+  // Read from the server's log: on Windows, one refusal in 9,000 tried was lost on the way and only a cut connection arrived.
+  const refused = async (user: string, password: string) => {
+    const before = readFileSync(log, 'utf8').length;
+    return (await signIn(user, password)) !== user && readFileSync(log, 'utf8').slice(before).includes(`password authentication failed for user "${user}"`);
   };
 
   /** Starts the server as Render does and waits until it listens. */
@@ -94,8 +101,8 @@ test('set up online, the product signs in with its own password and those of the
   const password = 'B0jr/hAPOY7+g92AN0c9MN4yecczLMdwnx4OkA1KFUk='; // the kind that Render makes
   const { address, stop } = await start(password);
   expect(await signIn('slipway_app', password)).toBe('slipway_app');
-  expect(await signIn('slipway_app', 'slipway_app_dev')).toBe('28P01'); // refused: wrong password
-  expect(await signIn('slipway_lab', 'slipway_lab_dev')).toBe('28P01');
+  expect(await refused('slipway_app', 'slipway_app_dev')).toBe(true);
+  expect(await refused('slipway_lab', 'slipway_lab_dev')).toBe(true);
 
   // The server works with that sign-in and no other: once it listens, the owner role is signed out.
   expect((await fetch(`${address}/api/sandbox`, { method: 'POST' })).status).toBe(200);
@@ -118,5 +125,5 @@ test('set up online, the product signs in with its own password and those of the
   await stop();
   await start("a-later-one's");
   expect(await signIn('slipway_app', "a-later-one's")).toBe('slipway_app');
-  expect(await signIn('slipway_app', password)).toBe('28P01');
+  expect(await refused('slipway_app', password)).toBe(true);
 });

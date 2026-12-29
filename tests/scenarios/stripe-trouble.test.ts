@@ -370,10 +370,7 @@ it('a HubSpot that answers 200 without a list of its fields stops nobody, and is
   const real = w.hubspot.handle;
   const strange = ['{}', 'null', '', '{"results":{}}'];
   w.hubspot.handle = async (req, o) => (req.url.includes('/properties/') ? { status: 200, headers: {}, body: strange[0]! } : real(req, o));
-  for (const x of worlds) {
-    x.faults.inject('schema_drift');
-    await x.cure('schema_drift');
-  }
+  for (const x of worlds) x.faults.inject('schema_drift');
   const dealname = async (i: number) => (await remembered(db, worlds[i]!))[deals[i]!]!.hubspot.dealname;
   for (; strange.length; strange.shift()) {
     await engine.tick();

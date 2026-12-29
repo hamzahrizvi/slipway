@@ -13,9 +13,9 @@ import { createWorld as realWorld, stopAnywhere } from '../lab/world.ts';
 export const FAULTS_PER_WORLD = 5;
 const FAULTS = Object.keys(FAULT_TRUTH) as FaultId[];
 // The demo server's rhythm (src/demo/loop.ts): a sweep and a tick every five seconds, fault or no fault.
-const SWEEP_EVERY_MS = 5_000;
+export const SWEEP_EVERY_MS = 5_000;
 
-type Named = { cause: Cause; side: Side; provider: Provider | null };
+export type Named = { cause: Cause; side: Side; provider: Provider | null };
 
 export interface Episode {
   worldSeed: number;
@@ -54,7 +54,7 @@ export interface ScoreRun {
   failures: Episode[];
 }
 
-const same = (a: Named, b: Named) => a.cause === b.cause && a.side === b.side && a.provider === b.provider;
+export const same = (a: Named, b: Named) => a.cause === b.cause && a.side === b.side && a.provider === b.provider;
 
 /** Right means: the true cause, side and provider were named, and no incident of any other cause was raised. */
 export function isCorrect(fault: FaultId, incidents: Named[], notes: Named[]): boolean {
@@ -123,13 +123,7 @@ async function playFault(
     error = e instanceof Error ? e.message : String(e);
   }
 
-  const { incidents, notes } = await withTenant(sql, w.tenantId, async (tx) => ({
-    incidents: await tx<(Named & { detected_at: Date; resolved_at: Date | null })[]>`
-      select cause, side, provider, detected_at, resolved_at from incidents where detected_at >= ${from} order by detected_at`,
-    notes: await tx<Named[]>`
-      select distinct detail->>'cause' as cause, detail->>'side' as side, detail->>'provider' as provider
-      from audit_log where action = 'diagnosis.note' and at >= ${from}`,
-  }));
+  const { incidents, notes } = await saidSince(sql, w.tenantId, from);
   const truth = w.faults.truth().findLast((t) => t.faultId === fault);
   const hit = incidents.find((n) => same(n, FAULT_TRUTH[fault]));
   const named = ({ cause, side, provider }: Named): Named => ({ cause, side, provider });
@@ -144,6 +138,15 @@ async function playFault(
     recoverMs: hit?.resolved_at && truth?.endedAt ? Math.max(0, hit.resolved_at.getTime() - truth.endedAt.getTime()) : null,
   };
 }
+
+/** What the product said was wrong since then: its incidents, and the notes that raise none. */
+export const saidSince = (sql: Sql, tenantId: string, from: Date) => withTenant(sql, tenantId, async (tx) => ({
+  incidents: await tx<(Named & { detected_at: Date; resolved_at: Date | null })[]>`
+    select cause, side, provider, detected_at, resolved_at from incidents where detected_at >= ${from} order by detected_at`,
+  notes: await tx<Named[]>`
+    select distinct detail->>'cause' as cause, detail->>'side' as side, detail->>'provider' as provider
+    from audit_log where action = 'diagnosis.note' and at >= ${from}`,
+}));
 
 /** Runs these worlds side by side the way the demo server does (src/demo/loop.ts), for this much simulated time. */
 export function liveFor(worlds: World[], clock: ManualClock) {

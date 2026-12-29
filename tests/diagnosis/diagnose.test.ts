@@ -126,6 +126,17 @@ const cases: [string, Partial<Evidence>, Partial<Finding>[]][] = [
     { attempts: [attempt('timeout'), attempt(null), attempt('timeout'), attempt(null), attempt('timeout')] },
     [{ cause: 'AMBIGUOUS_TIMEOUT', provider: 'hubspot', evidenceCount: 3 }],
   ],
+  ...(['not_found', 'conflict', 'validation', 'auth', 'rate_limit'] as const).map((answer): (typeof cases)[number] => [
+    `three timeouts beside a "${answer}" stay ambiguous timeouts, because only a provider that is up answers that`,
+    { attempts: [attempt('timeout'), attempt('timeout'), attempt('timeout'), attempt(answer)], openCircuits: ['hubspot'] },
+    [...(answer === 'auth' ? [{ cause: 'AUTH_EXPIRED' as const }] : answer === 'rate_limit' ? [{ cause: 'RATE_LIMITED' as const }] : []),
+      { cause: 'AMBIGUOUS_TIMEOUT', provider: 'hubspot', evidenceCount: 3 }],
+  ]),
+  [
+    'three timeouts and an answer that could not be read are an outage: a gateway in front of HubSpot can give that',
+    { attempts: [attempt('timeout'), attempt('timeout'), attempt('timeout'), attempt('unknown')] },
+    [{ cause: 'PROVIDER_OUTAGE', provider: 'hubspot', evidenceCount: 3 }],
+  ],
   [
     'timeouts at Stripe with a success between them are an outage, because reading leaves no write in doubt',
     { attempts: [attempt('timeout', null, 'stripe'), attempt(null, null, 'stripe'), attempt('timeout', null, 'stripe'), attempt('timeout', null, 'stripe')] },
@@ -182,6 +193,10 @@ describe('diagnose', () => {
     ['hubspot server', 'provider', 'hubspot', 'HubSpot answered with a server error'],
     ['stripe connection', 'provider', 'stripe', 'Stripe could not be reached'],
     ['hubspot not_found', 'customer_config', 'hubspot', 'HubSpot said that something the change needs does not exist'],
+    ['hubspot unknown 423 LOCKED', 'provider', 'hubspot', 'HubSpot refused the call (423 LOCKED)'],
+    ['stripe unknown 402', 'provider', 'stripe', 'Stripe refused the call (402)'],
+    ['hubspot unknown', 'provider', 'hubspot', 'HubSpot gave an answer that could not be read'],
+    ['the call to HubSpot was never sent', 'platform', null, 'Slipway itself failed: the call to HubSpot was never sent'],
     ['no active mapping for payment_to_deal', 'platform', null, 'Slipway itself failed: no active mapping for payment_to_deal'],
   ])('a give-up after "%s" says so in plain words, on the right side', (error, side, provider, why) => {
     expect(diagnose(evidence({ givenUp: [{ record: 'cus_1', error, attempts: 5 }] }))).toMatchObject([{
@@ -203,6 +218,13 @@ describe('diagnose', () => {
     const [finding] = diagnose(evidence({ attempts: [attempt('timeout')] }));
     expect(finding?.fix).toContain('may have gone through');
     expect(finding?.fix).toContain('retry is safe because writes are keyed on the Stripe id');
+  });
+
+  it('names the button that puts it right, and for a refused Stripe key, which no button renews, asks for a new one', () => {
+    const fix = (part: Partial<Evidence>) => diagnose(evidence(part))[0]!.fix;
+    expect(fix({ webhookRejections: [badSignature()] })).toContain('Press Reconnect Stripe on the Connections page');
+    expect(fix({ attempts: [attempt('auth')] })).toContain('Press Reconnect HubSpot on the Connections page');
+    expect(fix({ attempts: [attempt('auth', null, 'stripe')] })).toMatch(/^Slipway needs a new Stripe key\b(?!.*[Rr]econnect)/);
   });
 
   it('gives one finding per cause and provider however much evidence there is', () => {
