@@ -102,10 +102,10 @@ export function startDemo(tabs: number[]) {
     steps.end('starting the server');
 
     // Everything that starts a process is waited for here, before any test's limit counts. On Windows each process of a browser,
-    // and so each tab, begins with threads of low priority that its others wait for. On a full processor those get no time, and
-    // now and then a browser or a tab stands still for up to two and a half minutes. When it is the process for the network, the
-    // browser replaces it after half a minute, and never loads the page it was asked for before. So when a browser is not
-    // ready after a minute another one is started, and the first that is ready is used.
+    // and so each tab, begins with threads of low priority that its others wait for. On a full processor those get no time until
+    // lift.ps1 sees them, and before there was that a browser or a tab stood still for up to two and a half minutes. When it is
+    // the process for the network, the browser replaces it after half a minute, and never loads the page it was asked for before.
+    // So when a browser is not ready after a minute another one is started, and the first that is ready is used.
     const open = async () => {
       const b = await chromium.launch({ channel: process.platform === 'win32' ? 'msedge' : 'chrome' });
       // One that is told to close waits for such threads too, at times longer than the clean-up may take. What is not gone
