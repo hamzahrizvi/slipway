@@ -48,7 +48,7 @@ main { max-width: 1400px; margin: 0 auto; padding: 1.25rem 1rem 3rem; }
 .problem { padding: 0.5rem 0.75rem; border: 2px solid var(--ink); border-radius: 6px; background: var(--paper); font-weight: 600; }
 
 /* What is wrong right now stays on the screen: the button that was pressed can be far below the top. */
-.now { position: sticky; top: 0.5rem; z-index: 1; }
+.now { position: sticky; top: 0.5rem; z-index: 2; }
 
 .card { background: var(--paper); border: 1px solid var(--line); border-radius: 8px; padding: 1rem; }
 .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr)); gap: 1rem; }
@@ -101,13 +101,14 @@ input, select {
 }
 
 /* From the forms to the faults and back, where the two are not on the screen together. On a phone each stays at the top while
-   its part is there, and what the keyboard goes to stops below it. */
+   its part is there, under what is wrong right now (--now is how high that is), and what the keyboard goes to stops below both. */
 .actions > .jump { grid-column: 1 / -1; }
 #faults > .jump { display: flex; justify-content: space-between; align-items: center; }
 @media (min-width: 1100px) { .jump > button { display: none; } .actions > .jump { display: none; } }
 @media (max-width: 599.98px) and (min-height: 32rem) {
   .actions { display: flex; flex-direction: column; }
-  .jump { position: sticky; top: 0; z-index: 1; padding: 0.4rem 0; background: var(--ground); }
+  :root:has(.jump) { --top: calc(var(--now, 0px) + min(var(--now, 0px), 0.5rem)); scroll-padding-top: var(--top); }
+  .jump { position: sticky; top: var(--top); z-index: 1; padding: 0.4rem 0; background: var(--ground); }
   .actions :is(input, select, form button), .faults button { scroll-margin-top: 4rem; }
 }
 

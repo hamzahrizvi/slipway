@@ -166,6 +166,58 @@ test('on a phone one tap leads from the forms to the faults and one back, with t
   expect(await page.evaluate(SIDEWAYS)).toBe(0);
 });
 
+test('on a phone what is wrong right now can be read in full at the forms and at the faults, beside the button that leads to the other part', { timeout: 120_000 }, async () => {
+  const { context, tab } = await demo.visitor(PHONE);
+  const { page, button, alerts } = await tab('break-it');
+  const there = button('Go to the faults');
+  const back = button('Back to the forms');
+  const waking = page.getByText('No answer yet. The demo may be waking up, which takes about a minute.');
+  const away = alerts.getByText(/^Problem: The demo cannot be reached just now/);
+  const seen = async (...all: Parameters<typeof inView>[0][]) => expect.poll(() => Promise.all(all.map((it) => inView(it))), soon).toEqual(all.map(() => true));
+  /** Goes to the other part and back by the buttons, and looks at every message there is in each place. */
+  const readable = async (...messages: Parameters<typeof inView>[0][]) => {
+    for (const form of ['Add customer', 'Take payment', 'Save edit']) {
+      await button(form).evaluate((e: any) => e.scrollIntoView({ block: 'nearest' }));
+      await seen(...messages, there, button(form));
+    }
+    await there.click();
+    await seen(...messages, page.getByRole('heading', { name: 'Faults' }), back, button('Duplicate webhook: off'));
+    await page.locator('.faults button').last().scrollIntoViewIfNeeded();
+    await seen(...messages, back);
+    await back.click();
+    await seen(...messages, there, page.getByRole('heading', { name: 'Add a customer' }));
+    // On the way down too, wherever the page is stopped: neither lies over the other.
+    for (let y = 0; y < 900; y += 40) {
+      await page.evaluate(`scrollTo(0, ${y})`);
+      if (await page.evaluate(`document.querySelector('.now').getBoundingClientRect().top < 9`)) await seen(...messages, there);
+    }
+  };
+
+  // The answer to a press takes long.
+  const held: (() => Promise<void>)[] = [];
+  await page.route('**/api/lab/payments', (r) => void held.push(() => r.continue()));
+  await button('Take payment').click();
+  await waking.waitFor();
+  await seen(waking, button('Take payment'));
+  await readable(waking);
+  // Then the connection is lost as well, and then that is all that is wrong.
+  await context.setOffline(true);
+  await away.waitFor();
+  await readable(away, waking);
+  await context.setOffline(false);
+  await away.waitFor({ state: 'detached' });
+  await Promise.all(held.map((go) => go()));
+  await waking.waitFor({ state: 'detached' });
+  await context.setOffline(true);
+  await away.waitFor();
+  await readable(away);
+  await context.setOffline(false);
+  await away.waitFor({ state: 'detached' });
+  // With nothing wrong the button is at the very top again.
+  await button('Take payment').scrollIntoViewIfNeeded();
+  await expect.poll(() => page.evaluate(`document.querySelector('#forms > .jump').getBoundingClientRect().top`), soon).toBe(0);
+});
+
 test('each check shows that it is under way and then its result, and afterwards the keyboard is on the next button, or on that of the check that failed', { timeout: 150_000 }, async () => {
   const { tab } = await demo.visitor();
   const { page, button, alerts, focused } = await tab('go-live');

@@ -144,9 +144,16 @@ function Refused({ refusal, close }: { refusal: Refusal; close: (n: number) => v
 interface Messages { error: string | null; late: string[]; refusals: Refusal[]; close: (n: number) => void }
 /** The page's messages. A refusal is a new alert each time (the key), so a screen reader is told once per refusal and not at every reload. */
 function Problem({ error, late, refusals, close }: Messages) {
+  // How high the part that stays at the top is, for what stays there below it (styles.css): the words wrap as they like.
+  const now = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const watch = new ResizeObserver(([e]) => document.documentElement.style.setProperty('--now', `${(e!.target as HTMLElement).offsetHeight}px`));
+    watch.observe(now.current!);
+    return () => watch.disconnect();
+  }, []);
   return (
     <>
-      <div className="now">
+      <div className="now" ref={now}>
         {error && (
           <p className="problem" role="alert">
             Problem: {error}
