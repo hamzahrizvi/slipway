@@ -1,9 +1,9 @@
 // The product set up as it is online: the real server with exactly the settings of render.yaml, a database cluster of its
 // own (roles and their passwords belong to the whole cluster, so the shared one would lock the other tests out), and a
 // stand-in for what Render puts before the server.
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync } from 'node:fs';
 import { createServer as createHttpServer, request } from 'node:http';
 import { createServer } from 'node:net';
 import type { AddressInfo } from 'node:net';
@@ -13,7 +13,7 @@ import postgres from 'postgres';
 import { expect, onTestFinished, test } from 'vitest';
 import { parse } from 'yaml';
 import { MAJOR, pgCtl } from '../../src/db/embedded.ts';
-import { copyEmptyCluster } from '../helpers/empty-cluster.ts';
+import { copyEmptyCluster, hostedFolder, removeLeftFolders } from '../helpers/empty-cluster.ts';
 
 const ROOT = path.resolve(import.meta.dirname, '../..');
 
@@ -49,7 +49,7 @@ async function edge(server: string): Promise<number> {
 }
 
 test('set up online, the product signs in with its own password and those of the first migration are refused', { timeout: 120_000 }, async () => {
-  const databaseDir = mkdtempSync(path.join(tmpdir(), 'slipway-hosted-'));
+  const databaseDir = mkdtempSync(hostedFolder());
   const port = await freePort();
   const data = path.join(databaseDir, 'data');
   const log = path.join(databaseDir, 'server.log');
@@ -126,4 +126,24 @@ test('set up online, the product signs in with its own password and those of the
   await start("a-later-one's");
   expect(await signIn('slipway_app', "a-later-one's")).toBe('slipway_app');
   expect(await refused('slipway_app', password)).toBe(true);
+});
+
+test('the folder of a run that was cut off is removed, but not one that a server runs from or a run is at work in', async () => {
+  const temp = mkdtempSync(path.join(tmpdir(), 'slipway-left-'));
+  const inUse = path.join(ROOT, '.pgdata', String(MAJOR), 'postmaster.pid');
+  onTestFinished(() => rmSync(temp, { recursive: true, force: true }));
+  const folder = (name: string) => {
+    mkdirSync(path.join(temp, name, 'data'), { recursive: true });
+    return path.join(temp, name);
+  };
+  const ended = spawnSync(process.execPath, ['-e', '']).pid;
+  const old = (name: string) => { const at = folder(name); utimesSync(at, 0, 0); return at; };
+  const serving = (at: string) => { cpSync(inUse, path.join(at, 'data/postmaster.pid')); return at; };
+  const left = [folder(`slipway-hosted-${ended}-abcdef`), old('slipway-hosted-abcdef')]; // before, the name did not say whose it was
+  const kept = [mkdtempSync(hostedFolder(temp)), folder('slipway-hosted-ghijkl'), folder('something-else')];
+  if (existsSync(inUse)) kept.push(serving(folder(`slipway-hosted-${ended}-mnopqr`))); // on GitHub the server is not ours
+
+  await removeLeftFolders(temp);
+  expect(left.filter(existsSync)).toEqual([]);
+  expect(kept.filter(existsSync)).toEqual(kept);
 });
