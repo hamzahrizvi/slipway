@@ -13,9 +13,17 @@ import postgres from 'postgres';
 import { expect, onTestFinished, test } from 'vitest';
 import { parse } from 'yaml';
 import { MAJOR, pgCtl } from '../../src/db/embedded.ts';
+import { createHubSpotSim } from '../../src/sim/hubspot.ts';
+import { createStripeSim } from '../../src/sim/stripe.ts';
+import { simServer } from '../contract/world.ts';
 import { copyEmptyCluster, hostedFolder, removeLeftFolders } from '../helpers/empty-cluster.ts';
+import { until } from '../helpers/server.ts';
 
 const ROOT = path.resolve(import.meta.dirname, '../..');
+/** Render gives every web service its own address in RENDER_EXTERNAL_URL. */
+const ADDRESS = 'https://slipway-invented.onrender.example.test';
+const stripeServer = simServer();
+const hubspotServer = simServer();
 
 async function freePort(): Promise<number> {
   const s = createServer().listen(0, '127.0.0.1');
@@ -79,12 +87,13 @@ test('set up online, the product signs in with its own password and those of the
     return (await signIn(user, password)) !== user && readFileSync(log, 'utf8').slice(before).includes(`password authentication failed for user "${user}"`);
   };
 
-  /** Starts the server as Render does and waits until it listens. */
-  const start = async (password: string) => {
-    const asked: Record<string, string> = { DATABASE_URL_ADMIN: url('slipway_admin', 'admin-for-this-test') };
+  /** Starts the server as Render does and waits until it listens. `more`: what else was typed in, or changed in the file. */
+  const start = async (password: string, more: Record<string, string> = {}) => {
+    // The two keys may be left empty.
+    const asked: Record<string, string> = { DATABASE_URL_ADMIN: url('slipway_admin', 'admin-for-this-test'), STRIPE_SECRET_KEY: '', HUBSPOT_TOKEN: '' };
     const settings = envVars.map((v) => [v.key, v.generateValue ? password : v.sync === false ? asked[v.key] : String(v.value)]);
     // Nothing of this PC's own settings goes along, but what Windows needs. PORT is Render's to choose.
-    const app = spawn(process.execPath, ['src/main.ts'], { cwd: ROOT, env: { SystemRoot: process.env.SystemRoot, PORT: '0', ...Object.fromEntries(settings) } });
+    const app = spawn(process.execPath, ['src/main.ts'], { cwd: ROOT, env: { SystemRoot: process.env.SystemRoot, PORT: '0', RENDER_EXTERNAL_URL: ADDRESS, ...Object.fromEntries(settings), ...more } });
     const gone = once(app, 'exit');
     const stop = async () => { app.kill(); await gone; };
     onTestFinished(stop);
@@ -95,11 +104,11 @@ test('set up online, the product signs in with its own password and those of the
       app.stderr.on('data', hear);
       void gone.then(() => fail(new Error(`the server stopped before it was listening:\n${said}`)));
     });
-    return { address, stop };
+    return { address, stop, log: () => said };
   };
 
   const password = 'B0jr/hAPOY7+g92AN0c9MN4yecczLMdwnx4OkA1KFUk='; // the kind that Render makes
-  const { address, stop } = await start(password);
+  const { address, stop, log: said } = await start(password);
   expect(await signIn('slipway_app', password)).toBe('slipway_app');
   expect(await refused('slipway_app', 'slipway_app_dev')).toBe(true);
   expect(await refused('slipway_lab', 'slipway_lab_dev')).toBe(true);
@@ -109,21 +118,40 @@ test('set up online, the product signs in with its own password and those of the
   expect(await root`select distinct usename from pg_stat_activity where datname = 'slipway' and backend_type = 'client backend'`).toEqual([{ usename: 'slipway_app' }]);
   await root.end();
 
+  // Without the two keys it is the demo alone.
+  expect(said()).toContain('lasting customer: off');
+  expect((await fetch(`${address}/webhooks/stripe`, { method: 'POST', body: '{}' })).status).toBe(404);
+
   // Each visitor has a limit of their own, and made-up addresses do not get past it.
-  const gate = await edge(address);
-  const change = (visitor: string, headers = {}) => new Promise<number>((done, fail) => {
+  const change = (gate: number, visitor: string, headers = {}) => new Promise<number>((done, fail) => {
     request({ host: '127.0.0.1', port: gate, localAddress: visitor, method: 'POST', path: '/api/lab/customers', headers }, (res) => {
       res.resume();
       done(res.statusCode!);
     }).on('error', fail).end();
   });
   const madeUp = (n: number) => ({ 'x-forwarded-for': `192.0.2.${n}`, 'x-visitor-address': `192.0.2.${n}`, 'cf-connecting-ip': `192.0.2.${n}` });
-  expect(await Promise.all(Array.from({ length: 100 }, (_, n) => change('127.0.0.2', madeUp(n))))).toContain(429);
-  expect(await change('127.0.0.3')).toBe(401); // counted alone: past the limit, and asked for a sandbox
+  /** One visitor goes past the limit. Another one, counted alone, is asked for a sandbox; counted with the first, refused. */
+  const limits = async (address: string, header: string) => {
+    const gate = await edge(address);
+    expect(await Promise.all(Array.from({ length: 100 }, (_, n) => change(gate, '127.0.0.2', madeUp(n))))).toContain(429);
+    expect(await change(gate, '127.0.0.3')).toBe(header ? 401 : 429);
+  };
+  await limits(address, String(envVars.find((v) => v.key === 'VISITOR_ADDRESS_HEADER')!.value));
 
-  // A new password takes effect at the next start, and the one before it stops working.
+  // A new password takes effect at the next start, and the one before it stops working. This start also has the two keys,
+  // invented ones of the simulators that stand in for Stripe and HubSpot, and the way out of the guide: no header.
   await stop();
-  await start("a-later-one's");
+  const clock = { now: () => new Date(), sleep: async () => {} };
+  const stripe = createStripeSim({ clock, seed: 9 });
+  const hubspot = createHubSpotSim({ clock, seed: 9 });
+  const later = await start("a-later-one's", {
+    STRIPE_SECRET_KEY: stripe.admin.apiKey(), HUBSPOT_TOKEN: hubspot.admin.issueToken(), VISITOR_ADDRESS_HEADER: '',
+    STRIPE_API_URL: stripeServer(stripe.handle), HUBSPOT_API_URL: hubspotServer(hubspot.handle),
+  });
+  await until('the lasting customer', () => later.log().includes('lasting customer: set up'));
+  const { body } = await stripe.handle({ method: 'GET', url: 'https://api.stripe.com/v1/webhook_endpoints', headers: { authorization: `Bearer ${stripe.admin.apiKey()}` } });
+  expect(JSON.parse(body).data).toMatchObject([{ url: `${ADDRESS}/webhooks/stripe` }]);
+  await limits(later.address, '');
   expect(await signIn('slipway_app', "a-later-one's")).toBe('slipway_app');
   expect(await refused('slipway_app', password)).toBe(true);
 });

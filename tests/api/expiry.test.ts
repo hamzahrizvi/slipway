@@ -126,7 +126,7 @@ it('a sandbox that fails after its customer was stored is deleted at once', asyn
   expect(zero(await rowsOf(tenantId))).toEqual([]);
 });
 
-it('the first start of this version also deletes the demo customers of the versions that did not mark them', async () => {
+it('the first start after their hour also deletes the demo customers of the versions that did not mark them', async () => {
   const [demoOne, older, ...real] = (await db.admin<{ id: string }[]>`
     insert into tenants (name) values ('Demo sandbox 1a2b3c4d (invented data, simulated accounts)'), ('sandbox-1a2b3c4d'),
       ('sandbox-1a2b3c4d Ltd'), ('my-sandbox-1a2b3c4d'), ('sandbox-toys'), ('Demo sandbox Ltd'), ('Not a Demo sandbox 1a2b3c4d (invented data, simulated accounts)'), ('A customer') returning id`).map((r) => r.id);
@@ -134,25 +134,28 @@ it('the first start of this version also deletes the demo customers of the versi
   // As the product's own role: the owner of a hosted database is held by row-level security too.
   await db.sql.begin((tx) => tx.unsafe(readFileSync(path.join(MIGRATIONS_DIR, '008_mark_sandboxes.sql'), 'utf8')));
 
-  await deleteLeftoverSandboxes(db.sql);
+  await deleteLeftoverSandboxes(db.sql, new Date(Date.now() + 2 * 3_600_000));
 
   for (const id of [demoOne!, older!]) expect(zero(await rowsOf(id))).toEqual([]);
   for (const id of real) expect((await rowsOf(id)).tenants).toBe(1);
 });
 
-it('a start deletes the demo customers an earlier server left behind, and never one that is not a sandbox', async () => {
-  const [gone, soon, real] = (await db.admin<{ id: string }[]>`
-    insert into tenants (name, expires_at) values ('Left behind', ${new Date('2030-01-01T00:00:00Z')}), ('Not yet expired', ${new Date('2099-01-01T00:00:00Z')}), ('A real customer', null) returning id`).map((r) => r.id);
-  for (const id of [gone!, soon!, real!]) await fillEveryTable(id);
+it('a start deletes the demo customers whose hour is over, and never one that may have a visitor or that is not a sandbox', async () => {
+  const now = new Date('2030-01-01T00:00:00Z');
+  const ago = (seconds: number) => new Date(now.getTime() - seconds * 1_000);
+  const [gone, over, open, real] = (await db.admin<{ id: string }[]>`
+    insert into tenants (name, expires_at) values ('Left behind', ${ago(61)}), ('Just over', ${ago(30)}), ('Of a server that is running', ${ago(-1_800)}), ('A real customer', null) returning id`).map((r) => r.id);
+  for (const id of [gone!, over!, open!, real!]) await fillEveryTable(id);
   const auditBefore = (await rowsOf(gone!)).audit_log;
 
-  await deleteLeftoverSandboxes(db.sql);
+  await deleteLeftoverSandboxes(db.sql, now);
 
   expect(zero(await rowsOf(gone!))).toEqual([]);
-  expect(zero(await rowsOf(soon!))).toEqual([]);
   expect((await rowsOf(gone!)).audit_log).toBe(auditBefore);
-  const kept = await rowsOf(real!);
-  for (const t of [...tables, 'tenants']) expect(kept[t], `${t} of the real customer`).toBeGreaterThan(0);
+  for (const id of [over!, open!, real!]) {
+    const kept = await rowsOf(id);
+    for (const t of [...tables, 'tenants']) expect(kept[t], t).toBeGreaterThan(0);
+  }
 });
 
 it('expiry in the middle of a request answers "has expired", not an error', async () => {
@@ -171,7 +174,7 @@ it('expiry in the middle of a request answers "has expired", not an error', asyn
   await app.close();
 }, 60_000);
 
-it.each(['/api/golive', '/api/connections', '/api/incidents', '/api/golive/documents/runbook'])(
+it.each(['/api/golive', '/api/connections', '/api/incidents'])(
   'a read that finds the rows gone answers "has expired", not an empty customer: %s', async (url) => {
     const { app, enter, expire, beforeNextRead } = demo();
     const cookie = await enter();
@@ -183,6 +186,29 @@ it.each(['/api/golive', '/api/connections', '/api/incidents', '/api/golive/docum
     expect(res.json()).toEqual({ error: 'This sandbox has expired. Start a new one.' });
     await app.close();
   }, 60_000);
+
+it.each(['mapping', 'test-report', 'runbook'])('a document of a demo that has ended is a page that says so and leads back: %s', async (name) => {
+  const { app, clock, enter, expire, beforeNextRead } = demo();
+  const url = `/api/golive/documents/${name}`;
+  const cookie = await enter();
+  expect((await app.inject({ url, headers: { cookie } })).statusCode).toBe(200);
+  const saysSo = (res: Awaited<ReturnType<typeof app.inject>>) => {
+    expect(res.statusCode).toBe(401);
+    expect(res.headers['content-type']).toBe('text/html; charset=utf-8');
+    expect(res.headers['content-security-policy']).toMatch(/^default-src 'none'/);
+    expect(res.body).toContain('<h1>This demo has ended</h1>');
+    expect(res.body).toContain('<a href="/#/go-live">');
+    expect(res.body).not.toContain('error');
+  };
+  beforeNextRead(expire); // the hour ends while the document is being written
+  saysSo(await app.inject({ url, headers: { cookie } }));
+  const next = await enter();
+  clock.advance(60_001);
+  saysSo(await app.inject({ url, headers: { cookie: next } })); // it was over before
+  saysSo(await app.inject({ url })); // the browser has dropped the cookie
+  saysSo(await app.inject({ url, headers: { cookie: 'slipway_session=of-another.server' } }));
+  await app.close();
+}, 60_000);
 
 it('the loop does not report the failure of a world that expired while it was being stepped', async () => {
   vi.useFakeTimers();

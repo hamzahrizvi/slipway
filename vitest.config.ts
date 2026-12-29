@@ -11,6 +11,7 @@ const shared = { testTimeout: 20_000, hookTimeout: 60_000, isolate: false };
 const maxWorkers = Math.min(4, availableParallelism() - 1);
 
 export default defineConfig({
+  envDir: false, // Vite reads .env by itself, and the owner's is not for the tests
   test: {
     maxWorkers,
     projects: [
