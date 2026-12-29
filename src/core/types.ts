@@ -92,6 +92,8 @@ export interface Attempt {
   code: string | null;
   latencyMs: number;
   at: Date;
+  /** On PROPERTY_DOESNT_EXIST: the fields we named that HubSpot says it does not have. Empty when its answer names none. */
+  missingFields?: string[];
 }
 
 export type AttemptSink = (a: Attempt) => void | Promise<void>;
@@ -401,6 +403,8 @@ export interface Evidence {
   emailConflicts: { record: string }[];
   /** Jobs that used their last attempt, oldest first, with the last error as the queue kept it. */
   givenUp: { record: string; error: string; attempts: number }[];
+  /** The fields that the open SCHEMA_DRIFT incident names already, as Finding has them. No evidence by themselves. */
+  missingFields: string[];
 }
 
 export interface Finding {
@@ -417,6 +421,11 @@ export interface Finding {
   evidenceCount: number;
   /** Stripe ids of the records the evidence is about, each once. */
   records: string[];
+  /**
+   * SCHEMA_DRIFT only: the removed fields, those of the open incident included, as "contacts.phone". "contacts." is a
+   * contact field that HubSpot did not name.
+   */
+  missingFields?: string[];
 }
 
 // ---------- the lab: simulators and the fault layer ----------

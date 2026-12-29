@@ -14,6 +14,7 @@ const evidence = (part: Partial<Evidence>): Evidence => ({
   openCircuits: [],
   emailConflicts: [],
   givenUp: [],
+  missingFields: [],
   ...part,
 });
 
@@ -26,6 +27,10 @@ const attempt = (errorClass: ErrorClass | null, code: string | null = null, prov
   latencyMs: 10,
   at,
 });
+
+/** HubSpot does not know these fields. */
+const refused = (type: 'contacts' | 'deals', ...missingFields: string[]): Attempt =>
+  ({ ...attempt('validation', 'PROPERTY_DOESNT_EXIST'), route: `PATCH /crm/v3/objects/${type}/:id`, missingFields });
 
 const event = (provider: Provider = 'stripe') => ({ provider, eventId: 'evt_1', at });
 const badSignature = (provider: Provider = 'stripe') => ({ provider, reason: 'bad_signature' as const, at });
@@ -89,6 +94,12 @@ const cases: [string, Partial<Evidence>, Partial<Finding>[]][] = [
     { attempts: [attempt('validation', 'PROPERTY_DOESNT_EXIST')] },
     [{ cause: 'SCHEMA_DRIFT', side: 'customer_config', provider: 'hubspot', severity: 'incident', evidenceCount: 1 }],
   ],
+  [
+    'a removed property that the open incident names already, beside another one',
+    { attempts: [refused('contacts', 'phone')], missingFields: ['deals.dealname'] },
+    [{ cause: 'SCHEMA_DRIFT', evidenceCount: 1, missingFields: ['contacts.phone', 'deals.dealname'] }],
+  ],
+  ['the fields of an open incident are no evidence by themselves', { missingFields: ['deals.dealname'] }, []],
   ['another validation error is not schema drift', { attempts: [attempt('validation', 'INVALID_EMAIL')] }, []],
   [
     'three server or connection errors',
@@ -132,11 +143,16 @@ const cases: [string, Partial<Evidence>, Partial<Finding>[]][] = [
     [...(answer === 'auth' ? [{ cause: 'AUTH_EXPIRED' as const }] : answer === 'rate_limit' ? [{ cause: 'RATE_LIMITED' as const }] : []),
       { cause: 'AMBIGUOUS_TIMEOUT', provider: 'hubspot', evidenceCount: 3 }],
   ]),
-  [
-    'three timeouts and an answer that could not be read are an outage: a gateway in front of HubSpot can give that',
-    { attempts: [attempt('timeout'), attempt('timeout'), attempt('timeout'), attempt('unknown')] },
+  ...[402, 423].map((status): (typeof cases)[number] => [
+    `three timeouts beside a ${status} stay ambiguous timeouts: HubSpot refused that call, so it is up`,
+    { attempts: [attempt('timeout'), attempt('timeout'), attempt('timeout'), { ...attempt('unknown'), status }], openCircuits: ['hubspot'] },
+    [{ cause: 'AMBIGUOUS_TIMEOUT', provider: 'hubspot', evidenceCount: 3 }],
+  ]),
+  ...[null, 200, 207, 302].map((status): (typeof cases)[number] => [
+    `three timeouts and an answer that could not be read (${status}) are an outage: a gateway in front of HubSpot can give that`,
+    { attempts: [attempt('timeout'), attempt('timeout'), attempt('timeout'), { ...attempt('unknown'), status }] },
     [{ cause: 'PROVIDER_OUTAGE', provider: 'hubspot', evidenceCount: 3 }],
-  ],
+  ]),
   [
     'timeouts at Stripe with a success between them are an outage, because reading leaves no write in doubt',
     { attempts: [attempt('timeout', null, 'stripe'), attempt(null, null, 'stripe'), attempt('timeout', null, 'stripe'), attempt('timeout', null, 'stripe')] },
@@ -212,6 +228,28 @@ describe('diagnose', () => {
       ['cus_1', 'HubSpot did not answer in time.'],
       ['pi_2', 'HubSpot answered with a server error.'],
     ]);
+  });
+
+  it.each<[string, Attempt[], string, string]>([
+    ['one field', [refused('deals', 'dealname')],
+      'because the deal field "dealname" no longer exists there.', 'Restore the deal field "dealname" in'],
+    ['three fields', [refused('deals', 'dealname', 'amount'), refused('contacts', 'phone'), refused('deals', 'dealname')],
+      'because the contact field "phone", the deal field "amount" and the deal field "dealname" no longer exist there.',
+      'Restore the contact field "phone", the deal field "amount" and the deal field "dealname" in'],
+    ['one that HubSpot did not name', [refused('contacts')],
+      'because a contact field no longer exists there, and HubSpot did not name the contact field.', 'Restore the missing contact field in'],
+    ['one that is named and one of the same kind that is not, which may be the same', [refused('deals'), refused('deals', 'dealname')],
+      'because the deal field "dealname" no longer exists there.', 'Restore the deal field "dealname" in'],
+    ['one that is named and one of the other kind that is not', [refused('contacts'), refused('deals', 'dealname')],
+      'because a contact field and the deal field "dealname" no longer exist there, and HubSpot did not name the contact field.',
+      'Restore the missing contact field and the deal field "dealname" in'],
+  ])('a removed property: names %s, and the advice is to restore the old one', (_, attempts, why, restore) => {
+    const [f] = diagnose(evidence({ attempts }));
+    expect(f!.summary).toBe(`HubSpot refused calls ${why}`);
+    expect(f!.fix.startsWith(restore)).toBe(true);
+    expect(f!.fix).toContain('because a new field with the same name starts empty');
+    expect(f!.fix.includes('mapping document')).toBe(f!.summary.includes('did not name'));
+    for (const text of [f!.summary, f!.fix]) expect(text).toMatch(/^[A-Z0-9][^.]*\.$/);
   });
 
   it('says a timed-out write may have gone through and that the retry is safe', () => {

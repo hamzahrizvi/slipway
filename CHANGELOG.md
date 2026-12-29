@@ -5,6 +5,7 @@ minor version is made when a piece of the [roadmap](ROADMAP.md) is finished.
 
 ## Unreleased
 
+- The incident for a removed field names the field
 - The local database starts, stops and cleans up by itself, also after it was killed
 - The first page says what Slipway is and leads a visitor to a first synced payment
 - A change on main whose checks passed goes live on the demo by itself

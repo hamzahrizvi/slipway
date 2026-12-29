@@ -31,7 +31,8 @@ agreed wire format; the points below are where that format left a choice, and wh
 - **`code`**: Stripe `error.code` only (a 401 has none, so `null`; `error.type` is not used). HubSpot
   `category`, except a 400 whose message carries `PROPERTY_DOESNT_EXIST`, which gets that as its code.
 - **`detail`**: the parsed error body, or `undefined` if it was not JSON. Two cases replace it, as agreed:
-  `{ property }` for a missing property and `{ existingId }` for a 409 that names one. A 409 without
+  `{ properties }` for missing properties and `{ existingId }` for a 409 that names one. `properties` has only names that
+  the call itself sent, all that the answer lists as missing, and is empty when it lists none. A 409 without
   "Existing ID: n" (a property that already exists) keeps the whole body.
 - **`retryAfterMs`**: a numeric `retry-after` header is honoured on any error status and is at least 1 second. The interval header
   and the 10 second default apply to a 429 only. A `retry-after` given as a date is ignored.

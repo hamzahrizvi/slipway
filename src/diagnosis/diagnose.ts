@@ -1,4 +1,4 @@
-import type { Cause, ErrorClass, Evidence, Finding, Provider, Side } from '../core/types.ts';
+import type { Attempt, Cause, ErrorClass, Evidence, Finding, Provider, Side } from '../core/types.ts';
 
 const NAMES: Record<Provider, string> = { stripe: 'Stripe', hubspot: 'HubSpot' };
 const OUTAGE_AT = 3;
@@ -19,6 +19,40 @@ const REFUSALS: Record<ErrorClass, [Side, string]> = {
 
 /** The classes of a call that shows nothing of the provider being up: no answer, an error of its own, or one we cannot read. */
 const NOT_UP: (ErrorClass | null)[] = ['server', 'connection', 'timeout', 'unknown'];
+/** Refusals of HubSpot's own that have no class: payment required, and locked. Unlike the others, they show that it is up. */
+const REFUSED = [402, 423];
+
+/**
+ * The fields that these refused calls and the open incident name, as Finding has them. One that HubSpot did not name counts
+ * only while no other of its kind is named, because it may be the same one.
+ */
+function missingFields(refused: Attempt[], known: string[]): string[] {
+  const found = new Set(known);
+  for (const a of refused) {
+    const type = a.route.includes('/deals') ? 'deals' : 'contacts';
+    for (const name of a.missingFields?.length ? a.missingFields : ['']) found.add(`${type}.${name}`);
+  }
+  return [...found].filter((f) => !f.endsWith('.') || ![...found].some((other) => other !== f && other.startsWith(f))).sort();
+}
+
+const all = (words: string[]) => new Intl.ListFormat('en-GB').format(words);
+
+/** What a removed field's incident says and advises. */
+function aboutMissing(name: string, fields: string[]): [summary: string, fix: string] {
+  const each = fields.map((f) => {
+    const [type, field] = f.split('.');
+    return { kind: type === 'deals' ? 'deal' : 'contact', field };
+  });
+  const words = (unnamed: (kind: string) => string) => all(each.map(({ kind, field }) => (field ? `the ${kind} field "${field}"` : unnamed(kind))));
+  const unnamed = each.filter((e) => !e.field).map((e) => `the ${e.kind} field`);
+  const one = fields.length === 1;
+  return [
+    `${name} refused calls because ${words((kind) => `a ${kind} field`)} no longer ${one ? 'exists' : 'exist'} there${
+      unnamed.length ? `, and ${name} did not name ${all(unnamed)}` : ''}.`,
+    `Restore ${words((kind) => `the missing ${kind} field`)} in ${name}'s settings and do not make ${one ? 'it' : 'them'} anew, because a new field with the same name starts empty; the changes that wait go in within a minute after that${
+      unnamed.length ? ', and the mapping document on the Go-live page lists the fields to look for' : ''}.`,
+  ];
+}
 
 /**
  * A job's last error in plain words. A provider's refusal reads "hubspot validation CODE" (ProviderError's message). One with
@@ -46,10 +80,11 @@ export function diagnose(evidence: Evidence): Finding[] {
     found: { record?: string | null; at?: Date }[],
     summary: string,
     fix: string,
+    more: Partial<Finding> = {},
   ) => {
     if (!found.length) return;
     const records = [...new Set(found.map((f) => f.record).filter((r) => r != null))];
-    findings.push({ cause, side, provider, severity, summary, fix, evidenceCount: found.length, records });
+    findings.push({ cause, side, provider, severity, summary, fix, evidenceCount: found.length, records, ...more });
   };
 
   for (const provider of ['stripe', 'hubspot'] as const) {
@@ -91,9 +126,8 @@ export function diagnose(evidence: Evidence): Finding[] {
       `Nothing to do: the platform waits as long as ${name} asks and then retries.`);
 
     const drift = attempts.filter((a) => a.errorClass === 'validation' && a.code === 'PROPERTY_DOESNT_EXIST');
-    add('SCHEMA_DRIFT', 'customer_config', provider, 'incident', drift,
-      `${name} rejected ${n(drift.length, 'write')} because a mapped property no longer exists there.`,
-      `Restore the property in ${name} and the held jobs will run within a minute.`);
+    const missing = missingFields(drift, evidence.missingFields);
+    add('SCHEMA_DRIFT', 'customer_config', provider, 'incident', drift, ...aboutMissing(name, missing), { missingFields: missing });
 
     // ponytail: counts over the whole evidence window, not errors in a row; the caller picks the window.
     // Slipway only reads from Stripe, so a timeout there leaves no write in doubt: it is one more call without an answer.
@@ -101,10 +135,11 @@ export function diagnose(evidence: Evidence): Finding[] {
     const down = [...failed('server'), ...failed('connection'), ...(reads ? failed('timeout') : [])];
     const timeouts = reads ? [] : failed('timeout');
     // An outage can show up as nothing but timeouts: it is one when no call in the window was answered at all. A refusal is
-    // an answer, "not found" included: only a provider that is up gives one.
+    // an answer, "not found" included: only a provider that is up gives one. An answer that could not be read is not: a
+    // gateway in front of it can give that.
     // ponytail: a run of timeouts beside an earlier answer in the same window stays AMBIGUOUS_TIMEOUT, because
     // parallel jobs that each lose one answer look the same; telling them apart needs per-job evidence.
-    const up = attempts.some((a) => !NOT_UP.includes(a.errorClass));
+    const up = attempts.some((a) => !NOT_UP.includes(a.errorClass) || REFUSED.includes(a.status ?? 0));
     // An open circuit means the failures in a row were already counted, perhaps over several windows.
     const open = evidence.openCircuits.includes(provider) && down.length > 0;
     const outage = open || down.length >= OUTAGE_AT || (!up && down.length + timeouts.length >= OUTAGE_AT);
