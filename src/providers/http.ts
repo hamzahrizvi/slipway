@@ -25,19 +25,21 @@ function classify(status: number): ErrorClass {
 
 const str = (v: unknown): string | null => (typeof v === 'string' ? v : null);
 
-/** The property named in HubSpot's `Property values were not valid: [{...}]` message. */
-function missingProperty(message: string): string | null {
+/**
+ * Which of the properties that the call named are missing, by HubSpot's `Property values were not valid: [{...}]` message.
+ * Only names that we sent are taken from it, so nothing else that the message quotes can pass for one.
+ */
+function missingProperties(message: string, sent: string[]): string[] {
   try {
-    const list = JSON.parse(message.slice(message.indexOf('['), message.lastIndexOf(']') + 1)) as { error?: unknown; name?: unknown }[];
-    const hit = list.find((e) => e.error === 'PROPERTY_DOESNT_EXIST');
-    if (hit) return str(hit.name);
+    const list = JSON.parse(message.slice(message.indexOf('['), message.lastIndexOf(']') + 1)) as ({ error?: unknown; name?: unknown } | null)[];
+    const missing = list.filter((e) => e?.error === 'PROPERTY_DOESNT_EXIST').map((e) => e!.name);
+    return [...new Set(sent)].filter((name) => missing.includes(name));
   } catch {
-    // not the documented shape: fall through to the pattern
+    return []; // not the documented shape: it names none
   }
-  return /"name":\s*"([^"]+)"/.exec(message)?.[1] ?? null;
 }
 
-function toError(provider: Provider, res: HttpResponse, secret: string): ProviderError {
+function toError(provider: Provider, res: HttpResponse, secret: string, sent: string[]): ProviderError {
   // A provider may echo the credential back in its error text. It must not reach detail.
   const text = secret ? res.body.replaceAll(secret, '[redacted]') : res.body;
   let detail: unknown;
@@ -53,12 +55,12 @@ function toError(provider: Provider, res: HttpResponse, secret: string): Provide
   } else {
     code = str(body.category);
     const message = str(body.message) ?? '';
-    if (res.status === 400 && message.includes('PROPERTY_DOESNT_EXIST')) {
-      code = 'PROPERTY_DOESNT_EXIST';
-      detail = { property: missingProperty(message) };
-    }
     const existingId = res.status === 409 ? /Existing ID: (\d+)/.exec(message)?.[1] : undefined;
     if (existingId) detail = { existingId };
+    if (code === 'PROPERTY_DOESNT_EXIST' || (res.status === 400 && message.includes('PROPERTY_DOESNT_EXIST'))) {
+      code = 'PROPERTY_DOESNT_EXIST';
+      detail = { properties: missingProperties(message, sent) };
+    }
   }
 
   // Wait: retry-after (seconds, at least one), else HubSpot's interval header, else 10 s. The last two only on a 429.
@@ -89,6 +91,8 @@ export async function call<T>(
     contentType?: string;
     /** Stripe only: a repeat with the same key is answered and not carried out again. */
     idempotencyKey?: string;
+    /** HubSpot only: the properties that the call names. */
+    properties?: string[];
     /** True for a 2xx answer that is not a success (HubSpot's 207 with no result). */
     rejects?: (data: unknown) => boolean;
   } = {},
@@ -126,7 +130,7 @@ export async function call<T>(
         const detail = data === undefined ? undefined : JSON.parse(secret ? res.body.replaceAll(secret, '[redacted]') : res.body);
         err = new ProviderError({ provider: api.provider, status, errorClass: 'unknown', detail, message: status === 207 ? `${api.provider} unknown 207` : undefined });
       }
-    } else err = toError(api.provider, res, secret);
+    } else err = toError(api.provider, res, secret, o.properties ?? []);
   } catch (e) {
     // No response (status null), or a 2xx whose body is not JSON (status set, class unknown).
     const unsent = status === null && !(e instanceof TransportError);
@@ -145,6 +149,7 @@ export async function call<T>(
     code: err?.code ?? null,
     latencyMs: api.clock.now().getTime() - at.getTime(),
     at,
+    missingFields: err?.code === 'PROPERTY_DOESNT_EXIST' ? (err.detail as { properties: string[] }).properties : undefined,
   });
   if (err) throw err;
   return data as T;

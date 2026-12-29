@@ -20,8 +20,8 @@ export function createHubSpotClient(opts: {
     secret: token,
   };
   // objectType ("contacts" or "deals") stays in the route: it is not an id and says which flow failed.
-  const json = <T>(method: HttpRequest['method'], template: string, body?: unknown, params?: Record<string, string>) =>
-    call<T>(api, method, template, { params, body: body === undefined ? undefined : JSON.stringify(body) });
+  const json = <T>(method: HttpRequest['method'], template: string, body?: unknown, params?: Record<string, string>, properties?: string[]) =>
+    call<T>(api, method, template, { params, properties, body: body === undefined ? undefined : JSON.stringify(body) });
 
   return {
     getTokenInfo: () => json('POST', '/oauth/v2/private-apps/get/access-token-info', { tokenKey: token() }),
@@ -37,13 +37,14 @@ export function createHubSpotClient(opts: {
       type Result = { results?: (HubSpotObject & { new?: boolean })[] };
       const r = await call<Result>(api, 'POST', `/crm/v3/objects/${t}/batch/upsert`, {
         body: JSON.stringify({ inputs: [{ idProperty, id: idValue, properties }] }),
+        properties: [idProperty, ...Object.keys(properties)],
         // A 2xx with no result (HubSpot's 207 partial failure) is not a success.
         rejects: (d) => !(d as Result | undefined)?.results?.[0],
       });
       const o = r.results![0]!;
       return { id: o.id, created: o.new === true, properties: o.properties };
     },
-    update: (t, id, properties) => json('PATCH', `/crm/v3/objects/${t}/:id`, { properties }, { id }),
+    update: (t, id, properties) => json('PATCH', `/crm/v3/objects/${t}/:id`, { properties }, { id }, Object.keys(properties)),
     // ponytail: first 10 matches only, no paging. Enough to find a contact by email; page on `total` if a caller needs all.
     search: async (t, propertyName, value, properties) =>
       (
@@ -51,17 +52,19 @@ export function createHubSpotClient(opts: {
           filterGroups: [{ filters: [{ propertyName, operator: 'EQ', value }] }],
           properties,
           limit: 10,
-        })
+        }, undefined, [propertyName, ...(properties ?? [])])
       ).results,
     get: (t, id, properties, idProperty) =>
       call<HubSpotObject>(api, 'GET', `/crm/v3/objects/${t}/:id`, {
         params: { id },
+        properties: idProperty ? [idProperty, ...properties] : properties,
         query: `properties=${properties.map(encodeURIComponent).join(',')}${idProperty ? `&idProperty=${encodeURIComponent(idProperty)}` : ''}`,
       }),
     getMany: async (t, ids, properties) =>
       (
         await call<{ results: HubSpotObject[] }>(api, 'POST', `/crm/v3/objects/${t}/batch/read`, {
           body: JSON.stringify({ inputs: ids.map((id) => ({ id })), properties }),
+          properties,
           rejects: (d) => !Array.isArray((d as { results?: unknown } | null | undefined)?.results),
         })
       ).results,
