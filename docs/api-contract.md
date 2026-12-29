@@ -40,10 +40,11 @@ it says that the demo may be waking up, or that a go-live check is still running
 `:provider` is `stripe` or `hubspot`. `:gate` is a `GateId`. `:faultId` is a `FaultId` from `src/core/types.ts`.
 
 The UI polls: `GET /api/lab` every 0.5 s on the Break it page, `GET /api/connections` and `GET /api/incidents`
-every 2 s on their pages. The other pages load once and again after each action, a refused one included, and ask
+every 2 s on their pages. The other pages load once (the first page: `GET /api/lab`) and again after each action, a refused one included, and ask
 `GET /api/score/runs` every 10 s, which costs the database nothing, to know whether the demo is still there. A page that
 cannot load tries every 2 s. No page has more than two of these waiting for an answer. A page whose tab is not looked at
 (`document.hidden`) asks for nothing, and loads at once when it is looked at again; a run of checks that was pressed goes on.
+Each check of such a run is a call of its own, and the page shows its answer before it makes the next one.
 
 ## Shapes
 
@@ -141,6 +142,11 @@ interface NightlyRun {
   that arrives by itself moves a row.
 - `feed` names a customer as "Ada Example (cus_1)" and a payment as "49.00 EUR (pi_1) from Ada Example (cus_1)", when it was
   added, edited or taken and when it arrived. When a customer arrives, the name is that of its contact in HubSpot.
+- While `live` is false, a `pending` row whose id is in `changed` says that it is stored and goes to HubSpot once live. The
+  company's older records say nothing: they were there before it connected, so no change of theirs waits.
+- The first page takes "go live" from `live` and "take a payment" from a payment's id in `changed`. That a fault was switched
+  on and that an incident was read is known to the browser alone (`slipway_steps` in `localStorage`), for the demo whose mark
+  stands beside it.
 - `feed` entries are full sentences. The UI adds nothing to them but the time and the kind, and makes an entry with an
   `incidentId` a link to that incident.
 - Besides what the visitor did, `feed` says once: that Slipway noticed an incident and that it was resolved; that events

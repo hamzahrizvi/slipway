@@ -48,7 +48,7 @@ main { max-width: 1400px; margin: 0 auto; padding: 1.25rem 1rem 3rem; }
 .problem { padding: 0.5rem 0.75rem; border: 2px solid var(--ink); border-radius: 6px; background: var(--paper); font-weight: 600; }
 
 /* What is wrong right now stays on the screen: the button that was pressed can be far below the top. */
-.now { position: sticky; top: 0.5rem; z-index: 1; }
+.now { position: sticky; top: 0.5rem; z-index: 2; }
 
 .card { background: var(--paper); border: 1px solid var(--line); border-radius: 8px; padding: 1rem; }
 .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr)); gap: 1rem; }
@@ -68,6 +68,10 @@ button {
   cursor: pointer;
 }
 button:hover { filter: brightness(1.1); }
+/* A message can come or go above a button while it is held down, and moves it away from the mouse. The press counts all the
+   same: until it is let go, the button reaches as far as a message moves it. Below, no further than the page has room for. */
+button:active { position: relative; z-index: 3; }
+button:active::after { content: ''; position: absolute; inset: -8rem 0 -3rem; }
 button.quiet { background: var(--paper); color: var(--accent); }
 button.on { box-shadow: inset 0 0 0 2px #fff; text-decoration: underline; }
 label { display: block; margin: 0.5rem 0; font-size: 0.9rem; font-weight: 600; }
@@ -89,6 +93,7 @@ input, select {
 .mark-wait { border-style: dashed; border-color: var(--muted); color: var(--muted); background: var(--paper); }
 .mark-bad { border-color: var(--ink); color: #fff; background: var(--ink); }
 
+.try { margin: 1.25rem 0 0.5rem; }
 .gates { list-style: none; padding: 0; margin: 0; display: grid; gap: 0.75rem; max-width: 60rem; }
 .inline { display: flex; flex-wrap: wrap; align-items: end; gap: 0.75rem; }
 .inline label { flex: 1 1 14rem; margin: 0.5rem 0 0; }
@@ -97,6 +102,18 @@ input, select {
 .break { display: grid; gap: 1.25rem; align-items: start; }
 @media (min-width: 1100px) {
   .break { grid-template-columns: minmax(0, 5fr) minmax(0, 3fr) minmax(0, 3fr); }
+}
+
+/* From the forms to the faults and back, where the two are not on the screen together. On a phone each stays at the top while
+   its part is there, under what is wrong right now (--now is how high that is), and what the keyboard goes to stops below both. */
+.actions > .jump { grid-column: 1 / -1; }
+#faults > .jump { display: flex; justify-content: space-between; align-items: center; }
+@media (min-width: 1100px) { .jump > button { display: none; } .actions > .jump { display: none; } }
+@media (max-width: 599.98px) and (min-height: 32rem) {
+  .actions { display: flex; flex-direction: column; }
+  :root:has(.jump) { --top: calc(var(--now, 0px) + min(var(--now, 0px), 0.5rem)); scroll-padding-top: var(--top); }
+  .jump { position: sticky; top: var(--top); z-index: 1; padding: 0.4rem 0; background: var(--ground); }
+  .actions :is(input, select, form button), .faults button { scroll-margin-top: 4rem; }
 }
 
 table { width: 100%; border-collapse: collapse; background: var(--paper); border: 1px solid var(--line); }
@@ -126,13 +143,20 @@ thead th { border-bottom: 2px solid var(--ink); }
 .feed-fault { border-left-color: var(--ink) !important; }
 .feed-recovery { border-left-color: var(--accent) !important; }
 /* Where Activity does not fit beside the rest it stays at the bottom of the screen, so every press is seen to do something.
-   Not on a screen so low, or a page so enlarged, that it would cover what is being pressed. */
+   On a phone held sideways it stays at the right. Not on a screen so small, or a page so enlarged, that it would cover what
+   is being pressed. */
 @media (max-width: 1099.98px) and (min-height: 32rem) {
   .break { padding-bottom: 37vh; }
   .activity { position: fixed; inset: auto 0 0; display: flex; flex-direction: column; height: 37vh; padding: 0.4rem 1rem 0.5rem; background: var(--ground); border-top: 2px solid var(--ink); }
   .activity > .meta { display: none; }
   .activity > .feed { flex: 1; }
   :root:has(.activity) { scroll-padding-bottom: calc(37vh + 0.5rem); }
+}
+@media (min-width: 37.5rem) and (max-width: 1099.98px) and (max-height: 31.99rem) {
+  .activity { position: fixed; inset: 0 0 0 auto; display: flex; flex-direction: column; width: 16rem; padding: 0.4rem 0.75rem; background: var(--ground); border-left: 2px solid var(--ink); }
+  .activity > .meta { display: none; }
+  .activity > .feed { flex: 1; }
+  body:has(.activity) { padding-right: 16rem; }
 }
 .plain li { padding: 0.15rem 0; overflow-wrap: anywhere; }
 ol.plain { list-style: decimal; padding-left: 1.25rem; }

@@ -1,8 +1,8 @@
 import { Fragment, useCallback, useEffect, useRef, useState } from 'react';
 import type { FormEvent, MouseEvent, ReactNode } from 'react';
 import { CAUSE_TITLES, FAULTS, GATE_TITLES, SIDE_TITLES } from '../../src/core/types.ts';
-import { api, DEMO, whenDemoEnds } from './api.ts';
-import type { FaultId, FeedEntry, LabCustomer, LabPayment, LabState, Provider } from './api.ts';
+import { api, DEMO, stepDone, stepsDone, whenDemoEnds } from './api.ts';
+import type { FaultId, FeedEntry, GateId, LabCustomer, LabPayment, LabState, Provider } from './api.ts';
 
 // ---------- small shared pieces ----------
 
@@ -55,22 +55,24 @@ function useData<T>(load: () => Promise<T>, pollMs = 0) {
     waiting.current++;
     return watch(answer, WAKING).finally(() => waiting.current--);
   }, [watch]);
+  const unlessOld = useCallback((n: number, show: () => void) => {
+    if (n < answeredLast.current) return;
+    answeredLast.current = n;
+    show();
+  }, []);
   const reload = useCallback(() => {
     if (document.hidden) return;
     const n = ++asked.current;
-    const unlessOld = (show: () => void) => {
-      if (n < answeredLast.current) return;
-      answeredLast.current = n;
-      show();
-    };
     return get(loadRef.current()).then(
-      (d) => unlessOld(() => {
+      (d) => unlessOld(n, () => {
         setData(d);
         setError(null);
       }),
-      (e) => unlessOld(() => setError(say(e))),
+      (e) => unlessOld(n, () => setError(say(e))),
     );
-  }, [get]);
+  }, [get, unlessOld]);
+  /** Shows an answer that brought the page's data without being asked for it, as each of several checks does. */
+  const show = (d: T) => unlessOld(++asked.current, () => setData(d));
   useEffect(() => {
     const look = () => void reload();
     look();
@@ -97,10 +99,10 @@ function useData<T>(load: () => Promise<T>, pollMs = 0) {
       setRefusals((old) => [...old.filter((r) => r.n > seen && r.text !== refused?.text), ...(refused ? [refused] : [])]);
       return reload();
     };
-    void watch(p, line).then(() => answered(), (e) => answered({ text: say(e), n: ++count.current, button, buttonId }));
+    return watch(p, line).then(() => answered(), (e) => answered({ text: say(e), n: ++count.current, button, buttonId }));
   };
   const close = (n: number) => setRefusals((old) => old.filter((r) => r.n !== n));
-  return { data, act, messages: { error, late, refusals, close } };
+  return { data, act, show, messages: { error, late, refusals, close } };
 }
 
 /** A status word in a pill. The word carries the meaning; the outline style only backs it up. */
@@ -142,9 +144,16 @@ function Refused({ refusal, close }: { refusal: Refusal; close: (n: number) => v
 interface Messages { error: string | null; late: string[]; refusals: Refusal[]; close: (n: number) => void }
 /** The page's messages. A refusal is a new alert each time (the key), so a screen reader is told once per refusal and not at every reload. */
 function Problem({ error, late, refusals, close }: Messages) {
+  // How high the part that stays at the top is, for what stays there below it (styles.css): the words wrap as they like.
+  const now = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const watch = new ResizeObserver(([e]) => document.documentElement.style.setProperty('--now', `${(e!.target as HTMLElement).offsetHeight}px`));
+    watch.observe(now.current!);
+    return () => watch.disconnect();
+  }, []);
   return (
     <>
-      <div className="now">
+      <div className="now" ref={now}>
         {error && (
           <p className="problem" role="alert">
             Problem: {error}
@@ -157,6 +166,49 @@ function Problem({ error, late, refusals, close }: Messages) {
         <Refused key={r.n} refusal={r} close={close} />
       ))}
     </>
+  );
+}
+
+// ---------- the first page ----------
+
+const STEPS = [
+  { id: 'go-live', to: 'go-live', title: 'Go live', text: 'Let code check the connection, sign it off and switch it on.' },
+  { id: 'payment', to: 'break-it/take-payment', title: 'Take a payment', text: 'It is taken in Stripe and arrives in HubSpot as a deal a few seconds later.' },
+  { id: 'break-it', to: 'break-it/faults', title: 'Break it', text: 'Switch on a fault, such as an expired login, and take another payment.' },
+  { id: 'incident', to: 'incidents', title: 'Read the incident', text: 'What went wrong, whose side it was on, and what was done about it.' },
+];
+
+function Home() {
+  const { data, messages } = useData(api.lab);
+  const done = data && [...stepsDone(), data.live && 'go-live', data.stripe.payments.some((p) => data.changed.includes(p.id)) && 'payment'];
+  return (
+    <section>
+      <h1 tabIndex={-1}>From Stripe to HubSpot, and nothing lost on the way</h1>
+      <p>
+        Slipway connects a company's Stripe to its HubSpot, takes the connection through a go-live checklist, and recovers when something
+        breaks, without losing or duplicating a record.
+      </p>
+      <p>It is for the people who connect a customer's systems and have to answer when a payment does not arrive.</p>
+      <p>
+        Every company, person and payment here is invented, and Stripe and HubSpot are simulated.{' '}
+        <a href="https://github.com/hamzahrizvi/slipway">Read the code on GitHub</a>.
+      </p>
+      <Problem {...messages} />
+      <h2 className="try">Try it in four steps</h2>
+      <ol className="gates">
+        {STEPS.map((s, n) => (
+          <li className="card" key={s.id}>
+            <div className="row">
+              <strong>
+                {n + 1}. <a href={`#/${s.to}`}>{s.title}</a>
+              </strong>
+              {done && (done.includes(s.id) ? <Mark tone="ok">Done</Mark> : <Mark tone="wait">To do</Mark>)}
+            </div>
+            <p>{s.text}</p>
+          </li>
+        ))}
+      </ol>
+    </section>
   );
 }
 
@@ -206,13 +258,35 @@ function Connections() {
 // ---------- 2. Go-live ----------
 
 function GoLive() {
-  const { data, act, messages } = useData(api.gates);
+  const { data, act, show, messages } = useData(api.gates);
   const next = data?.findIndex((g) => g.status !== 'passed') ?? -1;
   const failed = data?.find((g) => g.status === 'failed');
-  const [checking, setChecking] = useState(false);
+  const [checking, setChecking] = useState<GateId | null>(null);
+  // The list is longer than the screen, so it moves on with the checks.
+  const underWay = useRef<HTMLLIElement>(null);
+  useEffect(() => void underWay.current?.scrollIntoView({ block: 'nearest' }), [checking]);
+  // What was pressed goes away or is disabled, and the keyboard with it. From the end of the checks until the page has loaded
+  // anew, focus that was lost goes to what comes next: the first gate that has not passed, or the way on from a finished list.
+  const pressed = useRef<HTMLElement | null>(null);
+  const [settling, setSettling] = useState(0); // how many: the next button can be pressed while the page still loads after the last one
+  const refused = messages.refusals.length > 0;
+  useEffect(() => {
+    if (checking || !pressed.current) return;
+    const at = document.activeElement;
+    // A refusal has been brought into view, and stays there.
+    if (!at || at === document.body || at === pressed.current) document.getElementById('next')?.focus({ preventScroll: refused });
+    if (!settling) pressed.current = null;
+  }, [checking, data, settling, refused]);
   const run = (p: Promise<unknown>, press: Press) => {
-    setChecking(true);
-    act(p.finally(() => setChecking(false)), press, CHECKING);
+    pressed.current = buttonOf(press);
+    setSettling((n) => n + 1);
+    void act(p.finally(() => setChecking(null)), press, CHECKING).then(() => setSettling((n) => n - 1));
+  };
+  const check = async (id: GateId, signedOffBy?: string) => {
+    setChecking(id);
+    const gates = await api.checkGate(id, signedOffBy);
+    show(gates);
+    return gates;
   };
   /** One check after another, stopping at the first that fails and before the two steps that are a person's to take. */
   const runAll = async () => {
@@ -220,14 +294,14 @@ function GoLive() {
     for (;;) {
       const todo = gates.find((g) => g.status !== 'passed');
       if (!todo || todo.id === 'sign_off' || todo.id === 'live') return;
-      gates = await api.checkGate(todo.id);
+      gates = await check(todo.id);
       if (gates.find((g) => g.id === todo.id)?.status !== 'passed') return;
     }
   };
   const checksLeft = data?.some((g, i) => i >= next && next !== -1 && g.status !== 'passed' && g.id !== 'sign_off' && g.id !== 'live') ?? false;
   const signOff = (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
-    run(api.checkGate('sign_off', String(new FormData(e.currentTarget).get('name') ?? '')), e);
+    run(check('sign_off', String(new FormData(e.currentTarget).get('name') ?? '')), e);
   };
   return (
     <section>
@@ -247,7 +321,7 @@ function GoLive() {
       <Problem {...messages} />
       {checksLeft && (
         <p>
-          <button type="button" disabled={checking} onClick={(e) => run(runAll(), e)}>
+          <button type="button" disabled={checking !== null} onClick={(e) => run(runAll(), e)}>
             {checking ? 'Checking…' : 'Run the remaining checks'}
           </button>
         </p>
@@ -256,12 +330,14 @@ function GoLive() {
         {data?.map((g, i) => {
           const blocked = next !== -1 && i > next;
           return (
-            <li className="card" key={g.id}>
+            <li className="card" key={g.id} ref={g.id === checking ? underWay : undefined}>
               <div className="row">
                 <h2>
                   {i + 1}. {GATE_TITLES[g.id]}
                 </h2>
-                {g.status === 'passed' ? (
+                {g.id === checking ? (
+                  <Mark tone="wait">Being checked</Mark>
+                ) : g.status === 'passed' ? (
                   <Mark tone="ok">Passed</Mark>
                 ) : g.status === 'failed' ? (
                   <Mark tone="bad">Failed</Mark>
@@ -289,13 +365,18 @@ function GoLive() {
                       Name of the person signing off
                       <input name="name" required autoComplete="off" />
                     </label>
-                    <button type="submit" disabled={checking}>Record sign-off</button>
+                    <button type="submit" id="next" disabled={checking !== null}>Record sign-off</button>
                   </form>
                 ) : (
-                  <button type="button" disabled={checking} onClick={(e) => run(api.checkGate(g.id), e)}>
+                  <button type="button" id="next" disabled={checking !== null} onClick={(e) => run(check(g.id), e)}>
                     {g.id === 'live' ? 'Go live' : g.status === 'failed' ? 'Run this check again' : 'Run this check'}
                   </button>
                 ))}
+              {g.id === 'live' && g.status === 'passed' && (
+                <p>
+                  Next: take a payment, watch it arrive, then switch on a fault. All of it is on <a id="next" href="#/break-it">Break it</a>.
+                </p>
+              )}
             </li>
           );
         })}
@@ -309,13 +390,31 @@ function GoLive() {
 const NEW_PEOPLE = ['Dara Whitlock', 'Teun Okonjo', 'Marit Solheimer', 'Aske Velloran', 'Noor Ibekwe', 'Stig Ravensholt'];
 const FEED_KIND: Record<FeedEntry['kind'], string> = { action: 'Action', fault: 'Fault', effect: 'Effect', recovery: 'Recovery' };
 
-function BreakIt() {
+/** Brings a part of the page into view, and the keyboard to the first thing in it. */
+const goTo = (id: string, block: ScrollLogicalPosition) => {
+  const part = document.getElementById(id);
+  part?.querySelector<HTMLElement>('h2, button')?.focus({ preventScroll: true });
+  part?.scrollIntoView({ block });
+};
+
+/** `at`: the part of the page that the address names, when it names one. */
+function BreakIt({ at }: { at: string | undefined }) {
   const { data, act, messages } = useData(api.lab, 500);
   // The form stays in the page when a customer is added, so keyboard focus stays where it was. Only the
   // suggested name and email move on to the next person.
   const addForm = useRef<HTMLFormElement>(null);
   const customerCount = data?.stripe.customers.length;
   useEffect(() => addForm.current?.reset(), [customerCount]);
+  const there = data !== undefined;
+  useEffect(() => {
+    if (!there || !at) return;
+    goTo(at, 'nearest'); // which is the top, for a part higher than the screen
+    location.replace('#/break-it'); // or the page would go there again with a new demo, and the link would do nothing a second time
+  }, [there, at]);
+  const broken = !!data?.activeFaults.length;
+  useEffect(() => {
+    if (broken) stepDone('break-it');
+  }, [broken]);
   // The server's answer to the visitor's last change, until the page shows it, and the button when that changed a record.
   const answered = useRef<{ state: LabState; button?: HTMLElement } | null>(null);
   const feed = useRef<HTMLOListElement>(null);
@@ -328,7 +427,7 @@ function BreakIt() {
     if (!button || !firstRow.current) return;
     // The record is on top of the table, under the forms. It is brought in only when the button can stay in view too:
     // on a phone it often cannot, and there Activity says what happened.
-    const room = innerHeight - (parseFloat(getComputedStyle(document.documentElement).scrollPaddingBottom) || 0);
+    const room = innerHeight - (parseFloat(getComputedStyle(document.documentElement).scrollPaddingBottom) || 0) - parseFloat(getComputedStyle(button).scrollMarginTop);
     if (firstRow.current.getBoundingClientRect().bottom - button.getBoundingClientRect().top < room) firstRow.current.scrollIntoView({ block: 'nearest' });
   }, [data]);
   const top = (
@@ -367,6 +466,13 @@ function BreakIt() {
     </label>
   );
   const sync = (mark: 'in_sync' | 'pending') => (mark === 'in_sync' ? <Mark tone="ok">In sync</Mark> : <Mark tone="wait">Pending</Mark>);
+  /** Of what the visitor changed before go-live. The company's older records were there before it connected, so no change of theirs waits. */
+  const stored = (r: LabCustomer | LabPayment) =>
+    !data.live && r.sync === 'pending' && changed.includes(r.id) && (
+      <span>
+        Stored. It goes to HubSpot once live: <a href="#/go-live">Go-live</a>
+      </span>
+    );
   const customerRow = (c: LabCustomer) => {
     const h = contacts.find((x) => (c.sharedContactId ? x.id === c.sharedContactId : x.stripeCustomerId === c.id));
     // Which of two customers with one email gets the contact is known only when they arrive, so both rows have room from the
@@ -379,6 +485,7 @@ function BreakIt() {
           <strong>{c.name}</strong>
           <span>{c.email}</span>
           <code>{c.id}</code>
+          {stored(c)}
         </td>
         <td data-name={twin?.name} data-room={room}>
           {h ? (
@@ -405,6 +512,7 @@ function BreakIt() {
           <strong>{money(p.amount, p.currency)}</strong>
           <span>from {nameOf(p.customerId)}</span>
           <code>{p.id}</code>
+          {stored(p)}
         </td>
         <td>
           {d ? (
@@ -431,7 +539,12 @@ function BreakIt() {
         </p>
       )}
 
-      <div className="actions">
+      <div className="actions" id="forms">
+        <div className="jump">
+          <button type="button" className="quiet" onClick={() => goTo('faults', 'start')}>
+            Go to the faults
+          </button>
+        </div>
         <form
           className="card"
           ref={addForm}
@@ -450,9 +563,10 @@ function BreakIt() {
         </form>
         <form
           className="card"
+          id="take-payment"
           onSubmit={submit((f) => api.takePayment({ customerId: String(f.get('customer')), amount: Math.round(Number(f.get('amount')) * 100) }))}
         >
-          <h2>Take a payment</h2>
+          <h2 tabIndex={-1}>Take a payment</h2>
           {picker}
           <label>
             Amount in EUR
@@ -512,8 +626,13 @@ function BreakIt() {
           </tbody>
         </table>
 
-        <div>
-          <h2>Faults</h2>
+        <div id="faults">
+          <div className="jump">
+            <h2 tabIndex={-1}>Faults</h2>
+            <button type="button" className="quiet" onClick={() => goTo('forms', 'start')}>
+              Back to the forms
+            </button>
+          </div>
           <p className="meta">Switch one on, then make a change above.</p>
           <ul className="faults">
             {(Object.keys(FAULTS) as FaultId[]).map((id, n) => {
@@ -538,6 +657,11 @@ function BreakIt() {
 
         <div className="activity">
           <h2>Activity</h2>
+          {!data.live && (
+            <p className="note">
+              Not live yet. Every change is stored and goes to HubSpot once live: <a href="#/go-live">Go-live</a>
+            </p>
+          )}
           <p className="meta">Newest first. Every cause is followed by its effect.</p>
           <ol className="feed" aria-live="polite" ref={feed}>
             {data.feed.length === 0 && <li>Nothing has happened yet. Add a customer to start.</li>}
@@ -579,6 +703,10 @@ function Incidents({ id }: { id: string | undefined }) {
   const kept = useRef<string>(undefined);
   const shown = data?.find((i) => i.id === id) ?? data?.find((i) => i.id === kept.current) ?? data?.[0];
   kept.current = shown?.id;
+  const read = shown !== undefined;
+  useEffect(() => {
+    if (read) stepDone('incident');
+  }, [read]);
   const details = useRef<HTMLElement>(null);
   /** Focus goes to the heading. The page moves only when the details start below the middle of the screen or above it, as on a phone. */
   const goToDetails = () => {
@@ -758,11 +886,13 @@ export function App() {
   const [ended, setEnded] = useState(0);
   const [closed, setClosed] = useState(0);
   useEffect(() => whenDemoEnds(() => setEnded((n) => n + 1)), []);
-  const page = PAGES.some(([p]) => p === first) ? first : 'break-it';
+  const page = PAGES.some(([p]) => p === first) ? first : 'home';
+  // A link far down a page leads to the top of the next one.
+  useEffect(() => void scrollTo(0, 0), [page]);
   return (
     <>
       <header>
-        <a className="brand" href="#/break-it">
+        <a className="brand" href="#/">
           Slipway
         </a>
         <nav aria-label="Pages">
@@ -789,9 +919,10 @@ export function App() {
         )}
         {/* The key makes the page start anew with the new demo: nothing of the old one stays on it. */}
         <Fragment key={ended}>
+          {page === 'home' && <Home />}
           {page === 'connections' && <Connections />}
           {page === 'go-live' && <GoLive />}
-          {page === 'break-it' && <BreakIt />}
+          {page === 'break-it' && <BreakIt at={arg} />}
           {page === 'incidents' && <Incidents id={arg} />}
           {page === 'score' && <Score />}
         </Fragment>
