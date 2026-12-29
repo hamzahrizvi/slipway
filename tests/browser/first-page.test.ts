@@ -245,8 +245,10 @@ test('each check shows that it is under way and then its result, and afterwards 
   await page.unroute('**/api/golive/*/check');
   await expect.poll(focused, soon).toBe('BUTTON Record sign-off');
   await page.getByLabel('Name of the person signing off').fill('Ada Example');
+  const loaded = page.waitForResponse('**/api/golive'); // asked for after the sign-off: if it came after the check below, the button would go before it is pressed
   await page.keyboard.press('Enter');
   await expect.poll(focused, soon).toBe('BUTTON Go live');
+  await (await loaded).finished();
 
   // Refused: the checklist has changed meanwhile, and the button goes with it.
   expect((await page.request.post(new URL('/api/golive/mapping/check', demo.address).href, { data: {} })).status()).toBe(200);
@@ -270,4 +272,49 @@ test('each check shows that it is under way and then its result, and afterwards 
   await mark('Dry run').getByText('Passed').waitFor();
   await expect.poll(focused, soon).toBe('BUTTON Run this check');
   expect(await inOrder(page, 'Test run').getByRole('button').count()).toBe(1);
+});
+
+test('a press on Go live while the page still loads after the sign-off does not lose the keyboard when it is refused', { timeout: 120_000 }, async () => {
+  const { tab } = await demo.visitor();
+  const { page, button, alerts, focused } = await tab('go-live');
+  const check = async (gate: string) => expect((await page.request.post(new URL(`/api/golive/${gate}/check`, demo.address).href, { data: {} })).status(), gate).toBe(200);
+  await button('Run the remaining checks').waitFor(); // the heading is there before the demo is
+  for (const gate of ['credentials', 'permissions', 'required_fields', 'mapping', 'dry_run', 'test_run']) await check(gate);
+  await page.reload();
+  /** Holds the next answer to this address back until it is let go. The ones after it pass. */
+  const hold = async (url: string) => {
+    let letGo = () => {};
+    const held = new Promise<void>((done) => { letGo = done; });
+    let came = () => {};
+    const answered = new Promise<void>((done) => { came = done; });
+    let first = true;
+    await page.route(url, async (r) => {
+      if (!first) return r.continue();
+      first = false;
+      const response = await r.fetch();
+      came();
+      await held;
+      await r.fulfill({ response });
+    });
+    return { answered, letGo };
+  };
+
+  await page.getByLabel('Name of the person signing off').fill('Ada Example');
+  const list = await hold('**/api/golive');
+  await page.keyboard.press('Enter');
+  await expect.poll(focused, soon).toBe('BUTTON Go live');
+  await list.answered;
+  await check('mapping'); // in another tab, so going live is refused
+  const live = await hold('**/api/golive/live/check');
+  await page.keyboard.press('Enter');
+  await live.answered;
+  // The page is done with the sign-off only now, while Go live is under way.
+  const loaded = page.waitForResponse('**/api/golive');
+  list.letGo();
+  await (await loaded).finished();
+  await page.waitForTimeout(500);
+  live.letGo();
+  await alerts.getByText('An earlier check has not passed yet.').waitFor();
+  await inOrder(page, 'Dry run').getByRole('button').waitFor();
+  await expect.poll(focused, soon).toBe('BUTTON Run this check');
 });

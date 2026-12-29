@@ -268,7 +268,7 @@ function GoLive() {
   // What was pressed goes away or is disabled, and the keyboard with it. From the end of the checks until the page has loaded
   // anew, focus that was lost goes to what comes next: the first gate that has not passed, or the way on from a finished list.
   const pressed = useRef<HTMLElement | null>(null);
-  const [settling, setSettling] = useState(false);
+  const [settling, setSettling] = useState(0); // how many: the next button can be pressed while the page still loads after the last one
   const refused = messages.refusals.length > 0;
   useEffect(() => {
     if (checking || !pressed.current) return;
@@ -279,8 +279,8 @@ function GoLive() {
   }, [checking, data, settling, refused]);
   const run = (p: Promise<unknown>, press: Press) => {
     pressed.current = buttonOf(press);
-    setSettling(true);
-    void act(p.finally(() => setChecking(null)), press, CHECKING).then(() => setSettling(false));
+    setSettling((n) => n + 1);
+    void act(p.finally(() => setChecking(null)), press, CHECKING).then(() => setSettling((n) => n - 1));
   };
   const check = async (id: GateId, signedOffBy?: string) => {
     setChecking(id);
