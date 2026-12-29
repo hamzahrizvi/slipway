@@ -1,7 +1,7 @@
 name: ci
 
-# Every change: the checks, then the image is built and started. On main the image is kept as ghcr.io/<repository>:main;
-# a version tag also makes the release, with that version's part of CHANGELOG.md as its text.
+# Every change: the checks, then the image is built and started. On main the image is kept as ghcr.io/<repository>:main
+# and goes online; a version tag also makes the release, with that version's part of CHANGELOG.md as its text.
 on:
   push:
     branches: [main]
@@ -116,6 +116,31 @@ jobs:
             docker tag "$IMAGE:$GITHUB_SHA" "$IMAGE:$name"
             docker push "$IMAGE:$name"
           done
+
+  # Where the address comes from, how to stop this and how to go back: infra/render-and-neon.md. tests/infra runs the step.
+  online:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: image
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Ask Render to run the image of this commit
+        env:
+          RENDER_DEPLOY_HOOK: ${{ secrets.RENDER_DEPLOY_HOOK }}
+          IMAGE: ghcr.io/${{ github.repository }}:${{ github.sha }}
+        run: |
+          if [ -z "$RENDER_DEPLOY_HOOK" ]; then
+            echo "Not put online: GitHub has no secret named RENDER_DEPLOY_HOOK. See infra/render-and-neon.md."
+            exit 0
+          fi
+          # The address is a password. curl reads it from its input, and nothing that curl or Render says is shown.
+          status=$(printf 'url="%s"' "$RENDER_DEPLOY_HOOK" | tr -d '[:space:]' | curl -K - -s -m 60 -G --data-urlencode "imgURL=$IMAGE" -o /dev/null -w '%{http_code}') || true
+          case "$status" in
+            2??) echo "Render puts $IMAGE online." ;;
+            000 | "") echo "::error::Render gave no answer, so the demo may not have changed. Run this job again."; exit 1 ;;
+            *) echo "::error::Render refused to put this commit online (HTTP $status), so the demo is as it was. See infra/render-and-neon.md."; exit 1 ;;
+          esac
 
   release:
     if: github.ref_type == 'tag'
