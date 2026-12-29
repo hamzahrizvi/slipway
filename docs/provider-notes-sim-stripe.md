@@ -18,6 +18,8 @@ is not checked, only the path.
 | `GET /v1/payment_intents/:id`, `GET /v1/charges/:id` | the object, or 404 `resource_missing` |
 | `GET /v1/events?limit=&starting_after=&created[gte]=&types[]=` | list, newest first |
 | `POST /v1/webhook_endpoints` (form body) | the endpoint with its `secret` |
+| `GET /v1/webhook_endpoints?limit=&starting_after=` | list, newest first, without the secrets: Stripe tells one at creation only |
+| `DELETE /v1/webhook_endpoints/:id` | `{id, object, deleted: true}`, and nothing more is sent there; unknown is 404 `resource_missing` |
 | anything else | 404 without a `code` |
 
 `limit` defaults to 10 and is held between 1 and 100. Repeated keys are read as `types[]=a` and as

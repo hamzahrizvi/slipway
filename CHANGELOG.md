@@ -5,6 +5,8 @@ minor version is made when a piece of the [roadmap](ROADMAP.md) is finished.
 
 ## Unreleased
 
+- One lasting customer can be connected to real Stripe and HubSpot test accounts
+- The tests and the local demo run on Postgres 18 in UTF-8, so names in any script reach HubSpot
 - The score compares every field of a deal, and a field put back in the simulated HubSpot has its old values
 - Groundwork for the history import: old customers and payments are brought in, and a stop loses no work
 - The browser tests run side by side, so a change is checked in much less time

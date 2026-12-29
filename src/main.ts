@@ -10,6 +10,10 @@
 //   VISITOR_ADDRESS_HEADER  the header that holds the visitor's address. The gateway before the server must overwrite it
 //                       on every request (render.yaml, infra/service.tf). Absent: behind a gateway the limit on changes
 //                       counts all visitors as one.
+//   STRIPE_SECRET_KEY, HUBSPOT_TOKEN, PUBLIC_URL  the secret key of a Stripe sandbox, the token of a HubSpot test account and
+//                       the address at which the internet reaches this server. All three: the server also keeps one lasting
+//                       customer on those accounts (src/demo/lasting.ts). A Stripe key that is no test key stops the start.
+//   STRIPE_API_URL, HUBSPOT_API_URL  where the two are called instead, for a trial against simulators behind web servers.
 //   PORT (8080), HOST (0.0.0.0), MAX_SANDBOXES (30), SANDBOX_TTL_MS (3600000)
 import { randomBytes } from 'node:crypto';
 import postgres from 'postgres';
@@ -17,6 +21,7 @@ import { buildServer } from './api/server.ts';
 import type { Clock } from './core/types.ts';
 import { migrate } from './db/migrate.ts';
 import { deleteLeftoverSandboxes } from './demo/cleanup.ts';
+import { openLasting, readAccounts } from './demo/lasting.ts';
 import { startLoop } from './demo/loop.ts';
 import { createWorld } from './lab/world.ts';
 import { setRolePasswords } from './db/passwords.ts';
@@ -25,10 +30,19 @@ const env = process.env;
 const number = (name: string): number | undefined => (env[name] ? Number(env[name]) : undefined);
 const quiet = { onnotice: () => {} };
 
+let accounts: ReturnType<typeof readAccounts>;
+try {
+  accounts = readAccounts(env, console.log);
+} catch (e) {
+  console.error((e as Error).message); // names the setting and never shows its value
+  process.exit(1);
+}
+
 let adminUrl = env.DATABASE_URL_ADMIN;
 if (!adminUrl) {
   // Local dev, as in src/db/migrate.ts: the product lives in its own database, "slipway".
-  const local = new URL(await (await import('./db/embedded.ts')).startDb());
+  const { startDb } = await import('./db/embedded.ts');
+  const local = new URL(await startDb().catch((e: Error) => { console.error(e.message); process.exit(1); }));
   const root = postgres(local.href, { max: 1, ...quiet });
   if (!(await root`select 1 from pg_database where datname = 'slipway'`).length) await root`create database slipway`;
   await root.end();
@@ -46,6 +60,7 @@ appUrl.password = env.APP_DB_PASSWORD ?? 'slipway_app_dev';
 
 const clock: Clock = { now: () => new Date(), sleep: (ms) => new Promise((done) => setTimeout(done, ms)) };
 const sql = postgres(env.DATABASE_URL ?? appUrl.href, quiet);
+const lasting = accounts && await openLasting({ sql, clock, accounts, log: console.log });
 const app = buildServer({
   sql,
   clock,
@@ -55,6 +70,7 @@ const app = buildServer({
   maxSandboxes: number('MAX_SANDBOXES'),
   sandboxTtlMs: number('SANDBOX_TTL_MS'),
   visitorHeader: env.VISITOR_ADDRESS_HEADER,
+  receiveStripe: lasting?.receive,
   logger: true,
 });
 console.log('demo customers left behind and deleted:', await deleteLeftoverSandboxes(sql));
@@ -63,9 +79,12 @@ const stopLoop = startLoop(app.worlds, { visits: { clock, of: app.visit } });
 for (const signal of ['SIGINT', 'SIGTERM'] as const) {
   process.once(signal, async () => {
     stopLoop();
+    const resting = lasting?.stop();
     await app.close();
+    await resting;
     await sql.end();
   });
 }
 
 console.log('listening on', await app.listen({ port: number('PORT') ?? 8080, host: env.HOST ?? '0.0.0.0' }));
+lasting?.start();

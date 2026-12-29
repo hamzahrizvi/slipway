@@ -69,10 +69,13 @@ export function createStripeClient(opts: {
         ['created[gte]', p.createdGte],
         ...(p.types ?? []).map((t): Pair => ['types[]', t]),
       ]),
-    createWebhookEndpoint: (url, enabledEvents) =>
+    createWebhookEndpoint: (url, enabledEvents, idempotencyKey) =>
       call(api, 'POST', '/v1/webhook_endpoints', {
         contentType: FORM,
+        idempotencyKey,
         body: encode([['url', url], ...enabledEvents.map((e): Pair => ['enabled_events[]', e])]),
       }),
+    listWebhookEndpoints: () => get('/v1/webhook_endpoints', undefined, [['limit', 100]]),
+    deleteWebhookEndpoint: async (id) => { await call(api, 'DELETE', '/v1/webhook_endpoints/:id', { params: { id } }); },
   };
 }

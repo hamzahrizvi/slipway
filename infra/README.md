@@ -182,9 +182,8 @@ Things most likely to need a fix on the first real run:
 4. The visitor's address: the gateway puts it in the header `X-Visitor-Address`, and the server counts the limit
    on changes by it (`VISITOR_ADDRESS_HEADER`). Confirm it from two networks: reach the limit on one (31 changes in ten
    seconds) and see that the other still gets through.
-5. `db_engine_version` defaults to 18, while developer machines and CI run Postgres 19. See what RDS offers
-   with `aws rds describe-db-engine-versions --engine postgres --query "DBEngineVersions[].EngineVersion"`
-   and match them if you can.
+5. `db_engine_version` is 18, as on developer machines, in CI and at Neon. See that RDS offers it
+   with `aws rds describe-db-engine-versions --engine postgres --query "DBEngineVersions[].EngineVersion"`.
 6. The image keeps dev dependencies (see the comment in the Dockerfile), and there is no container health
    check. Render uses the first page, `/`, which does not touch the database.
 7. Workflow actions are pinned to major versions (`@v4`). Pin them to commit SHAs before the first deploy.

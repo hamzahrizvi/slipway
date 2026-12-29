@@ -183,7 +183,12 @@ export interface StripeClient {
   listPaymentIntents(params?: { startingAfter?: string; limit?: number }): Promise<StripeList<StripePaymentIntent>>;
   /** Newest first, as Stripe returns them. Used by the sweep to find events whose webhook never arrived. */
   listEvents(params?: { createdGte?: number; startingAfter?: string; limit?: number; types?: string[] }): Promise<StripeList<StripeEvent>>;
-  createWebhookEndpoint(url: string, enabledEvents: string[]): Promise<{ id: string; secret: string }>;
+  /** `secret` is told here and never again. Safe to repeat for 24 hours with the same `idempotencyKey`: one endpoint. */
+  createWebhookEndpoint(url: string, enabledEvents: string[], idempotencyKey?: string): Promise<{ id: string; secret: string }>;
+  /** The newest 100. An account can have 16. */
+  listWebhookEndpoints(): Promise<StripeList<{ id: string; url: string; status: 'enabled' | 'disabled' }>>;
+  /** One that is gone already is `not_found`. */
+  deleteWebhookEndpoint(id: string): Promise<void>;
 }
 
 // ---------- HubSpot: the subset we use ----------
