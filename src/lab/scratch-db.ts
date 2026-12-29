@@ -2,11 +2,11 @@
 // into a template database; each call then copies the template, which takes a fraction of the time. Many test
 // files ask at once, and the copies are made side by side: only building the template is done one at a time.
 import { createHash, randomUUID } from 'node:crypto';
-import { readdirSync, readFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import postgres from 'postgres';
 import type { Sql } from 'postgres';
-import { startDb } from '../db/embedded.ts';
+import { DONE_LIST, startDb } from '../db/embedded.ts';
 import { migrate, MIGRATIONS_DIR } from '../db/migrate.ts';
 
 export interface TestDb {
@@ -36,6 +36,10 @@ export async function createTestDb(migrations = MIGRATIONS_DIR): Promise<TestDb>
   for (const f of readdirSync(migrations).sort()) hash.update(f).update(readFileSync(path.join(migrations, f)));
   const template = `slipway_tpl_${hash.digest('hex').slice(0, 12)}`;
   const name = `slipway_test_${randomUUID().replaceAll('-', '')}`;
+  // On this process's list before it is made: whatever cuts this off, once the process is gone the next run or stop drops it.
+  const list = `${DONE_LIST}.${process.pid}`;
+  mkdirSync(path.dirname(list), { recursive: true });
+  appendFileSync(list, `${name}\n`);
 
   const root = postgres(base, { max: 1, ...quiet }); // one connection, so the session lock below is ours
   try {
@@ -67,6 +71,9 @@ export async function createTestDb(migrations = MIGRATIONS_DIR): Promise<TestDb>
       await Promise.all([sql.end(), admin.end()]);
       const r = postgres(base, { max: 1, ...quiet });
       try { await r.unsafe(`drop database if exists ${name} with (force)`); } finally { await r.end(); }
+      const others = readFileSync(list, 'utf8').replace(`${name}\n`, '');
+      if (others) writeFileSync(list, others);
+      else rmSync(list);
     },
   };
 }

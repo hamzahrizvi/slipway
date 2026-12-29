@@ -5,6 +5,7 @@ minor version is made when a piece of the [roadmap](ROADMAP.md) is finished.
 
 ## Unreleased
 
+- The local database starts, stops and cleans up by itself, also after it was killed
 - The first page says what Slipway is and leads a visitor to a first synced payment
 - A change on main whose checks passed goes live on the demo by itself
 - The browser tests give the same result on a busy computer as on a quiet one, and a failure shows its page
