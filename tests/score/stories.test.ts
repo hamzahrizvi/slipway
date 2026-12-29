@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import { createWorld } from '../../src/lab/world.ts';
+import { playWorld } from '../../src/score/run.ts';
 import { playStory, runStories, told } from '../../src/score/stories.ts';
 import type { World } from '../../src/core/types.ts';
 import { withTenant } from '../../src/db/pool.ts';
@@ -35,6 +36,31 @@ it('25 random stories: nothing lost, duplicated or mismatched, and no job left',
 // In each of these HubSpot stored a contact that Slipway never noted, and then the customer changed email or was deleted.
 it.each([598570299, 370095871, 2074332848])('story %i, which once left a contact behind, passes', async (seed) => {
   expect((await playStory(dbs[0]!.sql, seed)).wrong).toEqual([]);
+}, 60_000);
+
+// The field that was removed came back empty, and the comparison looked only at a deal's amount and contact.
+it('story 1674743930, in which a removed field once cost the deals their names, passes', async () => {
+  const story = await playStory(dbs[0]!.sql, 1674743930);
+  expect(story.steps.join()).toMatch(/start schema_drift.*put right schema_drift/);
+  expect(story.wrong).toEqual([]);
+}, 60_000);
+
+it('one deal without its name fails the story and the world of the score', async () => {
+  const nameless = sabotage((w) => {
+    const settle = w.settle;
+    w.settle = async () => {
+      await settle();
+      const [deal, ...others] = w.hubspot.admin.snapshot().deals;
+      if (!deal || others.some((d) => !d.properties.dealname)) return;
+      await w.hubspot.handle({
+        method: 'PATCH', url: `https://api.hubapi.com/crm/v3/objects/deals/${deal.id}`,
+        headers: { authorization: `Bearer ${w.hubspot.admin.issueToken()}` }, body: JSON.stringify({ properties: { dealname: '' } }),
+      });
+    };
+  });
+  expect((await playStory(dbs[0]!.sql, 1674743930, nameless)).wrong).toEqual([expect.stringMatching(/^mismatched: pi_\w+\.dealname$/)]);
+  const [first] = await playWorld(dbs[0]!.sql, 1346631033, nameless);
+  expect(first!.mismatched).toEqual([expect.stringMatching(/^pi_\w+\.dealname$/)]);
 }, 60_000);
 
 it('the same seed plays the same story, in any database', async () => {

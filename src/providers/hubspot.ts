@@ -58,6 +58,13 @@ export function createHubSpotClient(opts: {
         params: { id },
         query: `properties=${properties.map(encodeURIComponent).join(',')}${idProperty ? `&idProperty=${encodeURIComponent(idProperty)}` : ''}`,
       }),
+    getMany: async (t, ids, properties) =>
+      (
+        await call<{ results: HubSpotObject[] }>(api, 'POST', `/crm/v3/objects/${t}/batch/read`, {
+          body: JSON.stringify({ inputs: ids.map((id) => ({ id })), properties }),
+          rejects: (d) => !Array.isArray((d as { results?: unknown } | null | undefined)?.results),
+        })
+      ).results,
     associateDealToContact: async (dealId, contactId) => {
       await json('PUT', '/crm/v4/objects/deals/:dealId/associations/default/contacts/:contactId', undefined, { dealId, contactId });
     },

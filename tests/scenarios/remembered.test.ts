@@ -80,7 +80,7 @@ it('a field that was removed in HubSpot is remembered as empty there on every re
   for (let i = 0; i < 50 && (await w.step()); i++);
   const now = await remembered(db, w);
   expect(now[plain.id]).toEqual({ stripe: before[plain.id]!.stripe, hubspot: { ...before[plain.id]!.hubspot, phone: '' } });
-  expect(now[odd.id]).toBeNull(); // Postgres cannot change it, and nothing is safer than something wrong
+  expect(now[odd.id]).toEqual({ stripe: before[odd.id]!.stripe, hubspot: { ...before[odd.id]!.hubspot, phone: '' } });
   expect(now[p.id]).toEqual(before[p.id]);
 }, 60_000);
 
@@ -90,7 +90,7 @@ const quiet: [string, (w: World, customer: string) => void][] = [
   ['a payment without a description is taken', (w, customer) => { w.stripe.admin.createSucceededPayment({ customer, amount: 900, currency: 'eur' }); }],
 ];
 for (const minutes of [0, 2]) {
-  it.each(quiet)(`a field removed for ${minutes} minutes in which no write is refused is remembered as empty on every deal: %s`, async (_, meanwhile) => {
+  it.each(quiet)(`a field removed for ${minutes} minutes in which no write is refused is remembered as empty on every deal while it is away, and with its old value once it is restored: %s`, async (_, meanwhile) => {
     const clock = createManualClock();
     const w = await createWorld({ sql: db.sql, clock, seed: 51 });
     const s = w.stripe.admin;
@@ -104,6 +104,7 @@ for (const minutes of [0, 2]) {
     if (minutes) {
       await w.settle(); // while the field is still away
       expect(await remembered(db, w)).toEqual(held(w));
+      expect((await remembered(db, w))[p.id]).toMatchObject({ stripe: { dealname: 'Order 1' }, hubspot: { dealname: '' } });
       clock.advance(minutes * 60_000);
     }
     await w.cure('schema_drift');
@@ -111,7 +112,7 @@ for (const minutes of [0, 2]) {
     await w.settle();
     const now = await remembered(db, w);
     expect(now).toEqual(held(w));
-    expect(now[p.id]).toMatchObject({ stripe: { dealname: 'Order 1' }, hubspot: { dealname: '' } });
+    expect(now[p.id]).toMatchObject({ stripe: { dealname: 'Order 1' }, hubspot: { dealname: 'Order 1' } });
     expect(now[after.id]!.hubspot.dealname).toBe('Order 2');
     expect(await db.admin`select 1 from attempts where error_class is not null`).toHaveLength(0);
     expect(await db.admin`select 1 from incidents`).toHaveLength(0);
@@ -149,7 +150,6 @@ it('looking for removed fields leaves no trace, a refused look included, and is 
   expect(await db.admin`select 1 from incidents`).toHaveLength(0);
 
   w.faults.inject('schema_drift');
-  await w.cure('schema_drift');
   await w.cure('auth_expired');
   await w.settle();
   expect(lists.at(-1)).toBe(200);

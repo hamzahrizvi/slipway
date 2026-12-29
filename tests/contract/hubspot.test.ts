@@ -62,6 +62,15 @@ describe('hubspot client against the simulated HubSpot: every method', () => {
     expect((await providerError(client.get('contacts', '999999', ['email']))).errorClass).toBe('not_found');
   });
 
+  it('getMany returns the objects that exist with only the properties asked for', async () => {
+    const { client, attempts } = setup();
+    const { id } = await client.upsert('contacts', 'email', 'one@quillfern.test', { firstname: 'One', city: 'Leeds' });
+    const got = await client.getMany('contacts', [id, '999999'], ['firstname']);
+    expect(got).toMatchObject([{ id, properties: { firstname: 'One' } }]);
+    expect(got[0]!.properties).not.toHaveProperty('city');
+    expect(attempts.at(-1)).toMatchObject({ route: 'POST /crm/v3/objects/contacts/batch/read', status: 207, errorClass: null });
+  });
+
   it('get finds an object by a unique property of ours, and refuses one that is not unique', async () => {
     const { client } = setup();
     await client.createProperty('contacts', { name: 'shop_id', label: 'Shop', type: 'string', fieldType: 'text', groupName: 'contactinformation', hasUniqueValue: true });

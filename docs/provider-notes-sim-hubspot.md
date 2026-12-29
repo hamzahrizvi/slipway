@@ -14,6 +14,7 @@ HubSpot's public documentation, read on 26 December 2026.
 | `POST /crm/v3/properties/{type}` | **201** with the property; 409 if the name exists |
 | `POST /crm/v3/objects/{type}/batch/upsert` | 200 `{status: "COMPLETE", results}` each with `new` |
 | `GET /crm/v3/objects/{type}/{id}` | 200 with the object and the `properties` asked for; 404 if missing. With `idProperty` the id is that unique property's value |
+| `POST /crm/v3/objects/{type}/batch/read` | 200 `{status: "COMPLETE", results}` with the `properties` asked for, for 1 to 100 `inputs: [{id}]`; **207** with `numErrors` and `errors` as well when some ids do not exist |
 | `PATCH /crm/v3/objects/{type}/{id}` | 200 with the object; 404 if missing |
 | `POST /crm/v3/objects/{type}/search` | 200 `{total, results}`, and `paging.next.after` while there are more |
 | `PUT /crm/v4/objects/deals/{dealId}/associations/default/contacts/{contactId}` | 200 `{}`; 404 if either is missing |
@@ -42,17 +43,37 @@ Order of checks on every call: token (401), rate limit (429), then the route.
 - **A refused write changes nothing**, but a batch is not atomic: with several inputs, the ones before the
   refused input stay written.
 
-- **A property made through the API has `createdAt`.** Slipway tells by it that a field was removed and made again. The
+- **A property made through the API has `createdAt`.** Slipway tells by it that a field was removed and made anew. The
   reference lists it for every property but does not require it
   (https://developers.hubspot.com/docs/api-reference/legacy/crm/properties/get-properties); the default ones here have none.
-  Nothing found says what HubSpot does with the values, or with `createdAt`, when a removed property is restored in its
-  settings instead: look at this with the first real account.
 - **Upsert and PATCH answer with every property the record has.** Slipway remembers from that answer what HubSpot holds. The
   real API may answer with little more than the properties that were written: look at this with the first real account.
 - **Search returns only the default properties** (email and names for contacts) plus those named in `properties`, as
   HubSpot's documentation says. The docs disagree on whether dates and `hs_object_id` are among the defaults.
 - **Batch upsert keyed on our own property answers 409 with the other contact's id when the email is taken.** Users
   report the same of the real service on HubSpot's forum, though its documentation does not mention it.
+
+## A removed property that comes back
+
+`admin.archiveProperty` removes a property and `admin.restoreProperty` is the Restore button in HubSpot's settings.
+
+What HubSpot's page says (https://knowledge.hubspot.com/properties/organize-and-export-properties, read on 28 December 2026):
+a property can be archived although records have values, it can be restored from the Archived tab, and after 90 days it is
+deleted for good. The API reference calls the removal a move "to the recycling bin"
+(https://developers.hubspot.com/docs/api-reference/latest/crm/properties/delete-property).
+
+**Not confirmed**, because neither page says it. Look at each with the first real account:
+
+- That a restored property has its old values again on every record, and its old `createdAt`. Here it has both. If the real
+  one came back with a new `createdAt`, Slipway would take it for a new field and remember it as empty until each record's next sync.
+- That a property made anew under the same name starts empty, with a new `createdAt`, and that the old one is then gone for
+  good. It is so here. On HubSpot's forum one user says that the old values came back this way
+  (https://community.hubspot.com/t5/APIs-Integrations/Deleting-company-property-group-and-then-recreating-reemerges/m-p/309189),
+  and another that the name of a removed property stays taken
+  (https://community.hubspot.com/t/deleted-custom-property-internal-name-still-reserved/160300).
+- That restoring gives no webhooks and does not move the time of a record's last change. Here it does neither.
+
+The 90 days are not simulated.
 
 ## Webhooks
 
@@ -135,6 +156,6 @@ Every write to a contact, a merge included, moves `updatedAt`. The same time can
 - Search supports `EQ`, and `GTE` on a contact's `lastmodifieddate`. Any other operator or sort is a 400.
 - Links between deals and contacts give no webhook. A contact that was deleted cannot be restored, and one that was merged
   away is a 404 (the real API answers with the contact that stays).
-- Archiving a property also drops its values from existing objects. Renaming moves them to the new name.
+- Archiving a property takes its values off every record until it is restored (see above). Renaming moves them to the new name.
 - `opts.timeoutMs` is ignored: the simulator always answers. Timeouts belong to the fault layer.
 - The seed only shapes tokens (`pat-sim-<seed>-<n>`), correlation ids and `hubId`. Nothing is random.
