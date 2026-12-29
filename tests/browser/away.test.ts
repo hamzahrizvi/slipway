@@ -2,7 +2,7 @@
 import { expect, test } from 'vitest';
 import { inView, soon, startDemo } from './start-demo.ts';
 
-const demo = startDemo([1, 5, 5, 1, 6]);
+const demo = startDemo([1, 1, 5, 5, 1, 6]);
 const AWAY = 'Problem: The demo cannot be reached just now. It may be being updated. Try again in a few minutes.';
 const ENDED = /^This demo has ended and its customers were deleted\. A new one has started/;
 const PAGE_NAMES = ['Connections', 'Go-live', 'Break it', 'Incidents', 'Score'];
@@ -28,6 +28,42 @@ test('a change pressed without a connection says that no answer came, and no pag
     await alerts.getByText(/^Problem:/).waitFor({ state: 'detached' });
     expect(await alerts.count()).toBe(press ? 1 : 0);
   }
+});
+
+test('a press is not lost when the message about the connection comes or goes while the button is held down', { timeout: 60_000 }, async () => {
+  const { context, tab } = await demo.visitor();
+  const { page, button, alerts } = await tab('break-it');
+  const add = button('Add customer');
+  await add.waitFor();
+  const hold = async () => {
+    const box = (await add.boundingBox())!;
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+    await page.mouse.down();
+    return box.y;
+  };
+  // The message comes above the button and moves it down, away from the mouse.
+  let y = await hold();
+  await context.setOffline(true);
+  await alerts.getByText(AWAY).waitFor();
+  expect((await add.boundingBox())!.y).toBeGreaterThan(y + 20);
+  await page.mouse.up();
+  await alerts.getByText(/^No answer came/).waitFor();
+  // It goes, and the button moves up.
+  y = await hold();
+  await context.setOffline(false);
+  await alerts.getByText(AWAY).waitFor({ state: 'detached' });
+  expect((await add.boundingBox())!.y).toBeLessThan(y - 20);
+  await page.mouse.up();
+  await expect.poll(() => alerts.count(), soon).toBe(0);
+  const feed = page.locator('.feed li');
+  await expect.poll(() => feed.first().innerText(), soon).toMatch(/added/);
+  // Let go beside the button, it is still no press.
+  const before = await feed.count();
+  y = await hold();
+  await page.mouse.move(2, y);
+  await page.mouse.up();
+  await page.waitForTimeout(1_500);
+  expect(await feed.count()).toBe(before);
 });
 
 test('a demo that has ended: the page says so until the line is closed, and shows the new one', { timeout: 90_000 }, async () => {

@@ -68,6 +68,10 @@ button {
   cursor: pointer;
 }
 button:hover { filter: brightness(1.1); }
+/* A message can come or go above a button while it is held down, and moves it away from the mouse. The press counts all the
+   same: until it is let go, the button reaches as far as a message moves it. Below, no further than the page has room for. */
+button:active { position: relative; z-index: 3; }
+button:active::after { content: ''; position: absolute; inset: -8rem 0 -3rem; }
 button.quiet { background: var(--paper); color: var(--accent); }
 button.on { box-shadow: inset 0 0 0 2px #fff; text-decoration: underline; }
 label { display: block; margin: 0.5rem 0; font-size: 0.9rem; font-weight: 600; }
