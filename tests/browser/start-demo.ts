@@ -6,11 +6,13 @@
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import path from 'node:path';
-import { type Browser, chromium, type Locator } from 'playwright-core';
-import { afterAll, beforeAll, beforeEach, expect, inject, onTestFailed, onTestFinished } from 'vitest';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { type Browser, type BrowserContext, chromium, type Locator, type Page } from 'playwright-core';
+import { afterAll, afterEach, beforeAll, beforeEach, expect, inject } from 'vitest';
 import { GATE_TITLES } from '../../src/core/types.ts';
 import { startDb } from '../../src/db/embedded.ts';
 import { createTestDb, type TestDb } from '../helpers/db.ts';
+import { noteSteps } from './steps.ts';
 
 const ROOT = path.resolve(import.meta.dirname, '../..');
 
@@ -28,10 +30,38 @@ export const LONG = 'N'.repeat(180);
 /** How far the page, or anything in it that scrolls by itself, goes sideways. */
 export const SIDEWAYS = `Math.max(...[...document.querySelectorAll('*')].filter((e) => e === document.documentElement || getComputedStyle(e).overflowX !== 'visible').map((e) => e.scrollWidth - e.clientWidth))`;
 
-/** Called once at the top of a test file. Files share a worker's process, so nothing of a demo is kept outside it. */
-export function startDemo() {
+/** The code of each row of the records, and how far down it is. */
+const PLACES = `[...document.querySelectorAll('.sync tr:has(td)')].map((tr) => tr.querySelector('code').textContent + ' ' + tr.offsetTop)`;
+/** Looks at the rows after every change of the page and twenty times a second, from inside it: held records can arrive all at
+ *  once, and a row that moves for a moment is back before anyone asks from outside. The function this gives back ends the
+ *  watch and returns what was seen, without what was the same as the time before. `pending`: how many records wait. */
+export async function watchRows(page: Page): Promise<() => Promise<{ places: string[]; pending: number }[]>> {
+  await page.evaluate(`{
+    const seen = [];
+    const look = () => {
+      const now = { places: ${PLACES}, pending: [...document.querySelectorAll('.sync .mark')].filter((m) => m.textContent === 'Pending').length };
+      if (JSON.stringify(now) !== JSON.stringify(seen.at(-1))) seen.push(now);
+    };
+    const changes = new MutationObserver(look);
+    changes.observe(document.body, { childList: true, subtree: true, characterData: true, attributes: true });
+    const timer = setInterval(look, 50);
+    look();
+    window.endWatch = () => { look(); changes.disconnect(); clearInterval(timer); return seen; };
+  }`);
+  return () => page.evaluate('endWatch()');
+}
+
+// ARRIVE_AT_ONCE=1 forces the case that otherwise happens now and then: HubSpot answers the first call after an outage at
+// once, and everything that was held arrives within half a second and not over some fourteen.
+/** Called once at the top of a test file. Files share a worker's process, so nothing of a demo is kept outside it.
+ *  `tabs`: for each visitor of the file's tests, in their order, how many tabs it opens. */
+export function startDemo(tabs: number[]) {
   let address = '';
-  let browser: Browser;
+  let browser: Browser | undefined;
+  let steps: ReturnType<typeof noteSteps>;
+  let started = false;
+  let ready: { context: BrowserContext; blank: Page[] }[] = [];
+  const used: BrowserContext[] = [];
   let admin: TestDb['admin'];
   let said = '';
   let over = false;
@@ -39,16 +69,22 @@ export function startDemo() {
   /** A start that ran out of time goes on by itself: what it still makes after the clean-up goes at once. */
   const cleanup = (undo: () => unknown) => void (over ? Promise.resolve(undo()).catch(() => {}) : cleanups.push(undo));
 
+  const report = async (contexts: BrowserContext[]) => console.error(`${await steps.report(contexts.flatMap((c) => c.pages()))}\nerrors in the server log:`, said.split('\n').filter((line) => line.includes('"level":50')));
+
   /** Makes a database, runs src/main.ts on it and opens the browser: all before any test's limit counts. */
   beforeAll(async () => {
+    steps = noteSteps();
     const notBuilt = inject('pagesNotBuilt');
     if (notBuilt) throw new Error(notBuilt);
+    steps.begin('making the database');
     const db = await createTestDb();
     admin = db.admin;
     cleanup(() => db.drop());
     const url = new URL(await startDb());
     url.pathname = `/${db.admin.options.database}`;
+    steps.end('making the database');
 
+    steps.begin('starting the server');
     const app = spawn(process.execPath, ['src/main.ts'],
       { cwd: ROOT, env: { ...process.env, PORT: '0', HOST: '127.0.0.1', DATABASE_URL_ADMIN: url.href, DATABASE_URL: undefined } });
     const gone = once(app, 'exit');
@@ -63,39 +99,77 @@ export function startDemo() {
       app.stderr.on('data', hear);
       void gone.then(() => fail(new Error(`the server stopped before it was listening:\n${said}`)));
     });
+    steps.end('starting the server');
 
-    browser = await chromium.launch({ channel: process.platform === 'win32' ? 'msedge' : 'chrome' });
-    cleanup(() => browser.close());
-
-    // The first page of a new browser took up to ten seconds longer than the next ones on a busy PC, more than one press may
-    // take. So that is waited for here, with a page that asks the server for nothing: it makes no visitor.
-    const first = await browser.newPage();
-    first.setDefaultTimeout(120_000);
-    await first.route('**/api/**', (r) => r.abort());
-    await first.goto(address);
-    await first.getByRole('link', { name: 'Score' }).click();
-    await first.close();
+    // Everything that starts a process is waited for here, before any test's limit counts. On Windows each process of a browser,
+    // and so each tab, begins with threads of low priority that its others wait for. On a full processor those get no time, and
+    // now and then a browser or a tab stands still for up to two and a half minutes. When it is the process for the network, the
+    // browser replaces it after half a minute, and never loads the page it was asked for before. So when a browser is not
+    // ready after a minute another one is started, and the first that is ready is used.
+    const open = async () => {
+      const b = await chromium.launch({ channel: process.platform === 'win32' ? 'msedge' : 'chrome' });
+      // One that is told to close waits for such threads too, at times longer than the clean-up may take. What is not gone
+      // after a minute goes when this process ends.
+      cleanup(() => Promise.race([b.close(), sleep(60_000, undefined, { ref: false })]));
+      browser ??= b;
+      // The first page of a new browser took up to ten seconds longer than the next ones on a busy PC, more than one press may
+      // take. This one asks the server for nothing: it makes no visitor.
+      const first = await b.newPage();
+      first.setDefaultTimeout(120_000);
+      await first.route('**/api/**', (r) => r.abort());
+      await first.goto(address);
+      await first.getByRole('link', { name: 'Score' }).click();
+      await first.close();
+      // The visitors' tabs, still empty. Each shows two pictures: before a press Playwright waits for as many, and the first ones
+      // of a new tab took over 15 seconds, more than one press may take.
+      const empty = async (context: BrowserContext) => {
+        const page = await context.newPage();
+        await page.evaluate('new Promise((shown) => requestAnimationFrame(() => requestAnimationFrame(shown)))');
+        return page;
+      };
+      const visitors = await Promise.all(tabs.map(async (n) => {
+        const context = await b.newContext();
+        return { context, blank: await Promise.all(Array.from({ length: n }, () => empty(context))) };
+      }));
+      return { b, visitors };
+    };
+    const second = sleep(60_000, undefined, { ref: false }).then(async () => {
+      if (started || over) return new Promise<never>(() => {});
+      console.error('the browser is not ready after a minute, another one is started');
+      await report(browser?.contexts() ?? []);
+      return open();
+    });
+    ({ b: browser, visitors: ready } = await Promise.race([open(), second]));
+    started = true;
   }, 240_000);
 
   // All at once, so none waits for another or is skipped when one throws. As long as the start may take: a browser that is
-  // told to close is gone in 2 seconds, but in 20 to 60 on a full processor.
+  // told to close is gone in 2 seconds, but in 20 to 90 on a full processor.
   afterAll(async () => {
+    if (!started) await report(browser?.contexts() ?? []);
+    steps.stop();
     over = true;
     await Promise.allSettled(cleanups.map(async (undo) => undo()));
   }, 240_000);
 
-  beforeEach(() => onTestFailed(() => console.error('errors in the server log:', said.split('\n').filter((line) => line.includes('"level":50')))));
+  beforeEach(() => steps.forget());
+  // Before the pages are closed, and here for all of them: a test may stop before it has any.
+  afterEach(async ({ task }) => {
+    if (task.result?.state === 'fail') await report(used);
+    await Promise.all(used.splice(0).map((c) => c.close()));
+  });
 
   // The answers to a press, on a slow or lost connection, with the keyboard, and in two tabs. Each part has a visitor of its own.
   const visitor = async (viewport = { width: 1280, height: 800 }) => {
-    const context = await browser.newContext({ viewport });
-    // Here and not in onTestFailed, which comes after this: the pages would be closed.
-    onTestFinished(async ({ task }) => {
-      if (task.result?.state === 'fail') for (const page of context.pages()) console.error('the page when it stopped:', page.url(), await page.locator('main').innerText().catch(String));
-      await context.close();
-    });
+    const { context, blank } = ready.shift() ?? { context: await browser!.newContext(), blank: [] };
+    used.push(context);
+    const empty = async () => {
+      const page = blank.shift() ?? await context.newPage();
+      await page.setViewportSize(viewport);
+      return page;
+    };
     const tab = async (hash: string) => {
-      const page = await context.newPage();
+      const page = await empty();
       page.setDefaultTimeout(15_000);
       await page.goto(`${address}#/${hash}`);
       await page.getByRole('heading', { level: 1 }).waitFor();
@@ -111,7 +185,7 @@ export function startDemo() {
         focused: () => page.evaluate('document.activeElement.tagName + " " + document.activeElement.textContent') as Promise<string>,
       };
     };
-    return { context, tab };
+    return { context, tab, empty };
   };
 
   /** A visitor who is live, on Break it, with this many customers and payments in all, everything in sync. */
@@ -136,24 +210,24 @@ export function startDemo() {
     await expect.poll(() => rows.count(), { timeout: 10_000 }).toBe(customers + payments);
     const settled = () => page.locator('.sync').getByText('Pending', { exact: true }).first().waitFor({ state: 'detached', timeout: 30_000 });
     await settled();
-    /** Each row's code and how far down it is. */
-    const places = () => rows.evaluateAll((all) => (all as any[]).map((tr) => `${tr.querySelector('code').textContent} ${tr.offsetTop}`));
+    const places = () => page.evaluate(PLACES) as Promise<string[]>;
     /** Switches "HubSpot down" off: what was held arrives, and every row stays where it is. */
     const arrive = async () => {
       const before = await places();
+      const seen = await watchRows(page);
       await tab.button('HubSpot down: on').click();
       await tab.button('HubSpot down: off').waitFor();
-      const seen: string[][] = [];
-      const watching = setInterval(() => void places().then((p) => seen.push(p), () => {}), 100);
-      onTestFinished(() => clearInterval(watching));
+      if (process.env.ARRIVE_AT_ONCE === '1') await admin`update jobs set run_at = now() where state = 'ready' and run_at > now()`;
       await settled();
-      clearInterval(watching);
-      expect(seen.length).toBeGreaterThan(5);
-      for (const now of [...seen, await places()]) expect(now).toEqual(before);
+      const looks = await seen();
+      // It saw them wait and it saw them arrive, however fast that went.
+      expect(looks[0]!.pending).toBeGreaterThan(0);
+      expect(looks.map((l) => l.pending)).toContain(0);
+      for (const { places } of looks) expect(places).toEqual(before);
       return before;
     };
     return { ...tab, send, places, arrive, rows, settled, newest: page.locator('.feed li').first(), picker: (form: string) => page.locator('form').filter({ hasText: form }).getByLabel('Customer') };
   };
 
-  return { get address() { return address; }, get browser() { return browser; }, get admin() { return admin; }, visitor, live };
+  return { get address() { return address; }, get admin() { return admin; }, visitor, live };
 }

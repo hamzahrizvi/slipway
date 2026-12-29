@@ -2,7 +2,7 @@
 import { expect, test } from 'vitest';
 import { inView, SIDEWAYS, startDemo } from './start-demo.ts';
 
-const demo = startDemo();
+const demo = startDemo([1, 1]);
 
 test('on a phone: a wrong signature is waited for, then its incident leads to the button that ends it, and the card names it meanwhile', { timeout: 150_000 }, async () => {
   const { page, button, goTo } = await demo.live({ width: 390, height: 844 }, 11, 8);

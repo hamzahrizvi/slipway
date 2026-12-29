@@ -1,8 +1,9 @@
 // On Break it the records stay where they are, whatever arrives by itself, and the newest line of Activity is on the screen.
 import { expect, test } from 'vitest';
-import { inView, LONG, SIDEWAYS, soon, startDemo } from './start-demo.ts';
+import { inView, LONG, SIDEWAYS, soon, startDemo, watchRows } from './start-demo.ts';
+import { noteSteps } from './steps.ts';
 
-const demo = startDemo();
+const demo = startDemo([1, 1, 1, 1, 1, 1]);
 
 test('no row moves when its copy in HubSpot gets longer or shorter by itself', { timeout: 180_000 }, async () => {
   for (const viewport of [{ width: 1280, height: 800 }, { width: 390, height: 844 }]) {
@@ -85,5 +86,44 @@ test('a slow answer from before a change does not take the changed record off th
   for (let n = 0; n < 20; n++) {
     expect(await first.innerText()).toContain('51.00 EUR');
     await page.waitForTimeout(20);
+  }
+});
+
+test('the watch on the rows sees one that moves for a moment, and records that all arrive at once', async () => {
+  const page = await (await demo.visitor()).empty();
+  const row = (id: string) => `<tr><td><code>${id}</code><span class="mark">Pending</span></td></tr>`;
+  await page.setContent(`<table class="sync">${row('a')}${row('b')}</table>`);
+  const seen = await watchRows(page);
+  await page.evaluate(`new Promise((done) => {
+    const [first] = document.querySelectorAll('tr');
+    first.style.height = '200px';
+    setTimeout(() => { first.style.height = ''; document.querySelectorAll('.mark').forEach((m) => m.textContent = 'In sync'); done(); });
+  })`);
+  const looks = await seen();
+  expect(looks.map((l) => l.pending)).toEqual([2, 2, 0]);
+  expect(looks[1]!.places).not.toEqual(looks[0]!.places);
+  expect(looks[2]!.places).toEqual(looks[0]!.places);
+});
+
+test('what a failed test says: the step it was in, and its page, or that there was none yet', async () => {
+  const steps = noteSteps();
+  try {
+    expect(await steps.report([])).toContain('the browser had not given a page yet');
+    const page = await (await demo.visitor()).empty();
+    await page.setContent('<p>What it shows</p>');
+    void page.getByRole('button', { name: 'Not there' }).click().catch(() => {});
+    expect(await steps.report([page])).toMatch(/^it was in this step, for \d+\.\d s: locator\.click .*Not there.* \(break-it\.test\.ts:\d+\)\nthe page when it stopped: about:blank\nWhat it shows$/);
+    // A page whose server does not answer.
+    let stop = () => {};
+    await page.route('**/never', (r) => { stop = () => void r.abort(); });
+    const load = page.goto(`${demo.address}/never`).catch(() => {});
+    expect(await steps.report([page])).toMatch(/for \d+\.\d s: page\.goto http\S+\/never \(break-it\.test\.ts:\d+\)\nthe page when it stopped: about:blank\n/);
+    stop();
+    await load;
+    steps.forget();
+    await page.title();
+    expect(await steps.report([page])).toMatch(/^its last step, ended \d+\.\d s before: page\.title /);
+  } finally {
+    steps.stop();
   }
 });

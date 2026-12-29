@@ -2,7 +2,7 @@
 import { expect, test } from 'vitest';
 import { inView, LONG, SIDEWAYS, soon, startDemo } from './start-demo.ts';
 
-const demo = startDemo();
+const demo = startDemo([1, 1, 2, 1, 1, 1, 1]);
 
 test('a late answer to an earlier press leaves the refusal of a later one, and a change pressed after it clears it', { timeout: 60_000 }, async () => {
   const { page, button, alerts } = await (await demo.visitor()).tab('break-it');
