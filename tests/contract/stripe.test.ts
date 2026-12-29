@@ -200,6 +200,23 @@ describe('stripe client against the simulated Stripe: webhooks', () => {
     });
   });
 
+  it('lists the endpoints without their secrets, makes one only once under one key, and deletes one', async () => {
+    const { sim, client, attempts } = setup();
+    const url = 'https://slipway.test/webhooks/stripe/t1';
+    const first = await client.createWebhookEndpoint(url, ['customer.created'], 'key-1');
+    expect(await client.createWebhookEndpoint(url, ['customer.created'], 'key-1')).toEqual(first);
+    const second = await client.createWebhookEndpoint(url, ['customer.created'], 'key-2');
+    const { data } = await client.listWebhookEndpoints();
+    expect(data).toMatchObject([{ id: second.id, url, status: 'enabled' }, { id: first.id, url, status: 'enabled' }]);
+    expect(JSON.stringify(data)).not.toContain('whsec_');
+    await client.deleteWebhookEndpoint(first.id);
+    expect((await client.listWebhookEndpoints()).data.map((e) => e.id)).toEqual([second.id]);
+    expect(attempts.at(-2)!.route).toBe('DELETE /v1/webhook_endpoints/:id');
+    expect(await providerError(client.deleteWebhookEndpoint(first.id))).toMatchObject({ status: 404, errorClass: 'not_found' });
+    sim.admin.createCustomer({ email: 'hook@quillfern.test' });
+    expect(sim.admin.dueDeliveries()).toHaveLength(1);
+  });
+
   it('after the secret is rotated, the returned secret no longer verifies', async () => {
     const { clock, sim, client } = setup();
     const endpoint = await client.createWebhookEndpoint('https://slipway.test/webhooks/stripe/t1', ['customer.created']);

@@ -41,6 +41,8 @@ agreed wire format; the points below are where that format left a choice, and wh
   parser's message quotes the body, which may echo the key. An empty 2xx body gives `undefined`.
 - **`updateCustomer` needs an idempotency key** and throws a plain `Error` without one, before anything is sent. The caller
   makes the key, keeps it with the change and sends the same one on every retry. Stripe advises against personal data in it.
+- **`createWebhookEndpoint` takes an idempotency key too**, optional. The same key gives the first answer again, secret included,
+  also when that endpoint was deleted since: after a delete, use a new key.
 - **A transport that throws something other than `TransportError`** becomes class `unknown`, status `null`,
   with the original error as `cause`.
 - **Header names are trusted to be lower-case**, as the `Transport` contract says. They are not normalised.
