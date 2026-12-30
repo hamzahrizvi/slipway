@@ -179,13 +179,13 @@ describe('hubspot client against the simulated HubSpot: how failures surface', (
     sim.admin.archiveProperty('contacts', 'firstname');
 
     const onUpsert = await providerError(client.upsert('contacts', 'email', 'drift@quillfern.test', { email: 'drift@quillfern.test', firstname: 'Dee' }));
-    expect(onUpsert).toMatchObject({ status: 400, errorClass: 'validation', code: 'PROPERTY_DOESNT_EXIST', detail: { property: 'firstname' } });
+    expect(onUpsert).toMatchObject({ status: 400, errorClass: 'validation', code: 'PROPERTY_DOESNT_EXIST', detail: { properties: ['firstname'] } });
     expect(attempts.at(-1)).toMatchObject({
       route: 'POST /crm/v3/objects/contacts/batch/upsert', status: 400, errorClass: 'validation', code: 'PROPERTY_DOESNT_EXIST',
     });
 
     const onUpdate = await providerError(client.update('contacts', id, { firstname: 'Dee' }));
-    expect(onUpdate).toMatchObject({ status: 400, errorClass: 'validation', code: 'PROPERTY_DOESNT_EXIST', detail: { property: 'firstname' } });
+    expect(onUpdate).toMatchObject({ status: 400, errorClass: 'validation', code: 'PROPERTY_DOESNT_EXIST', detail: { properties: ['firstname'] } });
   });
 
   it('an archived idProperty is the same PROPERTY_DOESNT_EXIST', async () => {
@@ -193,9 +193,9 @@ describe('hubspot client against the simulated HubSpot: how failures surface', (
     await client.createProperty('deals', { ...PI_PROP, hasUniqueValue: true });
     sim.admin.archiveProperty('deals', PI_PROP.name);
     const e = await providerError(client.upsert('deals', PI_PROP.name, 'pi_1', { dealname: 'Order 1' }));
-    expect(e).toMatchObject({ status: 400, errorClass: 'validation', code: 'PROPERTY_DOESNT_EXIST', detail: { property: PI_PROP.name } });
+    expect(e).toMatchObject({ status: 400, errorClass: 'validation', code: 'PROPERTY_DOESNT_EXIST', detail: { properties: [PI_PROP.name] } });
     const onGet = await providerError(client.get('deals', 'pi_1', ['dealname'], PI_PROP.name));
-    expect(onGet).toMatchObject({ status: 400, errorClass: 'validation', code: 'PROPERTY_DOESNT_EXIST', detail: { property: PI_PROP.name } });
+    expect(onGet).toMatchObject({ status: 400, errorClass: 'validation', code: 'PROPERTY_DOESNT_EXIST', detail: { properties: [PI_PROP.name] } });
   });
 
   it('an email conflict is conflict with the existing id', async () => {
@@ -226,16 +226,16 @@ describe('hubspot client against the simulated HubSpot: other drift', () => {
     const { sim, client } = setup();
     sim.admin.renameProperty('contacts', 'firstname', 'given_name');
     const e = await providerError(client.upsert('contacts', 'email', 'rn@quillfern.test', { email: 'rn@quillfern.test', firstname: 'Ren' }));
-    expect(e).toMatchObject({ status: 400, errorClass: 'validation', code: 'PROPERTY_DOESNT_EXIST', detail: { property: 'firstname' } });
+    expect(e).toMatchObject({ status: 400, errorClass: 'validation', code: 'PROPERTY_DOESNT_EXIST', detail: { properties: ['firstname'] } });
     expect(sim.admin.snapshot().contacts).toEqual([]);
     expect(await client.upsert('contacts', 'email', 'rn@quillfern.test', { email: 'rn@quillfern.test', given_name: 'Ren' })).toMatchObject({ created: true });
   });
 
-  it('two missing properties in one write: the error names the first one sent', async () => {
+  it('two missing properties in one write: the error names both', async () => {
     const { sim, client } = setup();
     sim.admin.archiveProperty('contacts', 'firstname');
     const e = await providerError(client.upsert('contacts', 'email', 'two@quillfern.test', { firstname: 'A', no_such_field: 'B' }));
-    expect(e).toMatchObject({ code: 'PROPERTY_DOESNT_EXIST', detail: { property: 'firstname' } });
+    expect(e).toMatchObject({ code: 'PROPERTY_DOESNT_EXIST', detail: { properties: ['firstname', 'no_such_field'] } });
   });
 
   it('a token read through a function is picked up after a reconnect', async () => {

@@ -59,7 +59,7 @@ every start gives `slipway_app` that password and leaves `slipway_lab` without o
 | `jobs` | The queue | `kind`, `object_key`, `state` (`ready`, `running`, `done`, `dead`), `run_at`, `attempts`, `locked_by`, `locked_at`, `last_error`, `diagnosed` (a dead job that has raised its incident); unique partial index on `(tenant_id, kind, object_key) where state = 'ready'` |
 | `links` | Stripe id to HubSpot id | unique `(tenant_id, stripe_type, stripe_id)`; `synced_at`; `email_held_by`, the contact that has a customer's email, and `synced_hash`, a hash of the email seen on it then; `remembered`, what each side held at the last sync (see Two-way rules) |
 | `attempts` | Every outbound call, except the regular look at HubSpot's list of fields while HubSpot answers (see Two-way rules). Those of the lasting customer are kept for 30 days | the `Attempt` type plus `tenant_id`, `job_id` |
-| `incidents` | Open and past findings | `cause`, `side`, `provider`, `state` (`open`, `recovering`, `resolved`), `detected_at`, `resolved_at`, `summary`, `fix` |
+| `incidents` | Open and past findings | `cause`, `side`, `provider`, `state` (`open`, `recovering`, `resolved`), `detected_at`, `resolved_at`, `summary`, `fix`, `missing_fields` (see Removed fields) |
 | `gate_results` | Go-live checklist | `gate`, `passed`, `evidence jsonb`, `checked_at` |
 | `imports` | The history import, one per customer | `state` (`running`, `stopped`, `finished`), `customers_done`, `payments_done`, and its place: `phase` and `page` (see History import) |
 | `audit_log` | Who did what | append-only: a trigger refuses `UPDATE` and `DELETE` |
@@ -116,11 +116,27 @@ is never touched.
   file, checked in the same transaction: one saved while a call with the old one was under way is tried at once. `rate_limit` sets `not_before`. Repeated `server` or
   `timeout` errors open the circuit (`paused_outage`) and a single probe job closes it: a failed probe is let go of and the next one planned in one transaction, and the
   tick plans one for any paused connection that has none waiting or running. A `validation` error
-  naming a property pauses that flow only.
+  naming a property pauses that flow only (see Removed fields).
 
 - The sweep leaves an event alone for 30 seconds, because its webhook may still be on the way, and never looks
   further back than the moment the customer connected. It asks for the five kinds of event that Slipway follows
   (`STRIPE_EVENTS`): Stripe has many more, which are never sent to us and so are not missed.
+
+## Removed fields
+
+When HubSpot refuses a call because it does not have a field that the call names (`PROPERTY_DOESNT_EXIST`), `SCHEMA_DRIFT` opens.
+
+- **It names every such field** as HubSpot calls it, and says whether it is a contact or a deal field: in the summary, the
+  advice, its line in Activity and, while it is open, the runbook. The advice is to restore the old field, because a new one with
+  the same name starts empty.
+- **There is one open incident,** and a field that goes missing later is added to it, in the summary and the advice. A field that
+  is back is not taken off it while another is still missing. Activity's line stays as it was when the incident opened.
+- **It speaks of refused calls and not of writes,** because looking up a contact by `stripe_customer_id` can be refused too. So while
+  that field is missing the incident also opens for a customer that was deleted in Stripe and never reached HubSpot.
+- **When HubSpot's answer names no field,** the incident opens too and says so, for the kind of record that the call was about. A
+  name that a later answer gives for that kind takes its place.
+- **Only field names are kept of that answer,** in `attempts.missing_fields` and `incidents.missing_fields`, and only names that the
+  refused call itself sent. HubSpot's text can quote a customer's details; none of it is kept.
 
 ## Trouble at Stripe itself
 
@@ -324,7 +340,7 @@ HubSpot allows one contact per email; Stripe allows any number of customers with
   where the difference counts: before a customer without a contact of its own on file shares another one's, before a new
   customer takes an email that such a customer has in Stripe too (ten of them at most), and when such a customer is
   deleted, so that its contact is marked. A deleted customer that never reached HubSpot gets no contact and raises no
-  incident.
+  incident, except while `stripe_customer_id` itself is missing in HubSpot (see Removed fields).
 - When the customer that changes email was itself sharing a contact, it gets one of its own, and it does not go first: if a
   new customer has the new email too, the one whose job runs first has its details on the contact and the other shares it. So
   whose details stand can depend on the order of the jobs, and a fault can change that order.
@@ -553,9 +569,10 @@ is listed with the reason, after a check of the calls, webhooks and jobs that Sl
 named fails the pair, and the command exits 1.
 `--pair <seed>` plays one pair again.
 
-How the diagnosis tells lost answers from an outage: an answer that is no server error, "not found" and a refused login
-included, shows that HubSpot is up, so timeouts beside one are `AMBIGUOUS_TIMEOUT`. With nothing but timeouts it waits a minute
-for such an answer. When a worker stopped while it held the test call, nobody asked HubSpot: the minute starts again once that call
+How the diagnosis tells lost answers from an outage: an answer that is no server error, "not found", a refused login and a call
+refused with 402 or 423 included, shows that HubSpot is up, so timeouts beside one are `AMBIGUOUS_TIMEOUT`. An answer that could
+not be read, or one with any other status that has no class, shows nothing: a gateway in front of HubSpot can give it. With
+nothing but timeouts it waits a minute for an answer. When a worker stopped while it held the test call, nobody asked HubSpot: the minute starts again once that call
 is taken back, so an outage that shows as nothing but timeouts is then named a good minute later.
 
 ## Random stories

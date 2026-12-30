@@ -85,9 +85,9 @@ export async function clientsFor(deps: EngineDeps, tenantId: TenantId, jobId: st
   const onAttempt = async (a: Attempt) => {
     await withTenant(deps.sql, tenantId, async (tx) => {
       await tx`
-        insert into attempts (tenant_id, job_id, provider, route, status, error_class, code, latency_ms, at, diagnosed)
+        insert into attempts (tenant_id, job_id, provider, route, status, error_class, code, latency_ms, at, diagnosed, missing_fields)
         values (${tenantId}, ${jobId}, ${a.provider}, ${a.route}, ${a.status}, ${a.errorClass}, ${a.code},
-          ${Math.round(a.latencyMs)}, ${a.at}, ${diagnosed})`;
+          ${Math.round(a.latencyMs)}, ${a.at}, ${diagnosed}, ${a.missingFields ?? []})`;
       if (a.errorClass !== 'auth' || diagnosed) return;
       const [conn] = await tx<{ secrets_encrypted: Buffer }[]>`
         select secrets_encrypted from connections where provider = ${a.provider} for update`;
@@ -389,11 +389,11 @@ export function createHandlers(deps: EngineDeps) {
     return { stripe: all(props), hubspot: all(has), absent, removed };
   };
 
-  /** For a write that HubSpot refused because a field no longer exists. Always throws `e` again. */
+  /** For a write that HubSpot refused because fields no longer exist. Always throws `e` again. */
   // ponytail: reads all of the customer's links of this type each time such a write is refused, once a minute for a job.
   const fieldGone = (tenantId: TenantId, stripeType: string) => async (e: unknown): Promise<never> => {
-    const field = e instanceof ProviderError && e.code === 'PROPERTY_DOESNT_EXIST' ? (e.detail as { property: string | null }).property : null;
-    if (field) await withTenant(sql, tenantId, (tx) => forgetField(tx, stripeType, field, null));
+    const fields = e instanceof ProviderError && e.code === 'PROPERTY_DOESNT_EXIST' ? (e.detail as { properties: string[] }).properties : [];
+    if (fields.length) await withTenant(sql, tenantId, async (tx) => { for (const f of fields) await forgetField(tx, stripeType, f, null); });
     throw e;
   };
 
@@ -862,6 +862,7 @@ export function createSyncEngine(deps: EngineDeps, tenants: TenantId[]): SyncEng
           // `moot`: under way when Stripe refused the key, and failed in another way. Only the key matters by then.
           const unread = await tx<(Attempt & { id: string; record: string | null; moot: boolean | null })[]>`
             select a.id, a.provider, a.route, a.status, a.error_class as "errorClass", a.code, a.latency_ms as "latencyMs", a.at,
+              a.missing_fields as "missingFields",
               case when j.kind in ('customer', 'payment') then j.object_key end as record,
               a.provider = 'stripe' and a.error_class <> 'auth' and a.at >= (
                 select ${refusedAt(tx)} from connections c where c.tenant_id = ${id} and c.provider = 'stripe') as moot
@@ -901,6 +902,9 @@ export function createSyncEngine(deps: EngineDeps, tenants: TenantId[]): SyncEng
             update jobs set diagnosed = true
             where tenant_id = ${id} and state = 'dead' and not diagnosed and kind in ('customer', 'payment')
             returning object_key as record, last_error as error, attempts, seq`;
+          // The incident says which fields are missing, and the ones it names already stand in calls that were read before.
+          const [drift] = attempts.some((a) => a.code === 'PROPERTY_DOESNT_EXIST') ? await tx<{ fields: string[] }[]>`
+            select missing_fields as fields from incidents where tenant_id = ${id} and cause = 'SCHEMA_DRIFT' and state <> 'resolved'` : [];
           const evidence: Evidence = {
             attempts: attempts.filter((a) => !a.moot),
             webhookRejections: refused.map((r) => ({ ...r, reason: 'bad_signature' })),
@@ -914,6 +918,7 @@ export function createSyncEngine(deps: EngineDeps, tenants: TenantId[]): SyncEng
             ],
             emailConflicts: [...conflicts],
             givenUp: dead.toSorted((a, b) => Number(a.seq) - Number(b.seq)),
+            missingFields: drift?.fields ?? [],
           };
           const findings = diagnose(evidence);
           for (const f of findings) {
@@ -925,20 +930,21 @@ export function createSyncEngine(deps: EngineDeps, tenants: TenantId[]): SyncEng
               continue;
             }
             // Still happening: the open incident takes the new records in, and is open again if a replay was under way.
-            // A give-up has an incident per record, which takes the newest error.
+            // A give-up has an incident per record, which takes the newest error. One for removed fields names them all.
             const open = f.cause === 'GAVE_UP'
               ? await tx`
                 update incidents set side = ${f.side}, provider = ${f.provider}, summary = ${f.summary}, state = 'open'
                 where tenant_id = ${id} and cause = ${f.cause} and affected = ${f.records}::text[]
                   and state <> 'resolved' returning id`
               : await tx`
-                update incidents set affected = ${merged(tx, f.records)}, state = 'open'
+                update incidents set affected = ${merged(tx, f.records)}, state = 'open'${f.missingFields
+                  ? tx`, summary = ${f.summary}, fix = ${f.fix}, missing_fields = ${f.missingFields}` : tx``}
                 where tenant_id = ${id} and cause = ${f.cause} and coalesce(provider, '') = ${f.provider ?? ''}
                   and state <> 'resolved' returning id`;
             if (open.length) continue;
             await tx`
-              insert into incidents (tenant_id, cause, side, provider, detected_at, summary, fix, affected)
-              values (${id}, ${f.cause}, ${f.side}, ${f.provider}, ${now}, ${f.summary}, ${f.fix}, ${f.records})`;
+              insert into incidents (tenant_id, cause, side, provider, detected_at, summary, fix, affected, missing_fields)
+              values (${id}, ${f.cause}, ${f.side}, ${f.provider}, ${now}, ${f.summary}, ${f.fix}, ${f.records}, ${f.missingFields ?? []})`;
           }
           // While we may not call a provider, every record that waits for it is affected, not only the ones whose call failed.
           await tx`

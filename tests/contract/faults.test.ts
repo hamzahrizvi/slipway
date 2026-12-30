@@ -40,7 +40,7 @@ async function setup(seed = 11) {
 }
 
 const evidence = (part: Partial<Evidence>): Evidence => ({
-  attempts: [], webhookRejections: [], duplicateDeliveries: [], outOfOrderEvents: [], sweepRecovered: [], expiredLeases: [], openCircuits: [], emailConflicts: [], givenUp: [], ...part,
+  attempts: [], webhookRejections: [], duplicateDeliveries: [], outOfOrderEvents: [], sweepRecovered: [], expiredLeases: [], openCircuits: [], emailConflicts: [], givenUp: [], missingFields: [], ...part,
 });
 
 /** The findings must name exactly the cause, side and provider the answer key holds for this fault. */
@@ -129,8 +129,8 @@ describe('hubspot faults: what the client records is what the diagnosis rules re
     await w.hubspot.upsert('contacts', 'email', contact.email, contact);
     w.faults.inject('schema_drift');
     const e = await providerError(w.hubspot.upsert('contacts', 'email', contact.email, contact));
-    expect(e).toMatchObject({ status: 400, errorClass: 'validation', code: 'PROPERTY_DOESNT_EXIST', detail: { property: 'firstname' } });
-    expect(w.attempts.at(-1)).toMatchObject({ provider: 'hubspot', status: 400, errorClass: 'validation', code: 'PROPERTY_DOESNT_EXIST' });
+    expect(e).toMatchObject({ status: 400, errorClass: 'validation', code: 'PROPERTY_DOESNT_EXIST', detail: { properties: ['firstname'] } });
+    expect(w.attempts.at(-1)).toMatchObject({ provider: 'hubspot', status: 400, errorClass: 'validation', code: 'PROPERTY_DOESNT_EXIST', missingFields: ['firstname'] });
     expectDiagnosed('schema_drift', evidence({ attempts: w.attempts }));
     // A write that does not name the archived property still works.
     expect(await w.hubspot.upsert('contacts', 'email', contact.email, { email: contact.email })).toMatchObject({ created: false });

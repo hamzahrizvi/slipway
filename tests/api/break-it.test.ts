@@ -90,11 +90,20 @@ it('Field removed: the next payment raises one incident that names it, and switc
   expect(raised).toHaveLength(1);
   expect(raised[0]).toMatchObject({ cause: 'SCHEMA_DRIFT', state: 'open', affected: [payment.id] });
   expect(v.dealNames(payment.id)).toEqual([]);
+  const named = 'the deal field "dealname"';
+  expect(raised[0].summary).toContain(named);
+  expect(raised[0].fix).toMatch(new RegExp(`^Restore ${named}.* a new field with the same name starts empty`));
+  expect((await v.call('GET', '/api/lab')).feed.find((l: Line) => l.incidentId === raised[0].id).text)
+    .toBe(`Slipway noticed: A mapped field was removed or changed. ${raised[0].summary}`);
+  const runbook = async () => (await app.inject({ url: '/api/golive/documents/runbook', headers: { cookie: v.cookie } })).body.replace(/&#(\d+);/g, (_, n) => String.fromCharCode(n));
+  expect(await runbook()).toMatch(new RegExp(`Open incident since [^<]*${raised[0].summary}[^<]*${payment.id}`));
+  expect(await runbook()).toContain('HubSpot refused calls because the deal field "example_field" no longer exists there.');
 
   await v.call('DELETE', '/api/lab/faults/schema_drift');
   await v.wait(90_000);
   expect(v.dealNames(payment.id)).toEqual([payment.description]);
   expect(await v.call('GET', '/api/incidents')).toMatchObject([{ cause: 'SCHEMA_DRIFT', state: 'resolved' }]);
+  expect(await runbook()).not.toContain(named);
   expect(await v.unsynced()).toEqual([]);
 }, 60_000);
 

@@ -81,11 +81,11 @@ function testReport(gates: Gate[], runs: Run[]): string {
 const at = new Date(0);
 const NONE: Evidence = {
   attempts: [], webhookRejections: [], duplicateDeliveries: [], outOfOrderEvents: [], sweepRecovered: [], expiredLeases: [],
-  openCircuits: [], emailConflicts: [], givenUp: [],
+  openCircuits: [], emailConflicts: [], givenUp: [], missingFields: [],
 };
 const event = { provider: 'stripe', eventId: 'evt', at } as const;
-const failed = (errorClass: Attempt['errorClass'], code: string | null = null): Partial<Evidence> => ({
-  attempts: [{ provider: 'hubspot', route: '', status: null, errorClass, code, latencyMs: 0, at }],
+const failed = (errorClass: Attempt['errorClass'], code: string | null = null, more: Partial<Attempt> = {}): Partial<Evidence> => ({
+  attempts: [{ provider: 'hubspot', route: '', status: null, errorClass, code, latencyMs: 0, at, ...more }],
 });
 /**
  * The least evidence that makes the diagnosis name each cause. The runbook's advice is what the rules answer to it,
@@ -94,7 +94,7 @@ const failed = (errorClass: Attempt['errorClass'], code: string | null = null): 
 const EXAMPLES: Record<Cause, Partial<Evidence>> = {
   AUTH_EXPIRED: failed('auth'),
   SIGNATURE_MISMATCH: { webhookRejections: [{ provider: 'stripe', reason: 'bad_signature', at }] },
-  SCHEMA_DRIFT: failed('validation', 'PROPERTY_DOESNT_EXIST'),
+  SCHEMA_DRIFT: failed('validation', 'PROPERTY_DOESNT_EXIST', { route: 'PATCH /crm/v3/objects/deals/:id', missingFields: ['example_field'] }),
   EMAIL_CONFLICT: { emailConflicts: [{ record: '' }] },
   GAVE_UP: { givenUp: [{ record: 'cus_example', error: 'hubspot validation VALIDATION_ERROR', attempts: MAX_ATTEMPTS }] },
   PROVIDER_OUTAGE: { ...failed('server'), openCircuits: ['hubspot'] },
@@ -110,7 +110,7 @@ interface Now {
   liveAt: Date | null;
   accounts: string | null;
   connections: Awaited<ReturnType<typeof connectionStates>>;
-  open: { cause: Cause; detected_at: Date; affected: string[] }[];
+  open: { cause: Cause; detected_at: Date; affected: string[]; summary: string; missing_fields: string[] }[];
   dead: { object_key: string; last_error: string | null }[];
   /** Whose records they are, by Stripe id. */
   about: Record<string, string>;
@@ -134,7 +134,7 @@ function runbook(now: Now): string {
     ].join(' ')),
   ])}
   <h2>What needs attention, as of this document</h2>${now.open.length || now.dead.length ? ul([
-    ...now.open.map((i) => `Open incident since ${when(i.detected_at)}: ${h(CAUSE_TITLES[i.cause])}. Records: ${i.affected.map(named).join(', ') || 'none'}.`),
+    ...now.open.map((i) => `Open incident since ${when(i.detected_at)}: ${h(CAUSE_TITLES[i.cause])}.${i.missing_fields.length ? ` ${h(i.summary)}` : ''} Records: ${i.affected.map(named).join(', ') || 'none'}.`),
     ...now.dead.map((j) => `Given up after ${MAX_ATTEMPTS} attempts: ${named(j.object_key)}: ${h(j.last_error ?? 'no error recorded')}.`),
   ]) : '<p>Nothing.</p>'}
   <h2>When something goes wrong</h2><p>The Incidents page names the cause. What each one looks like and what to do:</p>
@@ -163,7 +163,7 @@ export async function renderDocument(sql: Sql, clock: Clock, tenantId: TenantId,
       const runs = await tx<Run[]>`select gate, passed, evidence->>'text' as text, checked_at from gate_results order by id`;
       return ['Test report', testReport(gates, runs), t!] as const;
     }
-    const open = await tx<Now['open']>`select cause, detected_at, affected from incidents where state <> 'resolved' order by detected_at`;
+    const open = await tx<Now['open']>`select cause, detected_at, affected, summary, missing_fields from incidents where state <> 'resolved' order by detected_at`;
     // Only while it still matters: a later job for the same record that went through settles it.
     const dead = await tx<Now['dead']>`
       select distinct on (object_key) object_key, last_error from jobs d where state = 'dead'

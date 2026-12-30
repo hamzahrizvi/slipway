@@ -1,7 +1,7 @@
 import * as fc from 'fast-check';
 import { describe, expect, it } from 'vitest';
 import { ProviderError, TransportError } from '../../src/core/types.ts';
-import type { Attempt, Clock, HttpRequest, HttpResponse, Transport } from '../../src/core/types.ts';
+import type { Attempt, Clock, HttpRequest, HttpResponse, HubSpotClient, Transport } from '../../src/core/types.ts';
 import { createHubSpotClient } from '../../src/providers/hubspot.ts';
 import { createStripeClient } from '../../src/providers/stripe.ts';
 
@@ -203,8 +203,36 @@ describe('HubSpot error details', () => {
     const h = harness(res(400, { status: 'error', message, correlationId: 'c-2', category: 'VALIDATION_ERROR' }));
     const err = await failure(h.hubspot.upsert('contacts', 'stripe_customer_id', 'cus_1', { stripe_plan: 'pro' }));
     expect(err).toMatchObject({ status: 400, errorClass: 'validation', code: 'PROPERTY_DOESNT_EXIST' });
-    expect(err.detail).toEqual({ property: 'stripe_plan' });
-    expect(h.attempts[0]).toMatchObject({ route: 'POST /crm/v3/objects/contacts/batch/upsert', code: 'PROPERTY_DOESNT_EXIST' });
+    expect(err.detail).toEqual({ properties: ['stripe_plan'] });
+    expect(h.attempts[0]).toMatchObject({ route: 'POST /crm/v3/objects/contacts/batch/upsert', code: 'PROPERTY_DOESNT_EXIST', missingFields: ['stripe_plan'] });
+  });
+
+  const NAMING: [string, (hubspot: HubSpotClient) => Promise<unknown>][] = [
+    ['upsert', (c) => c.upsert('deals', 'pi_id', 'pi_1', { plan: 'pro', email: 'a@b.test' })],
+    ['update', (c) => c.update('deals', '1', { pi_id: 'pi_1', plan: 'pro', email: 'a@b.test' })],
+    ['search', (c) => c.search('deals', 'pi_id', 'pi_1', ['plan'])],
+    ['get', (c) => c.get('deals', 'pi_1', ['plan'], 'pi_id')],
+    ['getMany', (c) => c.getMany('deals', ['1'], ['pi_id', 'plan'])],
+  ];
+  it.each(NAMING)('%s: of an answer about missing properties only the names that the call sent are kept', async (_, call) => {
+    const list = [
+      { name: 'pi_id', error: 'PROPERTY_DOESNT_EXIST' }, { name: 'a@b.test', error: 'PROPERTY_DOESNT_EXIST' }, null,
+      { name: 'email', error: 'INVALID_EMAIL' }, { name: 'plan', error: 'PROPERTY_DOESNT_EXIST' }, { name: 'plan', error: 'PROPERTY_DOESNT_EXIST' },
+    ];
+    const h = harness(res(400, { message: `a@b.test was refused: ${JSON.stringify(list)}`, category: 'VALIDATION_ERROR' }));
+    expect((await failure(call(h.hubspot))).detail).toEqual({ properties: ['pi_id', 'plan'] });
+    expect(h.attempts[0]!.missingFields).toEqual(['pi_id', 'plan']);
+  });
+
+  it.each(['no list: PROPERTY_DOESNT_EXIST', 'cut off: [{"error":"PROPERTY_DOESNT_EXIST","name":"pl'])('names no property when the answer does not: "%s"', async (message) => {
+    const h = harness(res(400, { message, category: 'VALIDATION_ERROR' }));
+    expect(await failure(h.hubspot.update('contacts', '1', { plan: 'pro' }))).toMatchObject({ code: 'PROPERTY_DOESNT_EXIST', detail: { properties: [] } });
+  });
+
+  it('keeps nothing else of an answer that has it as its category', async () => {
+    const h = harness(res(400, { category: 'PROPERTY_DOESNT_EXIST', message: 'a@b.test was refused', properties: ['a@b.test'] }));
+    expect((await failure(h.hubspot.update('contacts', '1', { plan: 'pro' }))).detail).toEqual({ properties: [] });
+    expect(h.attempts[0]!.missingFields).toEqual([]);
   });
 
   it('keeps the category and the whole body for any other 400', async () => {
