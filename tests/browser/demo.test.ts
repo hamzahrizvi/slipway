@@ -41,7 +41,7 @@ test('a visitor takes the customer live, breaks the connection, puts it right an
 
   // Not live yet: a change is stored and waits.
   await page.goto(`${demo.address}#/break-it`);
-  await see(/This customer is not live yet/);
+  await see(/Your company is not live yet/);
   await add('Early Example', 'early@example.test');
   await customer('Early Example').getByText('Pending').waitFor();
 

@@ -358,9 +358,17 @@ HubSpot allows one contact per email; Stripe allows any number of customers with
   runs only when every gate before it has passed. Every run is kept in `gate_results`.
 - A result counts only while everything before it is older. Running a check again undoes what came after it, the
   sign-off included.
-- The dry run reads up to 20 of the newest records and writes nothing. The test run writes those records with the same
-  handlers that real events use, reads them back and compares every field. When a record shares a contact that waits for
-  the email of an older customer, that customer is synced with it, because no job runs before go-live.
+- The dry run lists up to 20 of the newest records, and with them the older customers they bring along: the one who paid
+  a listed payment, and the one whose contact a listed customer shares. It writes nothing. `src/golive/preview.ts` plays the
+  steps of the sync on what HubSpot holds, so keep the two alike. For a contact or deal that is there already it names
+  every mapped field that would change, with its value now and afterwards. A customer costs it at most two calls to
+  HubSpot, and one to Stripe when it is not among the newest hundred.
+- The test run writes the records that the dry run listed (their ids are in its evidence) and no others, with the same
+  handlers that real events use, reads them back and compares every field. A listed customer can turn out to share the
+  contact of an older one that the dry run could not know of. The test run then stops before it touches that contact, and the
+  checklist goes back to the dry run, which now finds it.
+- The test report shows the details of the dry run that counts, of every run that failed, and of every earlier dry run: once a
+  test run has written, only that one knows what the contacts held before.
 - Going live runs the four read-only checks once more. If one fails, the checklist goes back to that gate.
 - The checks' own failed calls are reported by the gate and raise no incident.
 
@@ -479,7 +487,7 @@ TLS adds to the bytes:
 | Refresh of Break it | 6 when something happened since the last one, otherwise 0 |
 | A new visitor's customer | 36 |
 | Checks: credentials, permissions, required fields, mapping | 36, 48, 36, 84 |
-| Checks: dry run, test run, sign-off, live | 256, 950, 25, 135 |
+| Checks: dry run, test run, sign-off, live | 232, 990, 25, 135 (the first two measured anew on 30 December) |
 | One payment | 6 for the request and 68 to bring it to HubSpot |
 
 ## The lasting customer

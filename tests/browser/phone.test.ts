@@ -1,8 +1,8 @@
 // Incidents and documents on a phone.
 import { expect, test } from 'vitest';
-import { inView, SIDEWAYS, startDemo } from './start-demo.ts';
+import { inView, LONG, SIDEWAYS, startDemo } from './start-demo.ts';
 
-const demo = startDemo([1, 1]);
+const demo = startDemo([1, 1, 1]);
 
 test('on a phone: a wrong signature is waited for, then its incident leads to the button that ends it, and the card names it meanwhile', { timeout: 150_000 }, async () => {
   const { page, button, goTo } = await demo.live({ width: 390, height: 844 }, 11, 8);
@@ -105,4 +105,34 @@ test('names what waits as it was typed, and the documents and the score fit a ph
     });
     expect(backwards, JSON.stringify(name)).toEqual([]);
   }
+});
+
+test('what the dry run says of each record can be read on a phone, on Go-live and after the sign-off in the test report', { timeout: 60_000 }, async () => {
+  const { page, button, goTo } = await (await demo.visitor({ width: 390, height: 844 })).tab('break-it');
+  await page.getByText('Your company is not live yet').waitFor();
+  await page.getByRole('textbox', { name: 'Name', exact: true }).fill(LONG);
+  await button('Add customer').click();
+  await page.getByRole('row').filter({ hasText: LONG }).waitFor();
+  await page.locator('form').filter({ hasText: 'Take a payment' }).getByLabel('Customer').selectOption({ label: LONG });
+  await button('Take payment').click();
+  await page.getByRole('row').filter({ hasText: '49.00 EUR' }).first().waitFor();
+  await goTo('Go-live');
+  await button('Run the remaining checks').click();
+  await page.getByLabel('Name of the person signing off').fill('Ada Example');
+  await button('Record sign-off').click();
+  await button('Go live').waitFor();
+  await page.getByText('21 lines of detail').click();
+  const over = /^cus_\w+: Ilse Brandvold, take over existing contact 101 \(stripe_customer_id: empty -> "cus_\w+", lastname: empty -> "Brandvold", phone: empty -> "555-0100"/;
+  const paid = /^pi_\w+: 49\.00 EUR from N{180} \(cus_\w+\): create a deal$/;
+  const look = async (where: string) => {
+    for (const line of [over, paid]) {
+      const it = page.getByRole('listitem').filter({ hasText: line }).last();
+      await it.scrollIntoViewIfNeeded();
+      expect(await it.isVisible(), where).toBe(true);
+    }
+    expect(await page.evaluate(SIDEWAYS), where).toBe(0);
+  };
+  await look('Go-live');
+  await page.goto(new URL('/api/golive/documents/test-report', demo.address).href);
+  await look('test report');
 });

@@ -188,7 +188,7 @@ function Home() {
         Slipway connects a company's Stripe to its HubSpot, takes the connection through a go-live checklist, and recovers when something
         breaks, without losing or duplicating a record.
       </p>
-      <p>It is for the people who connect a customer's systems and have to answer when a payment does not arrive.</p>
+      <p>It is for the people who connect a company's systems and have to answer when a payment does not arrive.</p>
       <p>
         Every company, person and payment here is invented, and Stripe and HubSpot are simulated.{' '}
         <a href="https://github.com/hamzahrizvi/slipway">Read the code on GitHub</a>.
@@ -535,7 +535,7 @@ function BreakIt({ at }: { at: string | undefined }) {
       {top}
       {!data.live && (
         <p className="note">
-          This customer is not live yet, so changes are stored but not synced. Finish the <a href="#/go-live">go-live checklist</a> first.
+          Your company is not live yet, so changes are stored but not synced. Finish the <a href="#/go-live">go-live checklist</a> first.
         </p>
       )}
 
