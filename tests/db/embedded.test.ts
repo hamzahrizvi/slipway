@@ -156,9 +156,9 @@ test("another checkout's server of another version is named, with what to do, an
 test("a server of another version on the port ends db:migrate with the same one line as a start", async () => {
   const { port } = new URL(await startDb());
   const { ends } = checkoutOn({ onTestFinished }, Number(port), 17);
-  const migrated = await ends('src/db/migrate.ts');
+  const [migrated, started] = await Promise.all([ends('src/db/migrate.ts'), ends('src/db/embedded.ts', 'start')]);
   expect(migrated).toEqual({ code: 1, stdout: '', stderr: expect.stringMatching(ONE_LINE) });
-  expect(migrated).toEqual(await ends('src/db/embedded.ts', 'start'));
+  expect(migrated).toEqual(started);
 });
 
 test('when npm ci broke off half-way, a start says in one line what to run', async () => {
