@@ -97,7 +97,7 @@ test('a server that is slow to answer is waited for, not started a second time',
 // This one and the next mostly wait, each for servers of its own, so they wait side by side.
 test.concurrent('a server that takes its time to stop is waited for, and a start meanwhile starts it again once it is down', { timeout: 120_000 }, async (t) => {
   const { home, data, run } = checkoutOn(t, await freePort());
-  copyEmptyCluster(data);
+  await copyEmptyCluster(data);
   // Before it goes, the server puts its last log away with this command: that makes the stop take 4 seconds.
   appendFileSync(path.join(data, 'postgresql.conf'), `\narchive_mode = on\narchive_command = '"${process.execPath.replaceAll('\\', '/')}" -e "setTimeout(Boolean, 4000)"'\n`);
   const file = () => readFileSync(path.join(data, 'postmaster.pid'), 'utf8').split('\n');
@@ -126,8 +126,7 @@ test.concurrent('a server that takes its time to stop is waited for, and a start
 test.concurrent("a checkout's own old server is stopped by a start and by a stop, also when npm took its files away", { timeout: 120_000 }, async (t) => {
   const port = await freePort();
   const { home, data, links, run } = checkoutOn(t, port, 17);
-  copyEmptyCluster(home);
-  copyEmptyCluster(data);
+  await Promise.all([home, data].map(copyEmptyCluster));
   const old = path.join(home, 'postmaster.pid');
   const startOld = async (on: number) => {
     expect(await pgCtl(['start', '-w', '-D', home, '-l', path.join(home, 'server.log'), '-o', `-p ${on}`])).toBe(0);
@@ -177,7 +176,7 @@ describe('one checkout', () => {
   let it: ReturnType<typeof checkoutOn>;
   beforeAll(async () => {
     it = checkoutOn({ onTestFinished: (undo) => void cleanups.push(async () => undo({} as TestContext)) }, await freePort(), MAJOR, WINDOWS);
-    copyEmptyCluster(it.data);
+    await copyEmptyCluster(it.data);
     appendFileSync(path.join(it.data, 'postgresql.conf'), '\nfsync = off\n'); // else it syncs a thousand files after each time it was killed
   }, 120_000);
   afterAll(async () => { for (const undo of cleanups) await undo(); }, 120_000);
@@ -295,7 +294,7 @@ describe('one checkout', () => {
     writeFileSync(`${it.data}.unfinished`, ''); // as a start leaves it that was killed while it made the folder
     // Making one for real takes up to two minutes on a busy PC.
     mkdirSync(path.join(it.modules, 'embedded-postgres'));
-    copyEmptyCluster(`${it.data}.whole`);
+    await copyEmptyCluster(`${it.data}.whole`);
     writeFileSync(path.join(it.modules, 'embedded-postgres/index.js'), `const { renameSync } = require('node:fs');
       module.exports = class { constructor(o) { this.to = o.databaseDir; } async initialise() { renameSync(this.to + '.whole', this.to); } };`);
     await query(await it.run('start'), (sql) => sql`select 1`);
