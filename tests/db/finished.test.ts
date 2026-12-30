@@ -13,9 +13,9 @@ beforeAll(async () => {
   db = await createTestDb();
   root = postgres(await startDb(), { max: 1 });
 });
-// The server writes out all that the run has left before it drops a database. At the end of a full run that takes 15 to 54
-// seconds, and the second test has 20 for it when the database of its process was really made.
-beforeAll(async () => { await root`checkpoint`; });
+// The server writes out all that the run has left before it drops a database. At the end of a full run that takes 15 seconds,
+// and took 97 on a slow PC, and the second test has 20 for it when the database of its process was really made.
+beforeAll(async () => { await root`checkpoint`; }, 120_000);
 afterAll(() => root?.end());
 
 const there = async (names: string[]) => (await root`select datname from pg_database where datname = any(${names})`).map((r) => r.datname);
