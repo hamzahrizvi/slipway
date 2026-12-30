@@ -5,6 +5,7 @@ minor version is made when a piece of the [roadmap](ROADMAP.md) is finished.
 
 ## Unreleased
 
+- The checks on GitHub are green again, and wide letters no longer fail a browser test
 - The incident for a removed field names the field
 - The local database starts, stops and cleans up by itself, also after it was killed
 - The first page says what Slipway is and leads a visitor to a first synced payment

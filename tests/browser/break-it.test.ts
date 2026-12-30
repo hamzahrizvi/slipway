@@ -3,7 +3,7 @@ import { expect, test } from 'vitest';
 import { inView, LONG, SIDEWAYS, soon, startDemo, watchRows } from './start-demo.ts';
 import { noteSteps } from './steps.ts';
 
-const demo = startDemo([1, 1, 1, 1, 1, 1]);
+const demo = startDemo([1, 1, 1, 1, 1, 1, 1]);
 
 test('no row moves when its copy in HubSpot gets longer or shorter by itself', { timeout: 180_000 }, async () => {
   for (const viewport of [{ width: 1280, height: 800 }, { width: 390, height: 844 }]) {
@@ -103,6 +103,22 @@ test('the watch on the rows sees one that moves for a moment, and records that a
   expect(looks.map((l) => l.pending)).toEqual([2, 2, 0]);
   expect(looks[1]!.places).not.toEqual(looks[0]!.places);
   expect(looks[2]!.places).toEqual(looks[0]!.places);
+});
+
+test('the measure of what goes sideways leaves text that is longer than its own field, and finds a page, a table, a list and a field that do', async () => {
+  const page = await (await demo.visitor({ width: 390, height: 844 })).empty();
+  const field = (width: string) => `<input value="${LONG}" style="box-sizing: border-box; width: ${width}">`;
+  const wide = 'style="width: 500px"';
+  for (const [what, html, by] of [
+    ['long text in its field', '', 0],
+    ['the page', `<div ${wide}>x</div>`, 110],
+    ['a table', `<div style="overflow-x: auto"><table ${wide}><tr><td>x</td></tr></table></div>`, 110],
+    ['a list', `<ul style="overflow-y: auto; padding: 0"><li ${wide}>x</li></ul>`, 110],
+    ['a field', field('500px'), 110],
+  ] as const) {
+    await page.setContent(`<!doctype html><body style="margin: 0">${field('100%')}${html}`);
+    expect(await page.evaluate(SIDEWAYS), what).toBe(by);
+  }
 });
 
 test('what a failed test says: the step it was in, and its page, or that there was none yet', async () => {
