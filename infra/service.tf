@@ -152,8 +152,9 @@ resource "aws_ecs_service" "app" {
     container_port = local.app_port
   }
 
-  # The old server stops before the new one starts, and there are never two: a starting server deletes the demo
-  # customers it finds, which would be those of the visitors on the old one. The demo is away for that moment.
+  # The old server stops before the new one starts, and there are never two: each keeps its visitors in its own memory, and
+  # service discovery would send a visitor's requests now to one and now to the other, which does not know that visitor and
+  # says that the demo has ended. The demo is away for that moment.
   deployment_maximum_percent         = 100
   deployment_minimum_healthy_percent = 0
   availability_zone_rebalancing      = "DISABLED" # it moves a task by starting a second one first

@@ -58,7 +58,7 @@ every start gives `slipway_app` that password and leaves `slipway_lab` without o
 | `inbox_events` | Every webhook received, and the events the sweep and the test run found in Stripe's log | unique `(tenant_id, provider, event_id)`; `disposition` (`accepted`, `duplicate`, `rejected`, `recovered`); raw body, of a rejected one only the event id it names |
 | `jobs` | The queue | `kind`, `object_key`, `state` (`ready`, `running`, `done`, `dead`), `run_at`, `attempts`, `locked_by`, `locked_at`, `last_error`, `diagnosed` (a dead job that has raised its incident); unique partial index on `(tenant_id, kind, object_key) where state = 'ready'` |
 | `links` | Stripe id to HubSpot id | unique `(tenant_id, stripe_type, stripe_id)`; `synced_at`; `email_held_by`, the contact that has a customer's email, and `synced_hash`, a hash of the email seen on it then; `remembered`, what each side held at the last sync (see Two-way rules) |
-| `attempts` | Every outbound call, except the regular look at HubSpot's list of fields while HubSpot answers (see Two-way rules) | the `Attempt` type plus `tenant_id`, `job_id` |
+| `attempts` | Every outbound call, except the regular look at HubSpot's list of fields while HubSpot answers (see Two-way rules). Those of the lasting customer are kept for 30 days | the `Attempt` type plus `tenant_id`, `job_id` |
 | `incidents` | Open and past findings | `cause`, `side`, `provider`, `state` (`open`, `recovering`, `resolved`), `detected_at`, `resolved_at`, `summary`, `fix`, `missing_fields` (see Removed fields) |
 | `gate_results` | Go-live checklist | `gate`, `passed`, `evidence jsonb`, `checked_at` |
 | `imports` | The history import, one per customer | `state` (`running`, `stopped`, `finished`), `customers_done`, `payments_done`, and its place: `phase` and `page` (see History import) |
@@ -146,7 +146,7 @@ so what changed meanwhile arrives afterwards, once. The tick goes on as always: 
 
 | At Stripe | What the sweep does | Incident |
 |---|---|---|
-| The key is refused (401, 403) | pauses the connection (`paused_auth`), also when jobs had paused it for an outage, and does not call Stripe again until a new key is entered; a new signing secret is no new key. One call tells whether the new key works | `AUTH_EXPIRED`, after one refusal |
+| The key is refused (401, 403) | pauses the connection (`paused_auth`), also when jobs had paused it for an outage, and does not call Stripe again until a new key is entered; a new signing secret is no new key. One call tells whether the new key works. Of the lasting customer the old key is tried again once an hour | `AUTH_EXPIRED`, after one refusal |
 | Rate limit (429) | sets `not_before`, for the jobs too, and waits until then | `RATE_LIMITED`, after one |
 | Server errors, no connection, timeouts | goes on asking: it is its own test call, and pauses nothing | `PROVIDER_OUTAGE`, after three sweeps in a row, or when jobs opened the circuit |
 
@@ -471,7 +471,7 @@ Without them it is the demo alone. It has been tried against the simulators behi
 
 | Setting | What it is |
 |---|---|
-| `STRIPE_SECRET_KEY` | The secret key of a Stripe sandbox, `sk_test_` or `rk_test_`. Anything else stops the start, also when the others are missing |
+| `STRIPE_SECRET_KEY` | The secret key of a Stripe sandbox, `sk_test_` or `rk_test_`. Anything else stops the start, also when the others are missing. A restricted key needs `customer_read`, `payment_intent_read`, `charge_read`, `event_read` and `webhook_write` |
 | `HUBSPOT_TOKEN` | The token of a HubSpot test account, with the scopes of the permissions check and `crm.schemas.contacts.write` and `crm.schemas.deals.write` |
 | `PUBLIC_URL` | Where the internet reaches this server. Stripe calls `/webhooks/stripe` there. Not needed on Render, which sets its own `RENDER_EXTERNAL_URL` |
 | `STRIPE_API_URL`, `HUBSPOT_API_URL` | Only for a trial: a simulator behind a web server, called instead of the real one |
@@ -480,26 +480,43 @@ They come from the environment, and spaces and line breaks around them are cut o
 what a `.env` file in the checkout sets and the environment does not; the Docker image, the tests, the score and every other
 command do not read that file. With some of the three missing a log line says which, and the server starts without this customer.
 
-- **One customer:** its id is fixed and it has no `expires_at`. Every start gives it the keys of that start and lifts a pause for a
-  refused key, because nobody can press Reconnect for it.
+- **One customer:** its id is fixed and it has no `expires_at`. A server puts the keys of its start on file when it begins to work
+  for the customer.
+- **One server works for it at a time.** It keeps one transaction open that holds a lock in the database. A server beside it, as
+  during an update, only stores the webhooks it gets, which the working one finds within 30 seconds, and looks every 20 seconds
+  whether the lock is free. It is free as soon as the working server has stopped, by itself or not, or the database has heard
+  nothing from it for 30 seconds. A server that woke up after such a silence makes no call before it has the lock again.
 - **What is on file is encrypted** with a key made from the Stripe key, so there is no further secret to keep. With another Stripe
   key it cannot be read any more, and Stripe is asked for a new signing secret.
-- **Set-up** makes our fields in HubSpot, sets the customer live and registers the webhook address, in that order. It runs beside
-  everything else and is tried again after 20 seconds, then twice as long each time, five minutes at most. There is no
-  checklist: this customer has no page, and starting the server with its keys is the word to go.
+- **Set-up** looks at the permissions, makes our fields in HubSpot, sets the customer live and registers the webhook address, in
+  that order. It runs beside everything else and is tried again after 20 seconds, then twice as long each time, five minutes at
+  most. While a permission is missing the log names it as the provider does, and the set-up is not done; once it is granted the
+  next try finishes it. There is no checklist: this customer has no page, and starting the server with its keys is the word to go.
 - **One registration at Stripe.** Stripe tells a signing secret once, so a registration for our address whose secret is not on file
   is deleted and made anew. A lost answer is asked for again under the same idempotency key. A registration that is on file, for the
-  same address and enabled, is kept, and a server that starts while another sets up takes that one's signing secret from the file.
-  Two servers with databases of their own must not share an address and a Stripe account.
+  same address and enabled, is kept. Two servers with databases of their own must not share an address and a Stripe account.
+- **Change the Stripe key and the public address one start at a time,** or delete the old registration at Stripe yourself. After
+  another key the old registration is known by its address only, and after another address by what is on file, which the new key
+  cannot read. So when both changed before the same start, two registrations stay there.
+- **What stopped is tried again** at every start and once an hour (every 55 minutes) while the server runs, until it gets through: a
+  connection that is paused for a refused key or permission, and each change that was given up on, for one try. A try of a payment
+  costs some ten transactions and two calls to Stripe, so many of them make that minute dearer. When a set-up finishes that
+  waited for a permission, this happens within 30 seconds.
 - **When someone changes the signing secret at Stripe,** the sweep brings the changes in, half a minute later. To put it right, delete
   the registration at Stripe and start the server again.
 - **Webhooks:** the signature is checked over the body as it came, up to 256 KB, before the database is asked for anything. Until
   there is a signing secret the answer is `503`, and Stripe sends the event again.
 - **Its own loop:** a sweep, a tick and a look at the queue every 30 seconds, and a look at once after a webhook and when a retry is
   due. Nothing of it runs in the visitors' loop, so accounts that do not answer keep no visitor waiting. At rest it makes
-  18 transactions and two calls to Stripe a minute, and at most 30 and four with an account that does not answer.
+  20 transactions and two calls to Stripe a minute, and at most 30 and four with an account that does not answer or refuses, the
+  hourly try of one payment included.
+- **Its calls are kept for 30 days,** some 2,900 a day at rest. Older ones are deleted, 1,000 at most in 30 seconds. What the
+  diagnosis has not read yet stays, and of each provider the newest call and the newest that was answered or refused.
 - **After a stop or a sleep** the first sweep finds what changed meanwhile, as far back as Stripe keeps its events (30 days).
-- **No page or API route shows it**, its incidents included. The log says when it is set up and what fails, by the kind of error only.
+- **No page or API route shows it**, its incidents included. The log says when it is set up and what fails, by the kind of error
+  only. It has one line when an incident opens, with its cause and the provider ("incident GAVE_UP at HubSpot opened"), and one when
+  it ends. One that stays open or is tried again adds none, and a server that begins to work names once each that is still open.
+  No line names a record or a person.
 
 ## Hosting
 
