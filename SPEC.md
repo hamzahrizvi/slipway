@@ -30,7 +30,7 @@ events whose webhook never arrived.
 | `src/sim` | lab | Simulated Stripe and HubSpot |
 | `src/faults` | lab | Fault layer and the answer key |
 | `src/lab` | lab | One simulated customer (`createWorld`), its clock, its history, the oracle, throwaway databases |
-| `src/score` | lab | The score: seeded worlds of random work and faults, judged on records and causes; random stories, judged on records |
+| `src/score` | lab | The score: seeded worlds of random work and faults, judged on records and causes; random stories, judged on records; the history import at full size |
 | `web` | UI | React app |
 | `infra`, `.github`, `render.yaml` | ops | Hosting: Render and Neon, Terraform for AWS (not running), CI |
 
@@ -398,7 +398,25 @@ web call or loop does that yet.
 
 `npm run test:import` plays the full size, 2,000 customers and 1,500 payments, in some minutes. It prints the time per record in
 the first and the last tenth, and fails when the last is more than twice the first. The normal tests play the same with 200
-and 150, without the time.
+and 150, without the time. They also run the import in a process of its own, over real web calls to the simulators, which the
+operating system kills three times (`tests/history/killed.test.ts`). It ends with the same records as one that nobody stopped.
+
+### 50,000 records and 20 interruptions
+
+`npm run score -- --import 50000 --seed 7` makes an invented company with that many old records, half of them customers, takes it
+through the whole go-live checklist and imports them. Every ninth customer has the email of an earlier one, every twentieth has none, every
+sixth payment was refunded in part or whole, and one more customer with a payment was deleted in Stripe.
+
+- **20 interruptions**, one at a random moment in each twentieth of the records. The import is asked to stop, or it breaks off before one of
+  its own calls or transactions, or the worker stops in a job, as in the stories: each at least three times. After each one a new
+  worker goes on, with nothing but the database. With fewer than some 100 records there are too few pages for all of them.
+- **It fails**, with exit code 1, when a record is lost, doubled or different, a job is left, an incident is open or has
+  another cause than a stopped worker, an interruption was not played, or the import began again at the top of Stripe's list.
+- **It prints** how far it is, each interruption, how long it all took on this PC and in simulated time, and the most memory that its own
+  process used. For the first and the last tenth it prints the time for each record, with what the simulators took and what the
+  sweep and the tick took apart. A slow last tenth does not make it fail. The same seed and size play the same import.
+- **What grows** is the tick, which runs every five seconds and not once for each record: every time it goes through all the
+  customer's calls and jobs, and every 30 seconds through all its links.
 
 ## Replay
 
