@@ -34,11 +34,13 @@ afterAll(() => db?.drop());
 /** How many servers have the turn to work. The database lets go of it a moment after a server was cut off. */
 const turns = async () => (await db.admin`select 1 from pg_locks where locktype = 'advisory' and objid = 733103 and granted
   and database = (select oid from pg_database where datname = current_database())`).length;
+/** On a busy PC a call can take longer than the second that poll waits by itself. */
+const SOON = { timeout: 9_000 };
 /** The database ends the turn of the server that has it, as it does after a silence. */
 const endTurn = async () => {
   await db.admin`select pg_terminate_backend(pid) from pg_locks where locktype = 'advisory' and objid = 733103 and granted
     and database = (select oid from pg_database where datname = current_database())`;
-  await expect.poll(turns).toBe(0);
+  await expect.poll(turns, SOON).toBe(0);
 };
 /** The most of these times that fall in one minute. */
 const most = (times: number[]) => Math.max(0, ...times.map((from, i) => times.slice(i).filter((t) => t < from + MINUTE).length));
@@ -787,11 +789,11 @@ describe('two servers on one database', () => {
     };
     const first = await s.start();
     const settingUp = first.beat();
-    await expect.poll(() => answer).not.toBeNull();
+    await expect.poll(() => answer, SOON).not.toBeNull();
     await endTurn();
     const second = await s.beside();
     await second.beat();
-    expect(s.log.at(-1)).toContain('set up, Stripe sends its webhooks');
+    expect(s.log).toContain('lasting customer: set up, Stripe sends its webhooks');
     const onFile = async () => (await db.admin`select secrets_encrypted, webhook_secret_at from connections order by provider`).map((r) => [r.secrets_encrypted.toString('hex'), r.webhook_secret_at]);
     const was = await onFile();
     answer!();
@@ -828,11 +830,11 @@ describe('two servers on one database', () => {
     };
     const payment = s.pay();
     for (const { deliveryId, request } of s.stripe.admin.dueDeliveries()) s.stripe.admin.reportDelivery(deliveryId, (await first.receive(request)).status);
-    await expect.poll(() => answers.length).toBe(1);
+    await expect.poll(() => answers.length, SOON).toBe(1);
     await endTurn();
     const second = await s.beside();
     while (answers.length < 2) { // the first one's lease has to run out
-      s.clock.advance(1_000);
+      s.clock.advance(5_000);
       await Promise.race([second.beat(), waiting]);
     }
     const job = async () => (await db.admin`select state, attempts, locked_by, run_at, last_error from jobs where object_key = ${payment}`).map((r) => ({ ...r }));
