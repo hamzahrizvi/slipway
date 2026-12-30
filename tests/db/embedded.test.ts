@@ -277,8 +277,9 @@ describe('one checkout', () => {
     if (WINDOWS) {
       const program = path.join(it.modules, '@embedded-postgres/windows-x64/native/bin/postgres.exe');
       renameSync(program, `${program}.away`);
-      appendFileSync(`${program}.away`, '');
-      renameSync(`${program}.away`, program);
+      try {
+        await vi.waitFor(() => appendFileSync(`${program}.away`, ''), { timeout: 10_000 }); // the virus scanner looks at it for a moment, a process stays
+      } finally { renameSync(`${program}.away`, program); }
     }
   });
 
