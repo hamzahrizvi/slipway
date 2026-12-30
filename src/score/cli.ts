@@ -5,11 +5,13 @@
 //   node src/score/cli.ts --story 123456                        plays one story again and prints its steps
 //   node src/score/cli.ts --pairs 200 [--seed 7]                two faults at the same time: how often each cause was named
 //   node src/score/cli.ts --pair 123456                         plays one pair again
-// Exits 1 when the run, a story or a pair failed.
+//   node src/score/cli.ts --import 50000 [--seed 7]             imports that many old records and interrupts it 20 times
+// Exits 1 when the run, a story, a pair or the import failed.
 import { mkdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { createTestDb } from '../lab/scratch-db.ts';
+import { playImport, toldImport } from './import.ts';
 import { byCause, passed, playPair, runPairs, untold } from './pairs.ts';
 import { playWorld, runScore } from './run.ts';
 import { LEFT_OUT, playStory, runStories, told } from './stories.ts';
@@ -18,6 +20,7 @@ const { values } = parseArgs({
   options: {
     faults: { type: 'string' }, seed: { type: 'string' }, world: { type: 'string' }, record: { type: 'boolean' },
     stories: { type: 'string' }, story: { type: 'string' }, pairs: { type: 'string' }, pair: { type: 'string' },
+    import: { type: 'string' },
   },
 });
 const startedAt = new Date();
@@ -30,11 +33,12 @@ const whole = (name: Exclude<keyof typeof values, 'record'>, fallback = 0): numb
 const given = {
   seed: whole('seed', startedAt.getTime() % 2 ** 31), faults: whole('faults', 50), world: whole('world'),
   stories: whole('stories'), story: whole('story'), pairs: whole('pairs'), pair: whole('pair'),
+  import: whole('import'),
 };
 const { seed } = given;
 
 const LANES = 4;
-const one = values.world !== undefined || values.story !== undefined || values.pair !== undefined;
+const one = [values.world, values.story, values.pair, values.import].some((v) => v !== undefined);
 const dbs = await Promise.all(Array.from({ length: one ? 1 : LANES }, createTestDb));
 const seconds = () => Math.round((Date.now() - startedAt.getTime()) / 1000);
 try {
@@ -75,6 +79,19 @@ try {
     const cannot = pairs.filter((p) => p.missed.length && passed(p)).length;
     console.log(`seed ${seed}: ${failed.length || !pairs.length ? 'failed' : 'passed'}. ${pairs.length} pairs, both causes named in ${both}, one cannot be told in ${cannot}, ${failed.length} failed, ${seconds()} s.`);
     if (failed.length || !pairs.length) process.exitCode = 1;
+  } else if (values.import !== undefined) {
+    let printed = 0;
+    const run = await playImport(dbs[0]!.sql, seed, given.import, {
+      onStop: ({ kind, phase, done }) => console.log(`interrupted after ${done} records, among the ${phase}: ${kind}`),
+      onProgress: (done) => {
+        if (done - printed < given.import / 50) return;
+        printed = done;
+        console.log(`${done} of ${given.import} records, ${seconds()} s`);
+      },
+    });
+    console.log(toldImport(run));
+    console.log(`most memory used by this process, the simulators included: ${Math.round(process.resourceUsage().maxRSS / 1024)} MB; ${seconds()} s in all`);
+    if (run.wrong.length) process.exitCode = 1;
   } else {
     const run = await runScore({
       lanes: dbs.map((d) => d.sql), seed, startedAt, faults: given.faults,

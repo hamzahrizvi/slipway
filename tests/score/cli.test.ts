@@ -18,5 +18,6 @@ it.each(['seed', 'faults', 'stories', 'story', 'world', 'pairs', 'pair'])('--%s 
 it('a wrong number beside a right one is refused too, and a right one goes on to the database', () => {
   expect(run('--stories', '5', '--seed', 'x').stderr).toContain('--seed must be a whole number');
   expect(run('--story', '5', '--faults', 'x').stderr).toContain('--faults must be a whole number');
+  expect(run('--import', 'x').stderr).toContain('--import must be a whole number');
   expect(run('--story', '5').stderr).toContain('ECONNREFUSED');
 }, 60_000);
