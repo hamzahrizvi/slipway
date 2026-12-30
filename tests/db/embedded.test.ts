@@ -223,8 +223,8 @@ describe('one checkout', () => {
   test('a stop drops what is on the lists of runs that are gone and says what it cannot, and a start asked for meanwhile ends with a server that stays up', { timeout: 120_000 }, async () => {
     const url = await it.run('start');
     const first = it.pid();
-    const sql = postgres(url, { max: 2 });
-    for (const name of ['at_work', 'killed', 'stuck']) await sql.unsafe(`create database slipway_test_${name}`);
+    const sql = postgres(url, { max: 3 });
+    await Promise.all(['at_work', 'killed', 'stuck'].map((name) => sql.unsafe(`create database slipway_test_${name}`)));
     await sql`alter database slipway_test_stuck is_template true`; // refuses to be dropped
     const lists = path.basename(DONE_LIST);
     const list = (process: number | string, ...names: string[]) => writeFileSync(path.join(it.home, `${lists}.${process}`), `${names.join('\n')}\n`);

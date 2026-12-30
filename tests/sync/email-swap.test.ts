@@ -2,7 +2,6 @@
 // of them can go first: a person has to settle it, and until then they must not keep waking each other.
 import { afterAll, afterEach, beforeAll, expect, it } from 'vitest';
 import type { World } from '../../src/core/types.ts';
-import { withTenant } from '../../src/db/pool.ts';
 import { createManualClock } from '../../src/lab/clock.ts';
 import { createWorld, stopAnywhere } from '../../src/lab/world.ts';
 import { dice, inLanes, liveFor } from '../../src/score/run.ts';
@@ -191,7 +190,8 @@ async function randomRun(seed: number): Promise<string[]> {
   } catch (e) {
     wrong.push(String(e));
   }
-  await withTenant(db.sql, w.tenantId, (tx) => tx`update tenants set live_at = null`); // nothing of it runs beside the others
+  // Nothing of it runs beside the others, and none of their questions has to read past what 150 runs would leave.
+  await db.admin`delete from tenants where id = ${w.tenantId}`;
   return wrong.length ? [`run ${seed}`, ...did, ...wrong.map((x) => `wrong: ${x}`)] : [];
 }
 

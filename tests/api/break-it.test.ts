@@ -1,5 +1,5 @@
 // The Break it page's own web calls, against a real simulated customer running at the demo loop's rhythm.
-import { afterAll, beforeAll, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, expect, it } from 'vitest';
 import { buildServer } from '../../src/api/server.ts';
 import type { FaultId, World } from '../../src/core/types.ts';
 import { FAULT_TRUTH, FAULTS, GATE_TITLES } from '../../src/core/types.ts';
@@ -20,6 +20,7 @@ beforeAll(async () => {
     createWorld: async (o) => (w = await createWorld({ ...o, live: false, company: true })),
   });
 }, 60_000);
+afterEach(() => db.clear()); // left there, the customers of the tests before make every question slower
 afterAll(() => db?.drop());
 
 /** A new visitor who has finished the go-live checklist. `wait` is time passing while they watch. */
