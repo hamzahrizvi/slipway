@@ -27,8 +27,9 @@ export const inView = (it: Locator, first?: string): Promise<boolean> => it.eval
 /** What is expected may take a moment on a busy PC. */
 export const soon = { timeout: 10_000 };
 export const LONG = 'N'.repeat(180);
-/** How far the page, or anything in it that scrolls by itself, goes sideways. */
-export const SIDEWAYS = `Math.max(...[...document.querySelectorAll('*')].filter((e) => e === document.documentElement || getComputedStyle(e).overflowX !== 'visible').map((e) => e.scrollWidth - e.clientWidth))`;
+/** How far the page, or anything in it that scrolls by itself, goes sideways. Not what is typed in a field, which may be longer
+ *  than the field: a field that sticks out itself makes the page go sideways. */
+export const SIDEWAYS = `Math.max(...[...document.querySelectorAll(':not(input)')].filter((e) => e === document.documentElement || getComputedStyle(e).overflowX !== 'visible').map((e) => e.scrollWidth - e.clientWidth))`;
 
 /** The code of each row of the records, and how far down it is. */
 const PLACES = `[...document.querySelectorAll('.sync tr:has(td)')].map((tr) => tr.querySelector('code').textContent + ' ' + tr.offsetTop)`;
@@ -50,6 +51,18 @@ export async function watchRows(page: Page): Promise<() => Promise<{ places: str
   }`);
   return () => page.evaluate('endWatch()');
 }
+
+// WIDE_LETTERS=1 shows every page in Verdana, whose letters are about as wide as those of GitHub's Linux machine. What is
+// too long there, but not in the narrower letters of Windows, is then found on a Windows PC too.
+const newContext = async (b: Browser) => {
+  const context = await b.newContext();
+  if (process.env.WIDE_LETTERS === '1') await context.addInitScript(`{
+    const sheet = new CSSStyleSheet();
+    sheet.replaceSync('* { font-family: Verdana !important; }');
+    document.adoptedStyleSheets.push(sheet);
+  }`);
+  return context;
+};
 
 // ARRIVE_AT_ONCE=1 forces the case that otherwise happens now and then: HubSpot answers the first call after an outage at
 // once, and everything that was held arrives within half a second and not over some fourteen.
@@ -128,7 +141,7 @@ export function startDemo(tabs: number[]) {
         return page;
       };
       const visitors = await Promise.all(tabs.map(async (n) => {
-        const context = await b.newContext();
+        const context = await newContext(b);
         return { context, blank: await Promise.all(Array.from({ length: n }, () => empty(context))) };
       }));
       return { b, visitors };
@@ -166,7 +179,7 @@ export function startDemo(tabs: number[]) {
 
   // The answers to a press, on a slow or lost connection, with the keyboard, and in two tabs. Each part has a visitor of its own.
   const visitor = async (viewport = { width: 1280, height: 800 }) => {
-    const { context, blank } = ready.shift() ?? { context: await browser!.newContext(), blank: [] };
+    const { context, blank } = ready.shift() ?? { context: await newContext(browser!), blank: [] };
     used.push(context);
     const empty = async () => {
       const page = blank.shift() ?? await context.newPage();
