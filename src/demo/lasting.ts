@@ -115,14 +115,27 @@ export async function openLasting(opts: { sql: Sql; clock: Clock; accounts: Acco
     const [row] = await tx<{ sealed: Buffer }[]>`select secrets_encrypted as sealed from connections where provider = 'stripe' for update`;
     try { return unseal(deps.secretsKey, row!.sealed); } catch { return {}; }
   };
-  /** Changes what is on file for Stripe, and resolves what is there then. */
-  const file = (change: Partial<Secrets>) => withTenant(sql, LASTING_ID, async (tx) => {
+  /**
+   * Changes what is on file for Stripe, and resolves what is there then. Throws, and changes nothing, when the turn that the
+   * change belongs to has passed (`pid`, see Turn). A server that takes over files first too, so it waits for the row that is
+   * locked here and finds what was written, or its turn is seen here. `more` is done in the same transaction.
+   */
+  const file = (pid: number, change: Partial<Secrets>, more?: (tx: Tx) => Promise<unknown>) => withTenant(sql, LASTING_ID, async (tx) => {
     const had = await onFile(tx);
+    const held = await tx`
+      select 1 from pg_locks where locktype = 'advisory' and objid = ${TURN_LOCK} and granted and pid = ${pid}
+        and database = (select oid from pg_database where datname = current_database())`;
+    if (!held.length) {
+      secret = had.webhookSecret; // the other server's by now
+      throw new Error('its turn is over');
+    }
     const has: Secrets = { ...had, ...change };
+    const secretAt = has.webhookSecret === had.webhookSecret ? tx`webhook_secret_at` : tx`${clock.now()}::timestamptz`;
     await tx`
-      update connections set secrets_encrypted = ${seal(deps.secretsKey, has)},
-        webhook_secret_at = case when ${has.webhookSecret !== had.webhookSecret} then ${clock.now()} else webhook_secret_at end
+      update connections set secrets_encrypted = ${seal(deps.secretsKey, has)}, webhook_secret_at = ${secretAt},
+        webhook_since = coalesce(webhook_since, ${has.webhookSecret ? secretAt : null})
       where provider = 'stripe'`;
+    await more?.(tx);
     return has;
   });
 
@@ -136,8 +149,10 @@ export async function openLasting(opts: { sql: Sql; clock: Clock; accounts: Acco
   /**
    * This server's turn to work for the customer: a transaction that stays open and holds the lock. The database ends it when
    * the server stops, however it stops, and after a silence of SILENT_MS. It touches no table, so it is in nobody's way.
+   * `pid` is the database's process that holds the lock: it tells this turn from every other one.
    */
-  let turn: { tx: Tx; heardAt: number; end: () => void } | null = null;
+  interface Turn { tx: Tx; pid: number; heardAt: number; end: () => void }
+  let turn: Turn | null = null;
   let turnOver: Promise<void> = Promise.resolve();
   let turnAt = 0;
   let waiting = false;
@@ -149,8 +164,8 @@ export async function openLasting(opts: { sql: Sql; clock: Clock; accounts: Acco
     turnAt = now() + TURN_EVERY_MS;
     turnOver = sql.begin(async (tx) => {
       const heardAt = now();
-      const [row] = await tx<{ mine: boolean }[]>`
-        select pg_try_advisory_xact_lock(${TURN_LOCK}) as mine, set_config('app.tenant_id', ${LASTING_ID}, true),
+      const [row] = await tx<{ mine: boolean; pid: number }[]>`
+        select pg_try_advisory_xact_lock(${TURN_LOCK}) as mine, pg_backend_pid() as pid, set_config('app.tenant_id', ${LASTING_ID}, true),
           set_config('idle_in_transaction_session_timeout', ${String(SILENT_MS)}, true)`;
       if (!row!.mine) {
         if (!waiting) say('another server works for it, this one goes on when that one stops');
@@ -159,9 +174,9 @@ export async function openLasting(opts: { sql: Sql; clock: Clock; accounts: Acco
         return;
       }
       waiting = false;
-      await begin();
+      await begin(row!.pid);
       const { promise, resolve } = Promise.withResolvers<void>();
-      turn = { tx, heardAt, end: resolve };
+      turn = { tx, pid: row!.pid, heardAt, end: resolve };
       known();
       await promise;
     }).catch((e) => say(`this server has lost its turn to work for it (${why(e)}), trying again`)).finally(() => { turn = null; known(); });
@@ -180,10 +195,12 @@ export async function openLasting(opts: { sql: Sql; clock: Clock; accounts: Acco
   }
 
   /** The first thing in every turn, so at every start. Nobody can press Reconnect for this customer: this is it. */
-  async function begin(): Promise<void> {
-    secret = (await file({ apiKey: accounts.stripeKey })).webhookSecret;
-    await withTenant(sql, LASTING_ID, (tx) => tx`
-      update connections set secrets_encrypted = ${seal(deps.secretsKey, { token: accounts.hubspotToken })} where provider = 'hubspot'`);
+  async function begin(pid: number): Promise<void> {
+    secret = (await file(pid, { apiKey: accounts.stripeKey }, async (tx) => {
+      await tx`
+        update connections set secrets_encrypted = ${seal(deps.secretsKey, { token: accounts.hubspotToken })} where provider = 'hubspot'`;
+      await neverSent(tx); // the server before this one may have stopped before it came to that
+    })).webhookSecret;
     await tryAgain();
     await withTenant(sql, LASTING_ID, (tx) => tell(tx, null));
     ready = false; // another server may have changed the registration
@@ -229,6 +246,15 @@ export async function openLasting(opts: { sql: Sql; clock: Clock; accounts: Acco
     }
   }
 
+  /**
+   * Marks what a sweep found and Stripe never sent, because it was made before our address was first registered: the
+   * diagnosis takes an event with a `reason` for no missed webhook. Its record is brought over like any other.
+   */
+  const neverSent = (tx: Tx) => tx`
+    update inbox_events e set reason = 'before_set_up' from connections c
+    where e.tenant_id = ${LASTING_ID} and e.disposition = 'recovered' and not e.diagnosed and e.reason is null
+      and c.tenant_id = e.tenant_id and c.provider = 'stripe' and e.event_created < coalesce(c.webhook_since, 'infinity')`;
+
   let deleteAt = 0;
   /**
    * Deletes calls that are older than 30 days. Of each provider the newest call stays, which says how the connection is doing,
@@ -249,16 +275,16 @@ export async function openLasting(opts: { sql: Sql; clock: Clock; accounts: Acco
 
   // ---------- setting up: every step can be repeated ----------
 
-  /** Leaves exactly one registration for our address at Stripe, whose signing secret we have. */
-  async function register(stripe: StripeClient): Promise<void> {
+  /** Leaves exactly one registration for our address at Stripe, whose signing secret we have. Nothing is filed once turn `pid` has passed. */
+  async function register(stripe: StripeClient, pid: number): Promise<void> {
     const url = new URL(STRIPE_WEBHOOK_PATH, accounts.publicUrl).href;
-    let has = await file({});
+    let has = await file(pid, {});
     const ours = (await stripe.listWebhookEndpoints()).data.filter((e) => e.url === url || e.id === has.webhookId);
     const good = ours.find((e) => e.id === has.webhookId && e.url === url && e.status === 'enabled');
     const others = ours.filter((e) => e !== good);
     // One call that Stripe may still be carrying out is repeated under its own key, and so makes no second registration. One
     // that is seen in the list is deleted, because its secret is lost: what is made after that needs a new key.
-    if (!good && (others.length || !has.webhookTry)) has = await file({ webhookTry: randomUUID() });
+    if (!good && (others.length || !has.webhookTry)) has = await file(pid, { webhookTry: randomUUID() });
     for (const { id } of others) await unlessGone(stripe.deleteWebhookEndpoint(id));
     if (good) {
       secret = has.webhookSecret; // another server may have made it since this one started
@@ -267,10 +293,10 @@ export async function openLasting(opts: { sql: Sql; clock: Clock; accounts: Acco
     try {
       const made = await stripe.createWebhookEndpoint(url, STRIPE_EVENTS, has.webhookTry);
       if (!made.secret) throw new Error('Stripe gave no signing secret'); // the next try finds it in the list and replaces it
-      secret = (await file({ webhookId: made.id, webhookSecret: made.secret, webhookTry: undefined })).webhookSecret;
+      secret = (await file(pid, { webhookId: made.id, webhookSecret: made.secret, webhookTry: undefined })).webhookSecret;
     } catch (e) {
       // Stripe answers the same again under the same key, a refusal included. 409: the first call is still under way.
-      if (e instanceof ProviderError && e.status !== null && e.status !== 409) await file({ webhookTry: undefined });
+      if (e instanceof ProviderError && e.status !== null && e.status !== 409) await file(pid, { webhookTry: undefined });
       throw e;
     }
   }
@@ -280,20 +306,25 @@ export async function openLasting(opts: { sql: Sql; clock: Clock; accounts: Acco
   let looked = false;
   /** A permission was missing at the last look. */
   let lacking = false;
-  const lacks = (names: string[]) => {
+  const lacks = (names: string[], notAsked: string[] = []) => {
     lacking = true;
-    return new Error(`missing permission${names.length > 1 ? 's' : ''}: ${names.join(', ')}`);
+    return new Error(`missing permission${names.length > 1 ? 's' : ''}: ${names.join(', ')}${notAsked.length ? `; not looked at again: ${notAsked.join(', ')}` : ''}`);
   };
 
-  /** Throws the names of all that are missing. After the first look, what is left to see at Stripe costs one call in vain at most. */
+  /**
+   * Throws the names of all that were refused now, and of those that were refused before and not looked at again: after the
+   * first look, what is left to see at Stripe costs one call in vain at most.
+   */
   async function checkPermissions({ stripe, hubspot }: Clients): Promise<void> {
     const { scopes } = await hubspot.getTokenInfo();
+    const refused: string[] = [];
     for (const [name, ask] of unseen) {
       try {
         await ask(stripe);
       } catch (e) {
         if (!(e instanceof ProviderError)) throw e;
         if (e.status === 403) {
+          refused.push(name);
           if (looked) break;
           continue;
         }
@@ -302,14 +333,18 @@ export async function openLasting(opts: { sql: Sql; clock: Clock; accounts: Acco
       unseen.delete(name);
     }
     looked = true;
-    const missing = [...HUBSPOT_SCOPES.filter((s) => !scopes.includes(s)).map((s) => `${s} at HubSpot`), ...[...unseen.keys()].map((p) => `${p} at Stripe`)];
-    if (missing.length) throw lacks(missing);
+    const atStripe = (names: string[]) => names.map((p) => `${p} at Stripe`);
+    const missing = [...HUBSPOT_SCOPES.filter((s) => !scopes.includes(s)).map((s) => `${s} at HubSpot`), ...atStripe(refused)];
+    if (missing.length) throw lacks(missing, atStripe([...unseen.keys()].filter((name) => !refused.includes(name))));
   }
 
   let ready = false;
   let setUpAt = 0;
   let wait = SET_UP_AGAIN_MS;
   async function setUp(): Promise<void> {
+    const held = turn!;
+    /** What it comes to is then the other server's to say. */
+    const passed = () => turn !== held || !mine();
     try {
       const clients = await clientsFor(deps, LASTING_ID, null, true);
       await checkPermissions(clients);
@@ -319,14 +354,16 @@ export async function openLasting(opts: { sql: Sql; clock: Clock; accounts: Acco
         const [first] = await tx`update tenants set live_at = ${clock.now()} where live_at is null returning id`;
         if (first) await tx`insert into audit_log (tenant_id, actor, action, at) values (${LASTING_ID}, 'system', 'golive.live', ${clock.now()})`;
       });
-      await register(clients.stripe).catch((e) => {
+      await register(clients.stripe, held.pid).catch((e) => {
         throw e instanceof ProviderError && e.status === 403 ? lacks(['webhook_write at Stripe']) : e;
       });
+      if (passed()) return;
       ready = true;
       say('set up, Stripe sends its webhooks');
       if (lacking) tryAgainAt = 0; // what was refused for it need not wait for its hour
       lacking = false;
     } catch (e) {
+      if (passed()) return;
       if (lacking) wait = Math.max(wait, PERMISSION_AGAIN_MS);
       say(`not set up yet (${why(e)}), trying again in ${wait / 1000} seconds`);
       setUpAt = now() + wait;
@@ -341,12 +378,15 @@ export async function openLasting(opts: { sql: Sql; clock: Clock; accounts: Acco
   /** When the queue may next have something: now after a webhook or a round, or when a retry is due. */
   let lookAt = 0;
 
+  /** Its own for each server, so that one that wakes up cannot end or put back a job that another has taken over. */
+  const worker = `lasting-${randomUUID()}`;
   /** This server may begin something new. */
   const goesOn = () => !stopped && mine();
 
   async function round(): Promise<void> {
     if (now() >= tryAgainAt) await tryAgain();
-    await engine.sweep(LASTING_ID).catch((e) => say(`the sweep failed (${why(e)})`));
+    const found = await engine.sweep(LASTING_ID).catch((e) => say(`the sweep failed (${why(e)})`));
+    if (found) await withTenant(sql, LASTING_ID, neverSent);
     if (!goesOn()) return;
     const since = clock.now();
     await engine.tick();
@@ -359,7 +399,7 @@ export async function openLasting(opts: { sql: Sql; clock: Clock; accounts: Acco
 
   async function work(): Promise<void> {
     lookAt = Infinity;
-    while (goesOn() && await engine.runOnce('lasting'));
+    while (goesOn() && await engine.runOnce(worker));
     // An outage's test call waits for the next round: every 15 seconds would cost too much while nobody is waiting.
     const [next] = await withTenant(sql, LASTING_ID, (tx) => tx<{ at: Date | null }[]>`
       select min(run_at) as at from jobs where state = 'ready' and kind <> 'probe' and run_at > ${clock.now()}`);

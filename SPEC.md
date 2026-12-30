@@ -53,7 +53,7 @@ every start gives `slipway_app` that password and leaves `slipway_lab` without o
 | Table | Purpose | Key points |
 |---|---|---|
 | `tenants` | One per customer | `id`, `name`, `created_at`, `expires_at` (set on sandbox tenants only, in the insert that makes one), `live_at` (null until go-live passes) |
-| `connections` | One per tenant and provider | `status` (`active`, `paused_auth`, `paused_outage`, `disconnected`), `not_before` (rate-limit pause), encrypted secrets, `webhook_secret_at` (when the signing secret on file was entered), `api_base_url` |
+| `connections` | One per tenant and provider | `status` (`active`, `paused_auth`, `paused_outage`, `disconnected`), `not_before` (rate-limit pause), encrypted secrets, `webhook_secret_at` (when the signing secret on file was entered), `webhook_since` (the lasting customer's only: when its first one came on file), `api_base_url` |
 | `mappings` | Versioned `MappingDoc` per tenant and flow | unique `(tenant_id, flow, version)`, `active` flag, `flow_paused` |
 | `inbox_events` | Every webhook received, and the events the sweep and the test run found in Stripe's log | unique `(tenant_id, provider, event_id)`; `disposition` (`accepted`, `duplicate`, `rejected`, `recovered`); raw body, of a rejected one only the event id it names |
 | `jobs` | The queue | `kind`, `object_key`, `state` (`ready`, `running`, `done`, `dead`), `run_at`, `attempts`, `locked_by`, `locked_at`, `last_error`, `diagnosed` (a dead job that has raised its incident); unique partial index on `(tenant_id, kind, object_key) where state = 'ready'` |
@@ -93,7 +93,8 @@ is never touched.
   told with its number. A record has at most one open: another give-up updates it.
   It closes when a later job for that record goes through, replayed or not, and never just because the queue is quiet.
 - **Lease:** a `running` job whose `locked_at` is older than the lease goes back to `ready`, put there by a worker that
-  serves its customer. Handlers are therefore idempotent.
+  serves its customer. Handlers are therefore idempotent. A worker ends, fails or puts back only a job that is still locked
+  under its own name (`locked_by`), so one that wakes up late changes nothing of a job that another has taken over.
 - The current time is always passed in from the `Clock`, never `now()` in SQL.
 
 ## Sync rules
@@ -213,7 +214,9 @@ answered `400` and raises no incident.
 - **A new secret that is wrong too** cannot be told from a right one until Stripe sends something: the incident closes, and
   the next rejected webhook of Stripe's raises a new one.
 - **A missed webhook** is an event in Stripe's log that was in no request rejected for its signature. It is named as
-  `MISSED_WEBHOOK` whatever else is being rejected at the time.
+  `MISSED_WEBHOOK` whatever else is being rejected at the time. Of the lasting customer, an event from before its first set-up
+  was done is none: Stripe had no address to send it to. The sweep stores it with the reason `before_set_up`, and its record
+  arrives like any other.
 
 ## Two-way rules
 
@@ -485,13 +488,17 @@ command do not read that file. With some of the three missing a log line says wh
 - **One server works for it at a time.** It keeps one transaction open that holds a lock in the database. A server beside it, as
   during an update, only stores the webhooks it gets, which the working one finds within 30 seconds, and looks every 20 seconds
   whether the lock is free. It is free as soon as the working server has stopped, by itself or not, or the database has heard
-  nothing from it for 30 seconds. A server that woke up after such a silence makes no call before it has the lock again.
+  nothing from it for 30 seconds. A server that woke up after such a silence makes no call before it has the lock again. What
+  it still had under way, such as Stripe's answer to a registration, changes nothing of what the other one put on file, and each
+  server takes jobs under a name of its own, so it leaves alone what the other one is running.
 - **What is on file is encrypted** with a key made from the Stripe key, so there is no further secret to keep. With another Stripe
   key it cannot be read any more, and Stripe is asked for a new signing secret.
 - **Set-up** looks at the permissions, makes our fields in HubSpot, sets the customer live and registers the webhook address, in
   that order. It runs beside everything else and is tried again after 20 seconds, then twice as long each time, five minutes at
   most. While a permission is missing the log names it as the provider does, and the set-up is not done; once it is granted the
-  next try finishes it. There is no checklist: this customer has no page, and starting the server with its keys is the word to go.
+  next try finishes it. The first try looks at every permission. A later one asks Stripe only for those it has not seen, up to
+  the first that is refused, and the log says of the rest "not looked at again". There is no checklist: this customer has no
+  page, and starting the server with its keys is the word to go.
 - **One registration at Stripe.** Stripe tells a signing secret once, so a registration for our address whose secret is not on file
   is deleted and made anew. A lost answer is asked for again under the same idempotency key. A registration that is on file, for the
   same address and enabled, is kept. Two servers with databases of their own must not share an address and a Stripe account.
@@ -511,7 +518,8 @@ command do not read that file. With some of the three missing a log line says wh
   20 transactions and two calls to Stripe a minute, and at most 30 and four with an account that does not answer or refuses, the
   hourly try of one payment included.
 - **Its calls are kept for 30 days,** some 2,900 a day at rest. Older ones are deleted, 1,000 at most in 30 seconds. What the
-  diagnosis has not read yet stays, and of each provider the newest call and the newest that was answered or refused.
+  diagnosis has not read yet stays, and of each provider the newest call and the newest that was answered or refused. An index
+  leads the tick to the unread ones, so it does not go through the others.
 - **After a stop or a sleep** the first sweep finds what changed meanwhile, as far back as Stripe keeps its events (30 days).
 - **No page or API route shows it**, its incidents included. The log says when it is set up and what fails, by the kind of error
   only. It has one line when an incident opens, with its cause and the provider ("incident GAVE_UP at HubSpot opened"), and one when
