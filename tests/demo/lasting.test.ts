@@ -1,9 +1,12 @@
 // The lasting customer: its two accounts are the simulators, each behind a web server, and it reaches them with real web
 // calls. Every key here is invented. Only the clock is moved by hand. The real server is in lasting-server.test.ts.
+import postgres from 'postgres';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import type { HttpRequest, Transport } from '../../src/core/types.ts';
-import { openLasting, readAccounts } from '../../src/demo/lasting.ts';
+import { withTenant } from '../../src/db/pool.ts';
+import { LASTING_ID, openLasting, readAccounts } from '../../src/demo/lasting.ts';
 import type { Accounts } from '../../src/demo/lasting.ts';
+import { connectionStates } from '../../src/golive/connections.ts';
 import { createManualClock } from '../../src/lab/clock.ts';
 import { createHubSpotSim } from '../../src/sim/hubspot.ts';
 import { createStripeSim } from '../../src/sim/stripe.ts';
@@ -12,47 +15,92 @@ import { createTestDb } from '../helpers/db.ts';
 import type { TestDb } from '../helpers/db.ts';
 
 const MINUTE = 60_000;
+const HOUR = 60 * MINUTE;
+const DAY = 24 * HOUR;
 const stripeServer = simServer();
 const hubspotServer = simServer();
 
 let db: TestDb;
 beforeAll(async () => { db = await createTestDb(); }, 60_000);
-afterEach(() => db.clear());
+/** Ends every server of the test. */
+const ends: (() => Promise<void>)[] = [];
+const clear = async () => {
+  for (const end of ends.splice(0)) await end();
+  await db.clear();
+};
+afterEach(clear);
 afterAll(() => db?.drop());
 
-/** Both accounts, and as many servers one after the other as a test wants. */
+/** How many servers have the turn to work. The database lets go of it a moment after a server was cut off. */
+const turns = async () => (await db.admin`select 1 from pg_locks where locktype = 'advisory' and objid = 733103 and granted
+  and database = (select oid from pg_database where datname = current_database())`).length;
+/** The most of these times that fall in one minute. */
+const most = (times: number[]) => Math.max(0, ...times.map((from, i) => times.slice(i).filter((t) => t < from + MINUTE).length));
+
+/** Both accounts, and as many servers as a test wants, one after the other or side by side. */
 function setup() {
   const clock = createManualClock();
   const at = () => clock.now().getTime();
   const stripe = createStripeSim({ clock, seed: 5 });
   const hubspot = createHubSpotSim({ clock, seed: 5 });
-  const calls: { to: string; at: number }[] = [];
+  /** `by`: which server made it, counted from 1. */
+  const calls: { to: string; at: number; by: number }[] = [];
   /** Changes what a call gets: throw, and the answer is lost. Set by the tests. */
   const wire = { stripe: (req: HttpRequest, next: Transport) => next(req), hubspot: (req: HttpRequest, next: Transport) => next(req) };
-  const behind = (name: 'stripe' | 'hubspot', handle: Transport): Transport => async (req) => {
-    calls.push({ to: `${name} ${req.method} ${new URL(req.url).pathname}`, at: at() });
+  const behind = (name: 'stripe' | 'hubspot', handle: Transport, by: number): Transport => async (req) => {
+    calls.push({ to: `${name} ${req.method} ${new URL(req.url).pathname}`, at: at(), by });
     return wire[name](req, handle);
   };
   const accounts: Accounts = {
     stripeKey: stripe.admin.apiKey(), hubspotToken: hubspot.admin.issueToken(), publicUrl: 'https://slipway.example.test',
-    stripeApi: stripeServer(behind('stripe', stripe.handle)), hubspotApi: hubspotServer(behind('hubspot', hubspot.handle)),
   };
   const transactions: number[] = [];
-  const sql = new Proxy(db.sql, {
-    get: (target, key) => key !== 'begin' ? Reflect.get(target, key) : (...args: [never]) => { transactions.push(at()); return target.begin(...args); },
-    apply: (target, self, args) => { transactions.push(at()); return Reflect.apply(target as never, self, args); },
-  });
   const log: string[] = [];
-  let server: Awaited<ReturnType<typeof openLasting>> | null = null;
-  const start = async (more: Partial<Accounts> = {}) => { server = await openLasting({ sql, clock, accounts: { ...accounts, ...more }, log: (line) => log.push(line) }); };
-  /** Time passes, with Stripe sending what is due and the server's beat in it. */
+  type Server = Awaited<ReturnType<typeof openLasting>> & { by: number; cutOff: () => Promise<void> };
+  let up: Server[] = [];
+  let count = 0;
+  /** A server beside the ones that are up. It has connections of its own, as a process has: cut off, it loses them all. */
+  const beside = async (more: Partial<Accounts> = {}): Promise<Server> => {
+    const by = ++count;
+    const { host, port, database, user, pass } = db.sql.options as unknown as { host: string[]; port: number[]; database: string; user: string; pass: string };
+    const pool = postgres({ host: host[0], port: port[0], database, user, pass, max: 3, onnotice: () => {} });
+    const sql = new Proxy(pool, {
+      get: (target, key) => key !== 'begin' ? Reflect.get(target, key) : (...args: [never]) => { transactions.push(at()); return target.begin(...args); },
+      apply: (target, self, args) => { transactions.push(at()); return Reflect.apply(target as never, self, args); },
+    });
+    let gone = false;
+    const cutOff = async () => {
+      if (gone) return;
+      gone = true;
+      up = up.filter((x) => x.by !== by);
+      const working = await turns();
+      await pool.end({ timeout: 0 });
+      if (working && !up.length) await expect.poll(turns).toBe(0);
+    };
+    ends.push(cutOff);
+    const opened = await openLasting({
+      sql, clock, log: (line) => { if (!gone) log.push(line); },
+      accounts: { ...accounts, stripeApi: stripeServer(behind('stripe', stripe.handle, by)), hubspotApi: hubspotServer(behind('hubspot', hubspot.handle, by)), ...more },
+    });
+    const server = { ...opened, by, cutOff };
+    up.push(server);
+    return server;
+  };
+  /** No server runs any more, and none said goodbye. */
+  const stop = async () => { for (const server of [...up]) await server.cutOff(); };
+  /** A new server in the place of the one before. */
+  const start = async (more: Partial<Accounts> = {}) => {
+    await stop();
+    return beside(more);
+  };
+  /** Time passes, with Stripe sending what is due to the newest server, and the beat of each server in it. */
   const pass = async (ms: number) => {
     for (const until = at() + ms; at() < until;) {
       clock.advance(1_000);
       for (const { deliveryId, request } of stripe.admin.dueDeliveries()) {
-        stripe.admin.reportDelivery(deliveryId, server ? (await server.receive(request)).status : 'failed');
+        stripe.admin.reportDelivery(deliveryId, up.length ? (await up.at(-1)!.receive(request)).status : 'failed');
       }
-      await server?.beat();
+      await Promise.all(up.map((server) => server.beat()));
     }
   };
   /** The registrations at Stripe, as Stripe itself lists them. */
@@ -65,7 +113,7 @@ function setup() {
   };
   const deals = () => hubspot.admin.snapshot().deals.map((d) => d.properties.stripe_payment_intent_id);
   const inbox = async () => (await db.admin`select disposition from inbox_events order by received_at`).map((r) => r.disposition);
-  return { clock, stripe, hubspot, calls, wire, transactions, log, start, stop: () => { server = null; }, pass, registered, pay, deals, inbox, server: () => server! };
+  return { clock, stripe, hubspot, calls, wire, accounts, transactions, log, start, beside, stop, pass, registered, pay, deals, inbox, server: () => up.at(-1)! };
 }
 const ADDRESS = 'https://slipway.example.test/webhooks/stripe';
 
@@ -124,7 +172,8 @@ it('a payment at Stripe becomes a deal at HubSpot, and a restart changes nothing
   expect(await db.admin`select expires_at from tenants`).toEqual([{ expires_at: null }]);
 });
 
-// One place more than the set-up makes calls, so that the last case is one without any trouble.
+// One place more than the set-up makes calls, so that the last case is one without any trouble. The look at the permissions
+// only reads and comes before all else, so its calls are left out.
 it('whichever answer of the set-up is lost, before or after the call was carried out, and restarted or not: one registration, one customer', async () => {
   for (const restart of [false, true]) {
     for (const carriedOut of [true, false]) {
@@ -133,6 +182,7 @@ it('whichever answer of the set-up is lost, before or after the call was carried
         const s = setup();
         n = 0;
         const spoil = async (req: HttpRequest, next: Transport) => {
+          if (/access-token-info|\/customers|payment_intents|charges|\/events/.test(req.url)) return next(req);
           const mine = ++n === lose;
           if (mine && !carriedOut) throw new Error('lost');
           const answer = await next(req);
@@ -152,12 +202,12 @@ it('whichever answer of the set-up is lost, before or after the call was carried
         expect(s.deals(), where).toEqual([payment]);
         expect(await s.inbox(), where).toEqual(['accepted', 'accepted']);
         expect(await db.admin`select id from tenants`, where).toHaveLength(1);
-        await db.clear();
+        await clear();
       }
       expect(n).toBeGreaterThan(5);
     }
   }
-}, 120_000);
+}, 240_000);
 
 it('a registration that Stripe carries out late, after the set-up has asked again, is not a second one', async () => {
   const s = setup();
@@ -178,29 +228,29 @@ it('a registration that Stripe carries out late, after the set-up has asked agai
   expect(await s.inbox()).toEqual(['accepted', 'accepted']);
 });
 
-it('a server that starts while another is still setting up takes Stripe\'s webhooks too, once it says it is set up', async () => {
+it('a server that starts while another is still setting up leaves that to it, and takes Stripe\'s webhooks at once', async () => {
   const s = setup();
   let answer = () => {};
   s.wire.stripe = async (req, next) => {
     if (req.method === 'POST') await new Promise<void>((done) => { answer = done; });
     return next(req);
   };
-  await s.start();
-  const first = s.server();
+  const first = await s.start();
   const settingUp = first.beat();
   await expect.poll(() => s.calls.at(-1)?.to).toBe('stripe POST /v1/webhook_endpoints');
-  await s.start(); // a deploy: the new server beside the old one, on the same database
-  await s.pass(1_000);
+  const second = await s.beside(); // a deploy: the new server beside the old one, on the same database
+  await second.beat();
   answer();
   await settingUp;
   await s.pass(20_000);
-  await first.stop();
-  expect(s.log.filter((line) => line.includes('set up, Stripe sends its webhooks'))).toHaveLength(2);
-  expect(await s.registered()).toEqual([ADDRESS]);
+  expect(s.log.filter((line) => line.includes('set up, Stripe sends its webhooks'))).toHaveLength(1);
   const payment = s.pay();
-  await s.pass(3_000);
+  await s.pass(1_000);
+  expect(await s.inbox()).toEqual(['accepted', 'accepted']); // Stripe's webhooks go to the newest server
+  await s.pass(30_000);
   expect(s.deals()).toEqual([payment]);
-  expect(await s.inbox()).toEqual(['accepted', 'accepted']);
+  expect(await s.registered()).toEqual([ADDRESS]);
+  expect(s.calls.filter((c) => c.by === second.by)).toEqual([]);
 });
 
 it('a registration that Stripe answers without its secret is replaced by one whose secret we have', async () => {
@@ -274,7 +324,7 @@ it('what changed at Stripe while the server was away arrives when it is back, ea
   await s.pass(MINUTE);
   for (const away of ['stopped', 'asleep']) {
     const before = s.deals().length;
-    if (away === 'stopped') s.stop();
+    if (away === 'stopped') await s.stop();
     const payment = s.pay();
     const refund = s.stripe.admin.refund(payment, 900);
     if (away === 'stopped') await s.pass(6 * 3_600_000 / 60); // Stripe tries again for a while and gives up
@@ -294,15 +344,26 @@ it('what changed at Stripe while the server was away arrives when it is back, ea
   expect(await db.admin`select object_key from jobs where state <> 'done'`).toHaveLength(0);
 });
 
-const quiet: [string, (s: ReturnType<typeof setup>) => void][] = [
+/** HubSpot answers this to every write of a deal, and quotes the token and what was sent, as providers do. */
+function refuseDeals(s: ReturnType<typeof setup>, status: number) {
+  s.wire.hubspot = async (req, next) => req.method !== 'GET' && /\/objects\/deals\//.test(req.url) && !req.url.endsWith('/search')
+    ? { status, headers: {}, body: JSON.stringify({ status: 'error', category: 'REFUSED', message: `${req.headers.authorization} may not write ${req.body}` }) }
+    : next(req);
+}
+const wellAgain = (s: ReturnType<typeof setup>) => { s.wire.hubspot = (req, next) => next(req); };
+const incidentLines = (s: ReturnType<typeof setup>) => s.log.filter((line) => line.includes('incident')).map((line) => line.replace('lasting customer: incident ', ''));
+
+/** The last ones: what was refused is tried again within the hour. */
+const quiet: [string, (s: ReturnType<typeof setup>) => void, true?][] = [
   ['all is well', () => {}],
   ['HubSpot gives no answer', (s) => { s.wire.hubspot = async () => { throw new Error('lost'); }; }],
   ['Stripe gives no answer', (s) => { s.wire.stripe = async () => { throw new Error('lost'); }; }],
-  ['HubSpot refuses the token', (s) => { s.wire.hubspot = async () => ({ status: 401, headers: {}, body: '{}' }); }],
-  ['Stripe refuses the key', (s) => { s.wire.stripe = async () => ({ status: 401, headers: {}, body: '{}' }); }],
+  ['HubSpot refuses the token', (s) => { s.wire.hubspot = async () => ({ status: 401, headers: {}, body: '{}' }); }, true],
+  ['Stripe refuses the key', (s) => { s.wire.stripe = async () => ({ status: 401, headers: {}, body: '{}' }); }, true],
+  ['HubSpot refuses to write a deal', (s) => refuseDeals(s, 403), true],
+  ['HubSpot has deals locked', (s) => refuseDeals(s, 423), true],
 ];
-it.each(quiet)('while nothing happens it costs at most 30 transactions and 4 calls to Stripe a minute: %s', async (_, then) => {
-  const most = (times: number[]) => Math.max(0, ...times.map((from, i) => times.slice(i).filter((t) => t < from + MINUTE).length));
+it.each(quiet)('while nothing happens it costs at most 30 transactions and 4 calls to Stripe a minute: %s', async (_, then, again) => {
   for (const waiting of [false, true]) {
     const s = setup();
     await s.start();
@@ -313,13 +374,13 @@ it.each(quiet)('while nothing happens it costs at most 30 transactions and 4 cal
     if (waiting) s.pay();
     await s.pass(5 * MINUTE);
     s.transactions.length = s.calls.length = 0;
-    await s.pass(20 * MINUTE);
+    await s.pass(again && waiting ? HOUR : 20 * MINUTE);
     expect(s.transactions.length).toBeGreaterThan(0);
     expect(most(s.transactions), `a change waits: ${waiting}`).toBeLessThanOrEqual(30);
     expect(most(s.calls.filter((c) => c.to.startsWith('stripe')).map((c) => c.at))).toBeLessThanOrEqual(4);
-    await db.clear();
+    await clear();
   }
-}, 60_000);
+}, 120_000);
 
 it('Stripe or HubSpot down from the first start on: at most 4 calls to Stripe a minute, and it is set up once they answer', async () => {
   for (const down of ['stripe', 'hubspot'] as const) {
@@ -335,7 +396,7 @@ it('Stripe or HubSpot down from the first start on: at most 4 calls to Stripe a 
     await s.pass(3_000);
     expect(s.deals()).toEqual([payment]);
     expect(await s.registered()).toEqual([ADDRESS]);
-    await db.clear();
+    await clear();
   }
 }, 60_000);
 
@@ -374,8 +435,9 @@ it('stopping waits for what is under way, and nothing begins after it', async ()
   let answer = () => {};
   s.wire.stripe = async (req, next) => { await new Promise<void>((done) => { answer = done; }); return next(req); };
   s.clock.advance(MINUTE);
+  s.calls.length = 0;
   const round = s.server().beat();
-  await expect.poll(() => s.calls.at(-1)!.to).toBe('stripe GET /v1/events');
+  await expect.poll(() => s.calls.at(-1)?.to).toBe('stripe GET /v1/events');
   let ended = false;
   const stopped = s.server().stop().then(() => { ended = true; });
   await new Promise((done) => setTimeout(done, 100));
@@ -386,3 +448,294 @@ it('stopping waits for what is under way, and nothing begins after it', async ()
   await s.pass(MINUTE);
   expect(s.transactions).toEqual([]);
 });
+
+describe('the log', () => {
+  it.each([[403, 'AUTH_EXPIRED'], [423, 'GAVE_UP']])('names an incident once when it opens, once at a restart and once when it ends: HubSpot answers %i to every write of a deal', async (status, cause) => {
+    const s = setup();
+    await s.start();
+    await s.pass(5_000);
+    refuseDeals(s, status);
+    const payment = s.pay();
+    await s.pass(2 * MINUTE);
+    expect(incidentLines(s)).toEqual([`${cause} at HubSpot opened`]);
+    const writes = () => s.calls.filter((c) => c.to === 'hubspot POST /crm/v3/objects/deals/batch/upsert').length;
+    const before = writes();
+    await s.pass(HOUR);
+    expect(writes()).toBe(before + 1); // tried again
+    expect(incidentLines(s)).toHaveLength(1);
+    await s.start();
+    await s.pass(2 * MINUTE);
+    expect(incidentLines(s).slice(1)).toEqual([`${cause} at HubSpot is still open`]);
+    wellAgain(s);
+    await s.start();
+    await s.pass(MINUTE);
+    expect(s.deals()).toEqual([payment]);
+    expect(incidentLines(s).slice(2)).toEqual([`${cause} at HubSpot is still open`, `${cause} at HubSpot ended`]);
+    await s.start();
+    await s.pass(MINUTE);
+    expect(incidentLines(s)).toHaveLength(4);
+    const log = s.log.join('\n');
+    for (const secret of [s.accounts.stripeKey, s.accounts.hubspotToken, payment]) expect(log).not.toContain(secret);
+    expect(log).not.toMatch(/whsec_|cus_|pi_|evt_|ada|example/i);
+  }, 60_000);
+
+  it('says so when the trouble is Slipway\'s own', async () => {
+    const s = setup();
+    await s.start();
+    await s.pass(5_000);
+    const payment = s.pay();
+    await s.pass(5_000);
+    // A worker that stopped with the job in its hands.
+    await db.admin`update jobs set state = 'running', locked_by = 'gone', locked_at = ${new Date(s.clock.now().getTime() - 2 * MINUTE)} where object_key = ${payment}`;
+    await s.pass(2 * MINUTE);
+    expect(incidentLines(s)).toEqual(['WORKER_CRASH in Slipway itself opened', 'WORKER_CRASH in Slipway itself ended']);
+  });
+});
+
+describe('what stopped is tried again', () => {
+  it.each(['while the server runs on', 'at a restart'])('a payment that was given up on becomes one deal, %s', async (how) => {
+    const s = setup();
+    await s.start();
+    await s.pass(5_000);
+    refuseDeals(s, 423);
+    const payment = s.pay();
+    await s.pass(10 * MINUTE);
+    expect(incidentLines(s)).toEqual(['GAVE_UP at HubSpot opened']);
+    if (how === 'at a restart') {
+      wellAgain(s);
+      await s.start();
+      await s.pass(MINUTE);
+    } else {
+      // The worst moment to be well again is just after a try.
+      const tries = s.calls.length;
+      for (let i = 0; !s.calls.slice(tries).some((c) => c.to.endsWith('/deals/batch/upsert')); i++) {
+        expect(i).toBeLessThan(60);
+        await s.pass(MINUTE);
+      }
+      wellAgain(s);
+      await s.pass(HOUR);
+    }
+    expect(s.deals()).toEqual([payment]);
+    expect(incidentLines(s).at(-1)).toBe('GAVE_UP at HubSpot ended');
+    expect(await db.admin`select 1 from incidents where state <> 'resolved'`).toHaveLength(0);
+  }, 60_000);
+
+  it('its refund given up on: the incident stays open until the refund is in, and the tries do not pile up', async () => {
+    const s = setup();
+    await s.start();
+    await s.pass(5_000);
+    const payment = s.pay();
+    await s.pass(5_000);
+    refuseDeals(s, 423);
+    s.stripe.admin.refund(payment, 900);
+    await s.pass(MINUTE);
+    for (let i = 0; i < 5; i++) { // each start tries again, as each hour does
+      await s.start();
+      await s.pass(MINUTE);
+    }
+    expect(new Set(incidentLines(s))).toEqual(new Set(['GAVE_UP at HubSpot opened', 'GAVE_UP at HubSpot is still open']));
+    expect(await db.admin`select 1 from incidents`).toHaveLength(1);
+    expect((await db.admin`select 1 from jobs where state = 'dead'`).length).toBeLessThan(3);
+    wellAgain(s);
+    await s.pass(HOUR);
+    expect(s.hubspot.admin.snapshot().deals.map((d) => d.properties.amount)).toEqual(['40.00']);
+    expect(incidentLines(s).at(-1)).toBe('GAVE_UP at HubSpot ended');
+  }, 60_000);
+
+  it('a permission taken away after the set-up and granted again: a payment made meanwhile becomes one deal within an hour, without a restart', async () => {
+    const s = setup();
+    await s.start();
+    await s.pass(5_000);
+    refuseDeals(s, 403);
+    const payment = s.pay();
+    await s.pass(10 * MINUTE);
+    const tries = s.calls.length;
+    for (let i = 0; !s.calls.slice(tries).some((c) => c.to.endsWith('/deals/batch/upsert')); i++) {
+      expect(i).toBeLessThan(60);
+      await s.pass(MINUTE);
+    }
+    wellAgain(s);
+    await s.pass(HOUR);
+    expect(s.deals()).toEqual([payment]);
+    expect(incidentLines(s)).toEqual(['AUTH_EXPIRED at HubSpot opened', 'AUTH_EXPIRED at HubSpot ended']);
+  }, 60_000);
+
+  it('a Stripe key that was refused for a while: the sweep goes on within an hour, without a restart', async () => {
+    const s = setup();
+    await s.start();
+    await s.pass(5_000);
+    s.wire.stripe = async () => ({ status: 401, headers: {}, body: '{}' });
+    await s.pass(5 * MINUTE);
+    s.wire.stripe = (req, next) => next(req);
+    await s.pass(HOUR);
+    expect(incidentLines(s)).toEqual(['AUTH_EXPIRED at Stripe opened', 'AUTH_EXPIRED at Stripe ended']);
+  }, 60_000);
+});
+
+describe('a missing permission', () => {
+  const refused = { status: 403, headers: {}, body: JSON.stringify({ error: { type: 'invalid_request_error', message: 'sk_test_quoted lacks a permission' } }) };
+  const scope = (s: ReturnType<typeof setup>, ...names: string[]) => {
+    s.wire.hubspot = async (req, next) => {
+      const answer = await next(req);
+      if (!req.url.endsWith('/access-token-info')) return answer;
+      const info = JSON.parse(answer.body);
+      return { ...answer, body: JSON.stringify({ ...info, scopes: info.scopes.filter((x: string) => !names.includes(x)) }) };
+    };
+  };
+  const stripe = (s: ReturnType<typeof setup>, call: RegExp) => { s.wire.stripe = async (req, next) => call.test(`${req.method} ${new URL(req.url).pathname}`) ? refused : next(req); };
+  const SCOPES = ['crm.objects.contacts.read', 'crm.objects.contacts.write', 'crm.objects.deals.read', 'crm.objects.deals.write',
+    'crm.schemas.contacts.read', 'crm.schemas.contacts.write', 'crm.schemas.deals.read', 'crm.schemas.deals.write'];
+  const cases: [string, (s: ReturnType<typeof setup>) => void][] = [
+    ['crm.objects.deals.write at HubSpot', (s) => scope(s, 'crm.objects.deals.write')],
+    ['customer_read at Stripe', (s) => stripe(s, /customers/)],
+    ['payment_intent_read at Stripe', (s) => stripe(s, /payment_intents/)],
+    ['charge_read at Stripe', (s) => stripe(s, /charges/)],
+    ['event_read at Stripe', (s) => stripe(s, /events/)],
+    ['webhook_write at Stripe', (s) => stripe(s, /webhook_endpoints/)],
+    ['webhook_write at Stripe', (s) => stripe(s, /POST .*webhook_endpoints/)], // it may read them
+    [[...SCOPES.map((name) => `${name} at HubSpot`), ...['customer_read', 'payment_intent_read', 'charge_read', 'event_read', 'webhook_write'].map((name) => `${name} at Stripe`)].join(', '),
+      (s) => { scope(s, ...SCOPES); s.wire.stripe = async () => refused; }],
+  ];
+  it.each(cases)('%s: the log names it, and once it is granted the set-up finishes without a restart', async (names, take) => {
+    const s = setup();
+    take(s);
+    await s.start();
+    await s.pass(11 * MINUTE);
+    const setUp = s.log.filter((line) => !line.includes('incident'));
+    expect(setUp[0]).toMatch(new RegExp(`^lasting customer: not set up yet \\(missing permissions?: ${names.replaceAll('.', '\\.')}\\), trying again in 60 seconds$`));
+    for (const line of setUp) expect(line).toContain(`: ${names})`);
+    const later = (times: { at: number }[]) => times.map((c) => c.at).filter((at) => at > s.calls[0]!.at + 5_000);
+    expect(most(later(s.calls.filter((c) => c.to.startsWith('stripe'))))).toBeLessThanOrEqual(4);
+    expect(most(later(s.transactions.map((at) => ({ at }))))).toBeLessThanOrEqual(30);
+    wellAgain(s);
+    s.wire.stripe = (req, next) => next(req);
+    await s.pass(6 * MINUTE);
+    expect(s.log.filter((line) => line.endsWith('set up, Stripe sends its webhooks'))).toHaveLength(1);
+    const payment = s.pay();
+    await s.pass(3_000);
+    expect(s.deals()).toEqual([payment]);
+    expect(await s.registered()).toEqual([ADDRESS]);
+  });
+
+  it('at a restart, with a payment waiting for it: the payment is in a minute after the set-up finished', async () => {
+    const s = setup();
+    await s.start();
+    await s.pass(5_000);
+    scope(s, 'crm.objects.deals.write');
+    const told = s.wire.hubspot;
+    refuseDeals(s, 403);
+    const refuses = s.wire.hubspot;
+    s.wire.hubspot = (req, next) => refuses(req, (again) => told(again, next));
+    const payment = s.pay();
+    await s.start();
+    await s.pass(2 * MINUTE);
+    expect(s.log.at(-1)).toContain('missing permission: crm.objects.deals.write at HubSpot');
+    wellAgain(s);
+    await s.pass(6 * MINUTE);
+    expect(s.deals()).toEqual([payment]);
+  });
+});
+
+describe('two servers on one database', () => {
+  const by = (s: ReturnType<typeof setup>, server: { by: number }) => s.calls.filter((c) => c.by === server.by);
+
+  it.each(['with a goodbye', 'cut off'])('only the first works, and the second takes over within a minute when it stops, %s', async (how) => {
+    const s = setup();
+    const first = await s.start();
+    await s.pass(MINUTE);
+    const second = await s.beside();
+    const payments = [s.pay()];
+    await s.pass(2 * MINUTE);
+    expect(s.deals()).toEqual(payments);
+    expect(by(s, second)).toEqual([]);
+    expect(s.log.filter((line) => line.includes('another server works for it'))).toHaveLength(1);
+    s.transactions.length = 0;
+    await s.pass(5 * MINUTE);
+    expect(most(s.transactions)).toBeLessThanOrEqual(30); // both together
+
+    payments.push(s.pay());
+    for (const { deliveryId, request } of s.stripe.admin.dueDeliveries()) s.stripe.admin.reportDelivery(deliveryId, (await second.receive(request)).status);
+    if (how === 'cut off') await first.cutOff();
+    else await first.stop();
+    const had = by(s, first).length;
+    await s.pass(MINUTE);
+    expect(by(s, first)).toHaveLength(had);
+    expect(s.deals()).toEqual(payments);
+    expect(await s.registered()).toEqual([ADDRESS]);
+    expect(new Set(await s.inbox())).toEqual(new Set(['accepted']));
+  });
+
+  it('a first server that falls silent with its connection open loses its turn in half a minute, and does nothing more when it wakes', async () => {
+    const s = setup();
+    const first = await s.start();
+    await s.pass(MINUTE);
+    // It falls asleep with a payment in its hands, waiting for Stripe's answer.
+    let answer: (() => void) | null = null;
+    s.wire.stripe = async (req, next) => {
+      if (/payment_intents/.test(req.url) && !answer) await new Promise<void>((done) => { answer = done; });
+      return next(req);
+    };
+    const payment = s.pay();
+    for (const { deliveryId, request } of s.stripe.admin.dueDeliveries()) s.stripe.admin.reportDelivery(deliveryId, (await first.receive(request)).status);
+    await expect.poll(() => answer).not.toBeNull();
+    const had = by(s, first).length;
+    const second = await s.beside();
+    const from = Date.now();
+    while (!by(s, second).length) {
+      expect(Date.now() - from).toBeLessThan(MINUTE);
+      s.clock.advance(1_000);
+      await second.beat();
+      await new Promise((done) => setTimeout(done, 1_000)); // the silence is measured by the database, on its own clock
+    }
+    answer!();
+    await s.pass(3 * MINUTE);
+    expect(by(s, first)).toHaveLength(had);
+    expect(s.deals()).toEqual([payment]);
+    expect(await s.registered()).toEqual([ADDRESS]);
+  }, 90_000);
+
+  it('a new server with another Stripe key does not take the old one\'s keys away while that one works', async () => {
+    const s = setup();
+    await s.start();
+    await s.pass(5_000);
+    await s.beside({ stripeKey: 'sk_test_another' });
+    const payment = s.pay();
+    await s.pass(2 * MINUTE);
+    expect(s.deals()).toEqual([payment]); // by way of the sweep: the new server cannot check the signature yet
+  });
+});
+
+it('calls older than 30 days are deleted, some at a time, and what tells how a connection is doing stays', async () => {
+  const s = setup();
+  await s.start();
+  await s.pass(MINUTE);
+  const states = () => withTenant(db.sql, LASTING_ID, connectionStates);
+  const [, hubspot] = await states(); // its last call was in the set-up, and will be 40 days old
+  // 40 days at rest: a sweep every 30 seconds.
+  const from = s.clock.now();
+  await db.admin`
+    insert into attempts (tenant_id, provider, route, status, latency_ms, at, diagnosed)
+    select ${LASTING_ID}, 'stripe', 'GET /v1/events', 200, 100, ${from}::timestamptz + n * interval '30 seconds', true from generate_series(1, 40 * 2880) n`;
+  // Before that HubSpot refused the token, and then gave no answer: the refusal says that the key is still to blame.
+  await db.admin`
+    insert into attempts (tenant_id, provider, route, status, error_class, latency_ms, at, diagnosed) values
+      (${LASTING_ID}, 'hubspot', 'GET /refused', 401, 'auth', 1, ${new Date(from.getTime() + 1_000)}, true),
+      (${LASTING_ID}, 'hubspot', 'GET /failed', 500, 'server', 1, ${new Date(from.getTime() + 2_000)}, true),
+      (${LASTING_ID}, 'hubspot', 'GET /newest', null, 'timeout', 1, ${new Date(from.getTime() + 3_000)}, true)`;
+  await db.admin`analyze attempts`; // Postgres does it by itself in time
+  s.clock.advance(40 * DAY);
+  const rows = async () => (await db.admin`select count(*)::int as n from attempts`)[0]!.n as number;
+  const all = await rows();
+  await s.pass(1_000);
+  expect(all - await rows()).toBeGreaterThan(900);
+  expect(all - await rows()).toBeLessThanOrEqual(1_000);
+  await s.pass(20 * MINUTE);
+  const kept = await db.admin`select provider, route from attempts where at < ${new Date(s.clock.now().getTime() - 30 * DAY - HOUR)} order by at`;
+  expect([...kept]).toEqual([{ provider: 'hubspot', route: 'GET /refused' }, { provider: 'hubspot', route: 'GET /newest' }]);
+  expect(await rows()).toBeLessThan(30 * 2_880 + 200);
+  expect(hubspot).toMatchObject({ provider: 'hubspot', label: 'Connected' });
+  expect((await states())[1]).toMatchObject({ provider: 'hubspot', route: 'GET /newest', label: 'Provider not answering' });
+  const before = await rows();
+  await s.pass(2 * HOUR); // adds 240
+  expect(await rows()).toBeLessThan(before + 150);
+}, 240_000);
