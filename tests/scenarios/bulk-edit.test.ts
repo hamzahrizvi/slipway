@@ -1,0 +1,53 @@
+// Many customers changed at the same moment, none with a phone: one call to HubSpot for each, and hardly any more.
+import { afterAll, afterEach, beforeAll, expect, it } from 'vitest';
+import { createManualClock } from '../../src/lab/clock.ts';
+import { checkWorld } from '../../src/lab/oracle.ts';
+import { createWorld } from '../../src/lab/world.ts';
+import { createTestDb } from '../helpers/db.ts';
+import type { TestDb } from '../helpers/db.ts';
+import { held, raw, remembered } from '../helpers/remembered.ts';
+
+let db: TestDb;
+beforeAll(async () => { db = await createTestDb(); }, 60_000);
+afterEach(() => db.clear());
+afterAll(() => db?.drop());
+
+/** Renames `count` live customers at once, and lives on for a minute at the demo's rhythm. */
+async function renameAll(count: number, seed: number) {
+  const clock = createManualClock();
+  const w = await createWorld({ sql: db.sql, clock, seed });
+  const customers = Array.from({ length: count }, (_, i) => w.stripe.admin.createCustomer({ email: `p${i}@example.test`, name: `Person Number${i}` }));
+  await w.settle();
+  const incidents = async () => (await db.admin`select 1 from incidents`).length;
+  const before = await incidents();
+  let calls = 0;
+  const real = w.hubspot.handle;
+  w.hubspot.handle = (req, o) => { calls++; return real(req, o); };
+  const renamed = () => w.hubspot.admin.snapshot().contacts.filter((c) => c.properties.lastname?.startsWith('Renamed')).length;
+
+  customers.forEach((c, i) => w.stripe.admin.updateCustomer(c.id, { name: `Person Renamed${i}` }));
+  const start = clock.now().getTime();
+  let seconds = Infinity;
+  while (clock.now().getTime() - start < 60_000) {
+    while (await w.step());
+    if (renamed() === count) seconds = Math.min(seconds, (clock.now().getTime() - start) / 1000);
+    await w.engine.sweep(w.tenantId);
+    await w.engine.tick();
+    clock.advance(5_000);
+  }
+  expect(checkWorld(w)).toEqual({ lost: [], duplicated: [], mismatched: [] });
+  expect(await remembered(db, w)).toEqual(held(w));
+  expect(Object.values(await raw(db, w)).filter((r) => r && 'removed' in r)).toEqual([]);
+  return { calls, seconds, raised: (await incidents()) - before };
+}
+
+it('60 customers renamed at once cost at most 65 calls to HubSpot and raise no incident', async () => {
+  const { calls, seconds, raised } = await renameAll(60, 81);
+  expect(raised).toBe(0);
+  expect(calls).toBeLessThanOrEqual(65);
+  expect(seconds).toBe(0);
+}, 60_000);
+
+it('300 customers renamed at once are in sync within 35 seconds', async () => {
+  expect((await renameAll(300, 82)).seconds).toBeLessThanOrEqual(35);
+}, 120_000);

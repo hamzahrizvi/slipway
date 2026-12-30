@@ -58,7 +58,7 @@ every start gives `slipway_app` that password and leaves `slipway_lab` without o
 | `inbox_events` | Every webhook received, and the events the sweep and the test run found in Stripe's log | unique `(tenant_id, provider, event_id)`; `disposition` (`accepted`, `duplicate`, `rejected`, `recovered`); raw body, of a rejected one only the event id it names |
 | `jobs` | The queue | `kind`, `object_key`, `state` (`ready`, `running`, `done`, `dead`), `run_at`, `attempts`, `locked_by`, `locked_at`, `last_error`, `diagnosed` (a dead job that has raised its incident); unique partial index on `(tenant_id, kind, object_key) where state = 'ready'` |
 | `links` | Stripe id to HubSpot id | unique `(tenant_id, stripe_type, stripe_id)`; `synced_at`; `email_held_by`, the contact that has a customer's email, and `synced_hash`, a hash of the email seen on it then; `remembered`, what each side held at the last sync (see Two-way rules) |
-| `attempts` | Every outbound call, except the regular look at HubSpot's list of fields while HubSpot answers (see Two-way rules). Those of the lasting customer are kept for 30 days | the `Attempt` type plus `tenant_id`, `job_id` |
+| `attempts` | Every outbound call, except the regular look at HubSpot's fields while HubSpot answers (see Two-way rules). Those of the lasting customer are kept for 30 days | the `Attempt` type plus `tenant_id`, `job_id` |
 | `incidents` | Open and past findings | `cause`, `side`, `provider`, `state` (`open`, `recovering`, `resolved`), `detected_at`, `resolved_at`, `summary`, `fix`, `missing_fields` (see Removed fields) |
 | `gate_results` | Go-live checklist | `gate`, `passed`, `evidence jsonb`, `checked_at` |
 | `imports` | The history import, one per customer | `state` (`running`, `stopped`, `finished`), `customers_done`, `payments_done`, and its place: `phase` and `page` (see History import) |
@@ -129,8 +129,10 @@ When HubSpot refuses a call because it does not have a field that the call names
 - **It names every such field** as HubSpot calls it, and says whether it is a contact or a deal field: in the summary, the
   advice, its line in Activity and, while it is open, the runbook. The advice is to restore the old field, because a new one with
   the same name starts empty.
-- **There is one open incident,** and a field that goes missing later is added to it, in the summary and the advice. A field that
-  is back is not taken off it while another is still missing. Activity's line stays as it was when the incident opened.
+- **There is one open incident,** and a field that goes missing later is added to it, in the summary and the advice. One that HubSpot
+  has again while another is still missing is taken off it by the next look at HubSpot's fields (see When HubSpot is asked for its
+  fields), within a minute while the connection is active. With all of them back it keeps the last names and closes once no change waits.
+  Activity's line stays as it was when the incident opened, and its closing line names no field.
 - **It speaks of refused calls and not of writes,** because looking up a contact by `stripe_customer_id` can be refused too. So while
   that field is missing the incident also opens for a customer that was deleted in Stripe and never reached HubSpot.
 - **When HubSpot's answer names no field,** the incident opens too and says so, for the kind of record that the call was about. A
@@ -273,16 +275,15 @@ values of a mapping are not in it. Nothing reads it yet.
   a link from before this was kept, until its next sync.
 - When a mapped field is removed in HubSpot, it is remembered as empty in HubSpot on every link of that kind, because its
   values are gone. So nobody takes it for a person emptying the field record by record. It is noticed when HubSpot refuses a
-  write for it, and otherwise by the tick, which asks HubSpot every 30 seconds which fields it has. Such a link also lists the
-  field under `removed`, beside the two sides, until the field is back.
-- HubSpot's answer to a write leaves out an empty field and a removed one alike. When it leaves one out of a record that was
-  there before, that job also asks HubSpot which fields it has, without an `attempts` row, and lists the missing ones under
-  `removed`, whether or not the link knew a value for them. Without an answer to that it lists all that were left out.
-- A field that is back is told by its `createdAt`. If it is newer than a link's last sync, the field was made anew and is empty
-  there. If not, it was restored with its old values: the tick reads them from HubSpot, 100 records in a call and at most 1,000
-  of each kind every 30 seconds, and remembers them. It writes nothing to HubSpot for that. The look raises no
-  incident, waits while the connection is paused, and is not made for a customer with nothing remembered. It makes an
-  `attempts` row only while the newest call to HubSpot on file was refused, turned away or not answered.
+  write for it, and otherwise by the look at HubSpot's fields. Such a link also lists the field under `removed`, beside the two
+  sides, until the field is back and was read.
+- HubSpot's answer to a write leaves out an empty field and a removed one alike. So a link lists under `removed` every field that
+  was left out, unless the write made the record, which had nothing before. The next look reads what those fields held at the
+  moment of the write, from HubSpot's history of each field. A value that came back with a restored field was there before, and is
+  remembered. What a person typed or changed after the write was not, so it still counts as that person's change.
+- A field that is back is told by its `createdAt`. If it is newer than a link's last write, the field was made anew and is empty
+  there. If not, it was restored with its old values, and they are read. The time of a write is the one in HubSpot's own answer to
+  it, kept with the link (`at`), so it does not matter whether HubSpot's clock and ours agree.
 
 The table goes from top to bottom: the first row that fits decides. "Before" is what was remembered, and "none" when that is
 missing for one side or both. A name counts as one field.
@@ -315,6 +316,17 @@ holds instead, whatever the setting and the policy. A value is remembered for ea
 
 Fields are decided one by one: a field waiting for a person does not hold back the others. Doing what the answer says
 and asking again gives nothing to write, except for fields that wait for a person.
+
+**When HubSpot is asked for its fields.** By the tick, every 30 seconds. The go-live checks ask too, but no job does, so
+changing a record costs no call for its fields.
+
+- A look is one call for each kind of record, contacts and deals, of which something is remembered or which the open incident for
+  removed fields names. Then one call for each 100 records of which a field is still to be read, at most 1,000 of each kind in a
+  look. Mostly those are the records changed since the last look that have an empty mapped field: 60 such customers renamed at
+  once cost 62 calls, 60 writes, the list and one read.
+- Of a customer at rest it costs two calls every 30 seconds at most, or as often as the server ticks. It writes nothing to HubSpot.
+- It raises no incident and waits while the connection is paused or on hold. A look that gets no answer is made again 30 seconds
+  later. It makes `attempts` rows only while the newest call to HubSpot on file was refused, turned away or not answered.
 
 **What the switch to two ways has to do first.** Before anything is written, it shows a person every field that is empty in Stripe
 and filled in HubSpot, a last name beside a name of one word in Stripe included. One-way sync leaves a value in HubSpot when it is

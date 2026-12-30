@@ -107,6 +107,30 @@ it('Field removed: the next payment raises one incident that names it, and switc
   expect(await v.unsynced()).toEqual([]);
 }, 60_000);
 
+it('two fields removed and one put back: the runbook names the other within a minute, and the closing line fits one field and several', async () => {
+  const v = await visitor();
+  const { admin } = v.world.hubspot;
+  const customer = (await v.call('GET', '/api/lab')).stripe.customers[0].id;
+  await v.call('POST', '/api/lab/faults/schema_drift');
+  admin.archiveProperty('deals', 'closedate');
+  await v.pay(customer);
+  await v.wait(30_000);
+  const attention = async () => {
+    const { body } = await app.inject({ url: '/api/golive/documents/runbook', headers: { cookie: v.cookie } });
+    return body.slice(body.indexOf('What needs attention'), body.indexOf('When something goes wrong'));
+  };
+  expect(await attention()).toMatch(/closedate.*dealname/);
+  admin.restoreProperty('deals', 'closedate');
+  await v.wait(60_000);
+  expect(await attention()).toContain('dealname');
+  expect(await attention()).not.toContain('closedate');
+
+  await v.call('DELETE', '/api/lab/faults/schema_drift');
+  await v.wait(90_000);
+  expect((await v.call('GET', '/api/lab')).feed.filter((l: Line) => l.kind === 'recovery').map((l: Line) => l.text))
+    .toContain('Resolved: A mapped field was removed or changed. HubSpot takes every field we send again and no change is waiting.');
+}, 60_000);
+
 for (const fault of Object.keys(FAULT_TRUTH) as FaultId[]) {
   it(`${fault}: switch on, add a customer, take a payment, switch off finds its incident or note`, async () => {
     const v = await visitor();

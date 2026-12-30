@@ -37,8 +37,8 @@ function missingFields(refused: Attempt[], known: string[]): string[] {
 
 const all = (words: string[]) => new Intl.ListFormat('en-GB').format(words);
 
-/** What a removed field's incident says and advises. */
-function aboutMissing(name: string, fields: string[]): [summary: string, fix: string] {
+/** What a removed field's incident says and advises. `fields` as Finding has them. */
+export function aboutMissing(name: string, fields: string[]): [summary: string, fix: string] {
   const each = fields.map((f) => {
     const [type, field] = f.split('.');
     return { kind: type === 'deals' ? 'deal' : 'contact', field };

@@ -124,14 +124,14 @@ describe('objects', () => {
       new: true,
       archived: false,
       properties: { stripe_customer_id: 'cus_1', email: 'a@b.test', firstname: 'Ada' },
-      createdAt: '2030-01-01T00:00:00.000Z',
+      createdAt: '2030-01-01T00:00:00.001Z', // no two changes share a time, and the property was made first
     });
 
     nowMs += 5000;
     const second = await upsert('contacts', 'stripe_customer_id', 'cus_1', { email: 'a@b.test', firstname: 'Ada' });
     expect(second.json.results[0].new).toBe(false);
     expect(second.json.results[0].id).toBe(first.json.results[0].id);
-    expect(second.json.results[0].createdAt).toBe('2030-01-01T00:00:00.000Z');
+    expect(second.json.results[0].createdAt).toBe('2030-01-01T00:00:00.001Z');
     expect(second.json.results[0].updatedAt).toBe('2030-01-01T00:00:05.000Z');
     expect(sim.admin.snapshot().contacts).toHaveLength(1);
 
@@ -230,7 +230,7 @@ describe('objects', () => {
       expect(await city(old)).toEqual({ city: 'Oldtown', plan: 'gold' });
       expect(await city(bare)).toEqual({});
       expect(await city(gone.id)).toEqual({});
-      expect((await list()).find((p) => p.name === 'plan')!.createdAt).toBe('2030-01-01T00:00:00.000Z');
+      expect((await list()).find((p) => p.name === 'plan')!.createdAt).toBe('2030-01-01T00:00:00.001Z');
       expect((await list()).find((p) => p.name === 'city')).not.toHaveProperty('createdAt');
       expect((await list()).map((p) => p.name)).not.toContain('never_there');
       expect((await call('PATCH', `/crm/v3/objects/contacts/${old}`, { properties: { city: 'Newtown' } })).status).toBe(200);
@@ -260,6 +260,26 @@ describe('objects', () => {
     expect(some.json).toMatchObject({ results: [{ id }], numErrors: 1, errors: [{ category: 'OBJECT_NOT_FOUND', context: { ids: ['999'] } }] });
     expect((await read([])).status).toBe(400);
     expect((await read(Array(101).fill(id))).status).toBe(400);
+  });
+
+  it('batch read gives the history of a property, newest first: it comes back with a restored one, and one made anew has none', async () => {
+    const made = await upsert('contacts', 'email', 'a@b.test', { city: 'Oldtown' });
+    const { id } = made.json.results[0];
+    sim.admin.updateContact(id, { city: 'Newtown' }); // at the same moment, and still told apart
+    const latest = await upsert('contacts', 'email', 'a@b.test', { city: 'Newtown', firstname: 'Ada' }); // no change of the city
+    const history = async () => (await call('POST', '/crm/v3/objects/contacts/batch/read', { inputs: [{ id }], propertiesWithHistory: ['city', 'none'] }))
+      .json.results[0].propertiesWithHistory;
+    const { city } = await history();
+    expect(city).toMatchObject([{ value: 'Newtown', sourceType: 'CRM_UI' }, { value: 'Oldtown', sourceType: 'INTEGRATION' }]);
+    const times = [latest.json.results[0].updatedAt, city[0].timestamp, city[1].timestamp];
+    expect(times).toEqual([...new Set(times)].sort().reverse());
+    sim.admin.archiveProperty('contacts', 'city');
+    expect(await history()).toBeUndefined();
+    sim.admin.restoreProperty('contacts', 'city');
+    expect(await history()).toEqual({ city });
+    sim.admin.archiveProperty('contacts', 'city');
+    await call('POST', '/crm/v3/properties/contacts', { ...uniqueProp('city'), hasUniqueValue: false });
+    expect(await history()).toEqual({ city: [] });
   });
 
   it('a renamed property keeps its values under the new name and refuses the old one', async () => {

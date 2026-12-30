@@ -14,7 +14,7 @@ HubSpot's public documentation, read on 26 December 2026.
 | `POST /crm/v3/properties/{type}` | **201** with the property; 409 if the name exists |
 | `POST /crm/v3/objects/{type}/batch/upsert` | 200 `{status: "COMPLETE", results}` each with `new` |
 | `GET /crm/v3/objects/{type}/{id}` | 200 with the object and the `properties` asked for; 404 if missing. With `idProperty` the id is that unique property's value |
-| `POST /crm/v3/objects/{type}/batch/read` | 200 `{status: "COMPLETE", results}` with the `properties` asked for, for 1 to 100 `inputs: [{id}]`; **207** with `numErrors` and `errors` as well when some ids do not exist |
+| `POST /crm/v3/objects/{type}/batch/read` | 200 `{status: "COMPLETE", results}` with the `properties` asked for, for 1 to 100 `inputs: [{id}]`; **207** with `numErrors` and `errors` as well when some ids do not exist. With `propertiesWithHistory: [name]` each record also has the history of those properties, `{name: [{value, timestamp, sourceType}]}`, newest first and `[]` when it never had a value |
 | `PATCH /crm/v3/objects/{type}/{id}` | 200 with the object; 404 if missing |
 | `POST /crm/v3/objects/{type}/search` | 200 `{total, results}`, and `paging.next.after` while there are more |
 | `PUT /crm/v4/objects/deals/{dealId}/associations/default/contacts/{contactId}` | 200 `{}`; 404 if either is missing |
@@ -46,8 +46,15 @@ Order of checks on every call: token (401), rate limit (429), then the route.
 - **A property made through the API has `createdAt`.** Slipway tells by it that a field was removed and made anew. The
   reference lists it for every property but does not require it
   (https://developers.hubspot.com/docs/api-reference/legacy/crm/properties/get-properties); the default ones here have none.
-- **Upsert and PATCH answer with every property the record has.** Slipway remembers from that answer what HubSpot holds. The
-  real API may answer with little more than the properties that were written: look at this with the first real account.
+- **Upsert and PATCH answer with every property the record has.** Slipway remembers from that answer what HubSpot holds, and
+  reads the mapped fields that it leaves out within a minute. The real API may answer with little more than the properties
+  that were written: then nearly every changed record is read again, 100 in a call.
+- **The history of a property** has the shape of the reference
+  (https://developers.hubspot.com/docs/api-reference/latest/crm/objects/objects/batch/get-objects, read on 30 December 2026).
+  Its order is not documented, so Slipway sorts it. Batch calls are limited to 100 records in the guide, which names no smaller
+  number for a read with history: look at that with the first real account.
+- **No two changes share a time.** When the lab's clock stands still, `createdAt`, `updatedAt` and the times in a history are
+  still each a millisecond later than the one before, because in a real account two changes are never made at one moment.
 - **Search returns only the default properties** (email and names for contacts) plus those named in `properties`, as
   HubSpot's documentation says. The docs disagree on whether dates and `hs_object_id` are among the defaults.
 - **Batch upsert keyed on our own property answers 409 with the other contact's id when the email is taken.** Users
@@ -72,6 +79,8 @@ deleted for good. The API reference calls the removal a move "to the recycling b
   and another that the name of a removed property stays taken
   (https://community.hubspot.com/t/deleted-custom-property-internal-name-still-reserved/160300).
 - That restoring gives no webhooks and does not move the time of a record's last change. Here it does neither.
+- That a restored property has its old history, with the old times. It has here. If the real one gave the values the time at which
+  they were restored, Slipway would take them for typed by a person after its last write.
 
 The 90 days are not simulated.
 
