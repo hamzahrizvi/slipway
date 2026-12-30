@@ -34,6 +34,14 @@ afterAll(() => db?.drop());
 /** How many servers have the turn to work. The database lets go of it a moment after a server was cut off. */
 const turns = async () => (await db.admin`select 1 from pg_locks where locktype = 'advisory' and objid = 733103 and granted
   and database = (select oid from pg_database where datname = current_database())`).length;
+/** On a busy PC a call can take longer than the second that poll waits by itself. */
+const SOON = { timeout: 9_000 };
+/** The database ends the turn of the server that has it, as it does after a silence. */
+const endTurn = async () => {
+  await db.admin`select pg_terminate_backend(pid) from pg_locks where locktype = 'advisory' and objid = 733103 and granted
+    and database = (select oid from pg_database where datname = current_database())`;
+  await expect.poll(turns, SOON).toBe(0);
+};
 /** The most of these times that fall in one minute. */
 const most = (times: number[]) => Math.max(0, ...times.map((from, i) => times.slice(i).filter((t) => t < from + MINUTE).length));
 
@@ -492,6 +500,64 @@ describe('the log', () => {
   });
 });
 
+describe('a payment from before the first set-up was done', () => {
+  const refused = { status: 403, headers: {}, body: '{}' };
+  /** A minute and a bit in which no webhook gets through, Stripe's further tries included. */
+  const lose = async (s: ReturnType<typeof setup>) => {
+    for (let i = 0; i < 70; i++) {
+      for (const d of s.stripe.admin.dueDeliveries()) s.stripe.admin.reportDelivery(d.deliveryId, 'failed');
+      s.clock.advance(1_000);
+      await s.server()?.beat();
+    }
+  };
+  const MISSED = ['MISSED_WEBHOOK at Stripe opened', 'MISSED_WEBHOOK at Stripe ended'];
+
+  it.each([['HubSpot may not be read', 'hubspot', /access-token-info/], ['the webhook may not be registered', 'stripe', /webhook_endpoints/]] as const)(
+    'is no missed webhook, and arrives; one that is missed later is told, also when it took another registration: %s', async (_, provider, call) => {
+      const s = setup();
+      s.wire[provider] = async (req, next) => call.test(req.url) ? refused : next(req);
+      await s.start();
+      const early = s.pay();
+      await s.pass(3 * MINUTE);
+      await s.start(); // the first set-up is still not done
+      await s.pass(3 * MINUTE);
+      s.wire[provider] = (req, next) => next(req);
+      const payments = [early];
+      while (!s.log.at(-1)!.endsWith('set up, Stripe sends its webhooks')) {
+        payments.push(s.pay()); // the last of them so late that the sweep finds it after the set-up
+        await s.pass(10_000);
+      }
+      await s.pass(3 * MINUTE);
+      expect(s.deals().sort()).toEqual(payments.sort());
+      expect(s.log.join()).not.toContain('MISSED_WEBHOOK');
+
+      payments.push(s.pay());
+      await lose(s);
+      await s.pass(3 * MINUTE);
+      expect(incidentLines(s)).toEqual(MISSED);
+      await s.stop();
+      await db.admin`update connections set webhook_since = null`; // as in a database from before it was kept
+      payments.push(s.pay());
+      await lose(s);
+      await s.start({ publicUrl: 'https://moved.example.test' });
+      await s.pass(3 * MINUTE);
+      expect(incidentLines(s)).toEqual([...MISSED, ...MISSED]);
+      expect(s.deals().sort()).toEqual(payments.sort());
+    });
+
+  it('is none either when the server was cut off between the sweep and the look at what it found', async () => {
+    const s = setup();
+    s.wire.stripe = async (req, next) => /webhook_endpoints/.test(req.url) ? refused : next(req);
+    await s.start();
+    s.pay();
+    await s.pass(MINUTE);
+    await db.admin`update inbox_events set reason = null, diagnosed = false`;
+    await s.start();
+    await s.pass(MINUTE);
+    expect(incidentLines(s)).toEqual([]);
+  });
+});
+
 describe('what stopped is tried again', () => {
   it.each(['while the server runs on', 'at a restart'])('a payment that was given up on becomes one deal, %s', async (how) => {
     const s = setup();
@@ -603,7 +669,7 @@ describe('a missing permission', () => {
     await s.pass(11 * MINUTE);
     const setUp = s.log.filter((line) => !line.includes('incident'));
     expect(setUp[0]).toMatch(new RegExp(`^lasting customer: not set up yet \\(missing permissions?: ${names.replaceAll('.', '\\.')}\\), trying again in 60 seconds$`));
-    for (const line of setUp) expect(line).toContain(`: ${names})`);
+    for (const line of setUp) for (const name of names.split(', ')) expect(line).toContain(name);
     const later = (times: { at: number }[]) => times.map((c) => c.at).filter((at) => at > s.calls[0]!.at + 5_000);
     expect(most(later(s.calls.filter((c) => c.to.startsWith('stripe'))))).toBeLessThanOrEqual(4);
     expect(most(later(s.transactions.map((at) => ({ at }))))).toBeLessThanOrEqual(30);
@@ -615,6 +681,24 @@ describe('a missing permission', () => {
     await s.pass(3_000);
     expect(s.deals()).toEqual([payment]);
     expect(await s.registered()).toEqual([ADDRESS]);
+  });
+
+  it('one of two granted: no later line says that it is missing, and a try costs no more calls', async () => {
+    const s = setup();
+    stripe(s, /customers|charges/);
+    await s.start();
+    await s.pass(30_000);
+    expect(s.log).toEqual(['lasting customer: not set up yet (missing permissions: customer_read at Stripe, charge_read at Stripe), trying again in 60 seconds']);
+    stripe(s, /customers/);
+    s.log.length = s.calls.length = 0;
+    await s.pass(10 * MINUTE);
+    expect(s.log.length).toBeGreaterThan(1);
+    for (const line of s.log) expect(line).toContain('(missing permission: customer_read at Stripe; not looked at again: charge_read at Stripe)');
+    expect(s.calls.filter((c) => c.to.startsWith('stripe') && !c.to.endsWith('/events'))).toHaveLength(s.log.length);
+    wellAgain(s);
+    s.wire.stripe = (req, next) => next(req);
+    await s.pass(6 * MINUTE);
+    expect(s.log.at(-1)).toContain('set up, Stripe sends its webhooks');
   });
 
   it('at a restart, with a payment waiting for it: the payment is in a minute after the set-up finished', async () => {
@@ -693,6 +777,80 @@ describe('two servers on one database', () => {
     expect(s.deals()).toEqual([payment]);
     expect(await s.registered()).toEqual([ADDRESS]);
   }, 90_000);
+
+  it.each(['a success', 'a refusal'])('the first loses its turn while it registers the webhook, and Stripe answers it after the second made its own: %s changes nothing', async (how) => {
+    const s = setup();
+    let answer: (() => void) | null = null;
+    s.wire.stripe = async (req, next) => {
+      if (req.method !== 'POST' || answer) return next(req);
+      const made = how === 'a success' ? await next(req) : { status: 400, headers: {}, body: '{}' };
+      await new Promise<void>((done) => { answer = done; });
+      return made;
+    };
+    const first = await s.start();
+    const settingUp = first.beat();
+    await expect.poll(() => answer, SOON).not.toBeNull();
+    await endTurn();
+    const second = await s.beside();
+    await second.beat();
+    expect(s.log).toContain('lasting customer: set up, Stripe sends its webhooks');
+    const onFile = async () => (await db.admin`select secrets_encrypted, webhook_secret_at from connections order by provider`).map((r) => [r.secrets_encrypted.toString('hex'), r.webhook_secret_at]);
+    const was = await onFile();
+    answer!();
+    await settingUp;
+    expect(await onFile()).toEqual(was);
+
+    const payments = [s.pay()];
+    for (const { deliveryId, request } of s.stripe.admin.dueDeliveries()) {
+      const { status } = await first.receive(request); // both take what Stripe sends
+      expect(status).toBe(200);
+      s.stripe.admin.reportDelivery(deliveryId, status);
+    }
+    payments.push(s.pay());
+    await s.pass(3 * MINUTE);
+    expect(s.deals().sort()).toEqual(payments.sort());
+    expect(new Set(await s.inbox())).toEqual(new Set(['accepted']));
+    expect(await s.registered()).toEqual([ADDRESS]);
+    expect(incidentLines(s)).toEqual([]);
+    expect(s.log.filter((line) => line.includes('set up'))).toHaveLength(1); // the first says nothing of a set-up that is no longer its own
+  });
+
+  it.each([['ends', 0], ['fails', 500], ['puts back', 429]])('a server that wakes up after its turn neither ends, fails nor puts back the job that the other is running: with an answer after which it %s its own', async (_, status) => {
+    const s = setup();
+    const first = await s.start();
+    await s.pass(5_000);
+    // The last call of a payment waits, at each of the two.
+    const answers: ((status: number) => void)[] = [];
+    let both = () => {};
+    const waiting = new Promise<void>((done) => { both = done; });
+    s.wire.hubspot = async (req, next) => {
+      if (req.method !== 'PUT') return next(req);
+      const refusal = await new Promise<number>((done) => { if (answers.push(done) === 2) both(); });
+      return refusal ? { status: refusal, headers: {}, body: '{}' } : next(req);
+    };
+    const payment = s.pay();
+    for (const { deliveryId, request } of s.stripe.admin.dueDeliveries()) s.stripe.admin.reportDelivery(deliveryId, (await first.receive(request)).status);
+    await expect.poll(() => answers.length, SOON).toBe(1);
+    await endTurn();
+    const second = await s.beside();
+    while (answers.length < 2) { // the first one's lease has to run out
+      s.clock.advance(5_000);
+      await Promise.race([second.beat(), waiting]);
+    }
+    const job = async () => (await db.admin`select state, attempts, locked_by, run_at, last_error from jobs where object_key = ${payment}`).map((r) => ({ ...r }));
+    const was = await job();
+    expect(was).toMatchObject([{ state: 'running', attempts: 2 }]);
+    answers[0]!(status);
+    await first.beat();
+    expect(await job()).toEqual(was);
+    answers[1]!(0);
+    await second.beat();
+    expect(await job()).toMatchObject([{ state: 'done', attempts: 2 }]);
+    wellAgain(s);
+    await s.pass(3 * MINUTE);
+    expect(s.deals()).toEqual([payment]);
+    expect(await job()).toMatchObject([{ state: 'done', attempts: 2 }]);
+  });
 
   it('a new server with another Stripe key does not take the old one\'s keys away while that one works', async () => {
     const s = setup();

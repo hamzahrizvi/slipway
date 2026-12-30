@@ -5,6 +5,7 @@ minor version is made when a piece of the [roadmap](ROADMAP.md) is finished.
 
 ## Unreleased
 
+- Two servers never spoil each other's work for the customer on real accounts, and its log says only what is true
 - An import of 50,000 old records survives 20 interruptions, played by a command of its own
 - The server's log says when a payment on the real accounts does not get through, and it is tried again by itself
 - The checks on GitHub are green again, and wide letters no longer fail a browser test

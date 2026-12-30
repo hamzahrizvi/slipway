@@ -120,9 +120,10 @@ the AWS account as an administrator (`aws sts get-caller-identity` shows who you
 
 A deploy stops the old server before it starts the new one, so **the demo is away for that moment**: from the
 stop until the new server has been started, has run its migrations and listens. Expect minutes rather than
-seconds; it has not been measured. Two servers must not run side by side, because a server that starts deletes
-the demo customers it finds, and those would belong to the visitors still on the old one. Visitors who were
-there start a new sandbox afterwards. If the new version does not start, AWS starts the previous one again.
+seconds; it has not been measured. Two servers must not run side by side, because each keeps its visitors in its
+own memory, and service discovery would send a visitor's requests now to one and now to the other, which does not
+know that visitor and says that the demo has ended. Visitors who were there start a new sandbox afterwards. If the
+new version does not start, AWS starts the previous one again.
 
 ## Plan, apply, destroy
 
