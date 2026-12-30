@@ -616,16 +616,18 @@ export function createSyncEngine(deps: EngineDeps, tenants: TenantId[]): SyncEng
   const flowOf = (kind: string): Flow | null =>
     kind === 'customer' ? 'customer_to_contact' : kind === 'payment' ? 'payment_to_deal' : null;
 
-  /** Back to ready without using up the attempt: the job was held, it did not fail. */
-  const release = (job: Job, error: string, runAt: Date) =>
+  /** Back to ready without using up the attempt: the job was held, it did not fail. Not when another worker has it by now. */
+  const release = (job: Job, workerId: string, error: string, runAt: Date) =>
     withSystem(sql, async (tx) => {
+      const own = await tx`select 1 from jobs where id = ${job.id} and state = 'running' and locked_by = ${workerId} for update`;
+      if (!own.length) return;
       await tx`
         delete from jobs where tenant_id = ${job.tenantId} and kind = ${job.kind} and object_key = ${job.objectKey}
           and state = 'ready'`;
       await tx`
         update jobs set state = 'ready', attempts = attempts - 1, locked_by = null, locked_at = null,
           last_error = ${error}, run_at = ${runAt}
-        where id = ${job.id} and state = 'running'`;
+        where id = ${job.id}`;
     });
 
   /** The next test call, unless one is already waiting or running: a provider has one. */
@@ -719,7 +721,7 @@ export function createSyncEngine(deps: EngineDeps, tenants: TenantId[]): SyncEng
       const provider = e.provider;
       const until = await hold(job.tenantId, e, now);
       if (until) {
-        await release(job, message, until);
+        await release(job, workerId, message, until);
         return;
       }
       if (NO_ANSWER.includes(e.errorClass)) {
@@ -732,7 +734,7 @@ export function createSyncEngine(deps: EngineDeps, tenants: TenantId[]): SyncEng
             await tx`update connections set status = 'paused_outage' where provider = ${provider} and status = 'active'`;
             await probe(tx, job.tenantId, provider, now);
           });
-          await release(job, message, now);
+          await release(job, workerId, message, now);
           return;
         }
       }
@@ -741,7 +743,7 @@ export function createSyncEngine(deps: EngineDeps, tenants: TenantId[]): SyncEng
         // ponytail: each job of a paused flow tries again once a minute and the first success resumes the
         // flow. One probe per flow instead, if those calls ever matter.
         await withTenant(sql, job.tenantId, (tx) => tx`update mappings set flow_paused = true where flow = ${flow} and active`);
-        await release(job, message, new Date(now.getTime() + FLOW_RETRY_MS));
+        await release(job, workerId, message, new Date(now.getTime() + FLOW_RETRY_MS));
         return;
       }
     }
