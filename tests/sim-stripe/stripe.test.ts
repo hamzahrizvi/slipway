@@ -55,6 +55,19 @@ describe('auth and errors', () => {
 });
 
 describe('customers', () => {
+  it.each([['name', 256], ['email', 512], ['phone', 20]] as const)('refuses the whole change past the %s limit of %i', async (field, max) => {
+    const { admin, call } = setup();
+    const { id } = admin.createCustomer({ name: 'Before' });
+    const before = admin.snapshot();
+    const headers = { authorization: `Bearer ${admin.apiKey()}`, 'idempotency-key': 'retry' };
+    const change = (value: string) => call('POST', `/v1/customers/${id}`, headers,
+      new URLSearchParams({ 'address[city]': 'Bergen', [field]: value }).toString());
+    const value = '1'.repeat(max);
+    expect(await change(value + '2')).toMatchObject({ status: 400, body: { error: { type: 'invalid_request_error' } } });
+    expect(admin.snapshot()).toEqual(before);
+    expect(await change(value)).toMatchObject({ status: 200, body: { [field]: value } });
+  });
+
   it('returns a customer by id and 404 resource_missing for an unknown one', async () => {
     const { admin, get } = setup();
     const created = admin.createCustomer({ email: 'ada@example.test', name: 'Ada Vale', metadata: { plan: 'pro' } });

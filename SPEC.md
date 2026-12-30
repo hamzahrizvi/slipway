@@ -361,9 +361,16 @@ HubSpot allows one contact per email; Stripe allows any number of customers with
   runs only when every gate before it has passed. Every run is kept in `gate_results`.
 - A result counts only while everything before it is older. Running a check again undoes what came after it, the
   sign-off included.
-- The dry run reads up to 20 of the newest records and writes nothing. The test run writes those records with the same
-  handlers that real events use, reads them back and compares every field. When a record shares a contact that waits for
-  the email of an older customer, that customer is synced with it, because no job runs before go-live.
+- The permissions gate asks for read and write access to both the objects and the schemas of contacts and deals.
+  Setup needs schema write access to create the fields that hold Stripe ids.
+- The dry run reads up to 20 of the newest records and writes nothing. It reads contacts by Stripe id and email and
+  deals by payment id in three batches at most, so it sees changes while search is still behind.
+  The test run writes those records with the same handlers that real events use. For each object type it reads
+  the links together, reads back the records by HubSpot id in one batch and compares every field. A missing result
+  or a refused currency fails the test run and names the record. After go-live a payment refused for its currency
+  follows the usual retries and raises a `GAVE_UP` incident without holding up other payments.
+  When a record shares a contact that waits for the email of an older customer, that customer is synced with it,
+  because no job runs before go-live.
 - Going live runs the four read-only checks once more. If one fails, the checklist goes back to that gate.
 - The checks' own failed calls are reported by the gate and raise no incident.
 
@@ -482,8 +489,13 @@ TLS adds to the bytes:
 | Refresh of Break it | 6 when something happened since the last one, otherwise 0 |
 | A new visitor's customer | 36 |
 | Checks: credentials, permissions, required fields, mapping | 36, 48, 36, 84 |
-| Checks: dry run, test run, sign-off, live | 256, 950, 25, 135 |
+| Checks: dry run, test run, sign-off, live | 120, 858, 25, 135 |
 | One payment | 6 for the request and 68 to bring it to HubSpot |
+
+The dry run and test run figures are calculated for checks run back to back on the new demo customer, with the
+four existing contacts still outside the simulator's ten-second search window. Each check reads its payment mapping
+once for the preview or comparison. From setup through live this takes an estimated 77 HubSpot calls, under the
+budget of 90 in one ten-second window. The test in `tests/golive/checks.test.ts` counts them at the transport.
 
 ## The lasting customer
 
@@ -493,7 +505,7 @@ Without them it is the demo alone. It has been tried against the simulators behi
 | Setting | What it is |
 |---|---|
 | `STRIPE_SECRET_KEY` | The secret key of a Stripe sandbox, `sk_test_` or `rk_test_`. Anything else stops the start, also when the others are missing. A restricted key needs `customer_read`, `payment_intent_read`, `charge_read`, `event_read` and `webhook_write` |
-| `HUBSPOT_TOKEN` | The token of a HubSpot test account, with the scopes of the permissions check and `crm.schemas.contacts.write` and `crm.schemas.deals.write` |
+| `HUBSPOT_TOKEN` | The token of a HubSpot test account with the eight scopes of the permissions check |
 | `PUBLIC_URL` | Where the internet reaches this server. Stripe calls `/webhooks/stripe` there. Not needed on Render, which sets its own `RENDER_EXTERNAL_URL` |
 | `STRIPE_API_URL`, `HUBSPOT_API_URL` | Only for a trial: a simulator behind a web server, called instead of the real one |
 
