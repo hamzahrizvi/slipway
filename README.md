@@ -100,8 +100,8 @@ could hold up a customer for ever. That was fixed before 0.1.0, and those four s
 is in [`score/history`](score/history).
 
 **What these numbers do not say.** They come from simulated providers, written for this project from the public API
-documentation. Real accounts will hold surprises. The fault runs play one fault at a time. A value emptied in Stripe and
-changes made in HubSpot are not covered yet.
+documentation. Real accounts will hold surprises. The fault runs play one fault at a time. The runs
+above emptied no value in Stripe; they do since then. Changes made in HubSpot are not covered yet.
 
 Run it yourself:
 
