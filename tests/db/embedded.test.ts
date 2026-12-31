@@ -1,6 +1,7 @@
 // A test file asks startDb() for the server while a dozen others keep it busy, so the answer can be slow. After a full
 // run the server can be slow to stop as well.
-import { execFile, spawnSync } from 'node:child_process';
+import { execFile, spawn, spawnSync } from 'node:child_process';
+import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { once } from 'node:events';
 import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
@@ -12,7 +13,7 @@ import { promisify } from 'node:util';
 import postgres from 'postgres';
 import { afterAll, beforeAll, describe, expect, onTestFinished, test, vi } from 'vitest';
 import type { TestContext } from 'vitest';
-import { DONE_LIST, MAJOR, pgCtl, startDb } from '../../src/db/embedded.ts';
+import { DONE_LIST, MAJOR, pgCtl, server, startDb } from '../../src/db/embedded.ts';
 import { copyEmptyCluster } from '../helpers/empty-cluster.ts';
 
 const ROOT = path.resolve(import.meta.dirname, '../..');
@@ -174,12 +175,14 @@ test('when npm ci broke off half-way, a start says in one line what to run', asy
 describe('one checkout', () => {
   const cleanups: (() => Promise<unknown>)[] = [];
   let it: ReturnType<typeof checkoutOn>;
+  let sleeper: ChildProcessWithoutNullStreams;
   beforeAll(async () => {
+    if (WINDOWS) sleeper = startSleeper();
     it = checkoutOn({ onTestFinished: (undo) => void cleanups.push(async () => undo({} as TestContext)) }, await freePort(), MAJOR, WINDOWS);
     await copyEmptyCluster(it.data);
     appendFileSync(path.join(it.data, 'postgresql.conf'), '\nfsync = off\n'); // else it syncs a thousand files after each time it was killed
   }, 120_000);
-  afterAll(async () => { for (const undo of cleanups) await undo(); }, 120_000);
+  afterAll(async () => { sleeper?.stdin.end(); for (const undo of cleanups) await undo(); }, 120_000);
 
   // A connection made while pg_ctl held the whole process ran out of time: "write CONNECT_TIMEOUT".
   test('two programs begun at the same moment with the server stopped both get their connections', { timeout: 120_000 }, async () => {
@@ -284,7 +287,7 @@ describe('one checkout', () => {
   });
 
   test('a folder that was only half made is made again, and one that is whole is never called half-made', { timeout: 120_000 }, async () => {
-    await it.run('stop');
+    if (server(it.data)) await it.run('stop'); // as when the test before broke off
     appendFileSync(path.join(it.data, 'postgresql.conf'), '\nno_such_setting = 1\n');
     const start = await it.ends('src/db/embedded.ts', 'start');
     expect(start).toEqual({ code: 1, stdout: '', stderr: expect.stringMatching(ONE_LINE) });
@@ -302,14 +305,26 @@ describe('one checkout', () => {
     expect(existsSync(`${it.data}.unfinished`)).toBe(false);
   });
 
+  /** Suspends a process of each server whose number it is given, and answers with that process's own. One for both tests, begun
+   *  before the first: on a busy PC PowerShell takes 10 to 50 seconds to start and to compile this. */
+  function startSleeper(): ChildProcessWithoutNullStreams {
+    const script = `$ErrorActionPreference = 'Stop'
+      Add-Type -Name Sleeper -Namespace Slipway -MemberDefinition '[DllImport("ntdll.dll")] public static extern int NtSuspendProcess(IntPtr process);'
+      while ($server = [Console]::In.ReadLine()) {
+        $child = (Get-CimInstance Win32_Process -Filter "ParentProcessId=$server and CommandLine like '%io_worker%'" | Select-Object -First 1).ProcessId
+        if ([Slipway.Sleeper]::NtSuspendProcess((Get-Process -Id $child).Handle) -ne 0) { throw 'not suspended' }
+        [Console]::Out.WriteLine($child)
+      }`;
+    return spawn('powershell', ['-NoProfile', '-Command', script], { windowsHide: true });
+  }
+
   /** Suspends one of the processes of this server and returns its number. */
   async function putToSleep(server: number): Promise<number> {
-    const script = `$ErrorActionPreference = 'Stop'
-      $child = (Get-CimInstance Win32_Process -Filter 'ParentProcessId=${server} and CommandLine like "%io_worker%"' | Select-Object -First 1).ProcessId
-      Add-Type -Name Sleeper -Namespace Slipway -MemberDefinition '[DllImport("ntdll.dll")] public static extern int NtSuspendProcess(IntPtr process);'
-      if ([Slipway.Sleeper]::NtSuspendProcess((Get-Process -Id $child).Handle) -ne 0) { throw 'not suspended' }
-      $child`;
-    const asleep = Number((await promisify(execFile)('powershell', ['-NoProfile', '-Command', script], { windowsHide: true })).stdout);
+    let wrong = '';
+    sleeper.stderr.on('data', (chunk) => { wrong += chunk; });
+    const failed = once(sleeper, 'exit').then(() => { throw new Error(`no process was suspended: ${wrong}`); });
+    sleeper.stdin.write(`${server}\n`);
+    const asleep = Number(String((await Promise.race([once(sleeper.stdout, 'data'), failed]))[0]));
     expect(asleep).toBeGreaterThan(0);
     onTestFinished(() => { try { process.kill(asleep, 'SIGKILL'); } catch { /* gone, as it should be */ } });
     return asleep;
