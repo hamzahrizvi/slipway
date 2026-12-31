@@ -214,6 +214,40 @@ it('a field that changed in Stripe while it was away in HubSpot is no clash with
   expect(sides(x.w, c.id).phone).toEqual([S.phone, S.phone]);
 }, 60_000);
 
+it('a name of one word that changes while the last name is away in HubSpot waits for that field, on whichever side it changed', async () => {
+  const [one, renamed] = ['Ada', 'Eva'];
+  for (const owner of OWNERS) {
+    for (const seen of [true, false]) {
+      const x = await start(db, 90, owner, 'hubspot_wins');
+      const c = x.s.createCustomer({ ...FULL, name: one });
+      await x.w.settle();
+      x.h.archiveProperty('contacts', 'lastname');
+      if (seen) {
+        x.clock.advance(31_000);
+        await x.w.engine.tick();
+      }
+      // Another change does not wait: of the name there is nothing to do.
+      inStripe(x.w, c.id, { city: S.city });
+      inHubspot(x.w, c.id, { city: S.city });
+      await x.run(c.id);
+      expect(await failed(db)).toBe(false);
+
+      if (owner === 'stripe') inStripe(x.w, c.id, { name: renamed, phone: S.phone });
+      else x.h.updateContact(contactOf(x.w, c.id).id, { firstname: renamed, phone: S.phone });
+      await x.run(c.id);
+      await x.w.engine.tick();
+      expect(await failed(db), `${owner}, ${seen}`).toBe(true);
+      expect(await incidents(db)).toEqual([{ cause: 'SCHEMA_DRIFT', state: 'open' }]);
+      x.h.restoreProperty('contacts', 'lastname');
+      await x.w.settle(); // nobody asks for a job: the one that waits does it
+      expect(sides(x.w, c.id), `${owner}, ${seen}`).toEqual({ name: [renamed, renamed], phone: [S.phone, S.phone], city: [S.city, S.city] });
+      await x.quiet(c.id);
+      expect((await incidents(db)).map((i) => i.state)).toEqual(['resolved']);
+      await db.clear();
+    }
+  }
+}, 120_000);
+
 it('a contact that was deleted in HubSpot is made again with all that Stripe has, and nothing is emptied there', async () => {
   for (const owner of OWNERS) {
     const x = await start(db, 84, owner, 'hubspot_wins');

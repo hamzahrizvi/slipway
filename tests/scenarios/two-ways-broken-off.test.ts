@@ -255,3 +255,45 @@ it('what a person types in HubSpot between our look and our write is not remembe
   expect(sides(x.w, c.id)).toMatchObject({ phone: [S.phone, S.phone], city: [H.city, H.city] });
 }, 60_000);
 
+it("a payment that brings in its customer leaves Stripe's part to the customer's own job, so a break-off anywhere loses none of it", async () => {
+  const points = { left: Infinity };
+  const x = await start(db, 89, 'both', 'hubspot_wins', () => points.left-- === 0);
+  /** A customer that Slipway has not heard of, whose contact has another phone. Its first payment comes in. */
+  const pay = (name: string) => {
+    const email = `${name}@example.test`;
+    x.h.createContact({ email, firstname: 'Mira', lastname: 'Van Oost', phone: H.phone });
+    x.clock.advance(11_000); // HubSpot's search shows it
+    const { id } = x.s.createCustomer({ ...FULL, email });
+    for (const d of x.s.dueDeliveries()) x.s.reportDelivery(d.deliveryId, 200); // as if from before we connected
+    x.s.createSucceededPayment({ customer: id, amount: 4_900, currency: 'eur' });
+    return id;
+  };
+  const ends = async (id: string, what: string) => {
+    await x.rest();
+    expect(sides(x.w, id).phone, what).toEqual([H.phone, H.phone]);
+    const contact = contactOf(x.w, id).id;
+    expect(x.h.snapshot().associations.filter((a) => a.contactId === contact), what).toHaveLength(1);
+    expect(await db.admin`select 1 from sending`, what).toHaveLength(0);
+    expect(await db.admin`select 1 from jobs where state <> 'done'`, what).toHaveLength(0);
+  };
+  await ends(pay('undisturbed'), 'undisturbed');
+  for (const status of [500, 429]) {
+    const id = pay(`refused${status}`);
+    const real = x.w.stripe.handle;
+    x.w.stripe.handle = async (req, o) => {
+      if (req.method !== 'POST') return real(req, o);
+      x.w.stripe.handle = real;
+      return { status, headers: {}, body: '{}' };
+    };
+    await ends(id, `${status}`);
+    expect(x.w.stripe.handle).toBe(real);
+  }
+  const lost = pay('lost');
+  loseAnswer(x.w, 'stripe');
+  await ends(lost, 'answer lost');
+  expect(await everyStop(x, points, async (n, stop) => {
+    const id = pay(`stop${n}`);
+    await stop();
+    await ends(id, `stopped at ${n}`);
+  })).toBeGreaterThan(12);
+}, 240_000);

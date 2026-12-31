@@ -376,6 +376,9 @@ With two ways on, the job of a customer does what `reconcile` says, once:
 - **The webhook about our own write** queues a job that finds nothing to change, so nothing goes round.
 - **Nothing asks for a job when a contact changes in HubSpot yet.** Such a change is seen at the customer's next job.
 - **A contact that is made,** the first time or again after someone deleted it, gets all that Stripe has, whoever may change the field.
+- **Only the customer's own job writes to Stripe.** A payment that brings its customer in, or makes its contact again, does the first two
+  steps up to the saved link. What Stripe is still to get then has a job of the customer, queued in the transaction that saves the
+  link. A go-live test run does the same, so its part for Stripe waits until the customer is live.
 
 **Lost answers and stopped workers.** Each write is noted in `sending` before the call, with what both sides hold if it goes through.
 A try that finds one without an answer first finds out whether it did:
@@ -394,7 +397,9 @@ A try that finds one without an answer first finds out whether it did:
 - A field that is empty in HubSpot empties Stripe's only when HubSpot's history of the contact has the field. One that was removed and made
   anew has none there, and one that was put back is compared with the value it had before. While a field is away
   that Stripe has a value for, nothing of the customer syncs: HubSpot refuses the write that names it, as in one-way sync (see
-  Removed fields).
+  Removed fields). The same holds while one half of a name is away that Stripe has no value for, when the name would have to be
+  written if that half were empty: 'Ada' renamed to 'Eva' on either side while the last name is away. One-way sync writes the first
+  name at once; with two ways on the job waits, because the half that is away may hold what a person typed.
 - What a customer deleted in Stripe left on a contact that another one takes over stays in HubSpot and does not go to that one's
   record in Stripe, until a person changes it on the contact. For this the link lists such fields under `left`.
 

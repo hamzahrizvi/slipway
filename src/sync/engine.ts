@@ -580,8 +580,14 @@ export function createHandlers(deps: EngineDeps) {
     const after: Remembered = { at: timeOf(contact.updatedAt), ...remember };
     const missing = names.filter((f) => !there(f));
     const ofStripe = oneWay(doc, customer, base);
+    // With one half of a name away the other half was not decided either. Were it, with the missing half empty, the job waits too.
+    const would = reconcile(doc, settings, two.policy, base, customer, { ...now, ...Object.fromEntries(missing.map((f) => [f, ''])) });
+    const undecided = would.toStripe.name !== change.name || would.ask.length > ask.length
+      || Object.keys(would.toHubspot).some((f) => !Object.hasOwn(values, f));
     for (const f of missing) {
-      if (Object.hasOwn(ofStripe, f)) values[f] = ofStripe[f]!; // HubSpot refuses it, which raises the incident, and the job waits for the field
+      // HubSpot refuses a field that it does not have, which raises the incident, and the job waits for the field.
+      if (Object.hasOwn(ofStripe, f)) values[f] = ofStripe[f]!;
+      else if (undecided) values[f] = '';
       after.hubspot[f] = '';
       after.stripe[f] ??= '';
     }
@@ -690,14 +696,15 @@ export function createHandlers(deps: EngineDeps) {
     }
   }
 
-  /** Stores where a customer is now, and queues everything that depends on it. */
-  const note = (tenantId: TenantId, id: string, link: Link | undefined, at: Place) =>
+  /** Stores where a customer is now, and queues everything that depends on it, its own job for `toStripe` when this is not that one. */
+  const note = (tenantId: TenantId, id: string, link: Link | undefined, at: Place, ownJob = false) =>
     withTenant(sql, tenantId, async (tx) => {
       await saveLink(tx, tenantId, 'customer', id, 'contacts', at, at.remembered ?? null);
       if (at.toStripe) {
         await tx`
           insert into sending (tenant_id, stripe_type, stripe_id, fields, to_stripe)
           values (${tenantId}, 'customer', ${id}, '{}', ${JSON.stringify(at.toStripe)}::text::json)`;
+        if (!ownJob) await enqueue(tx, { tenantId, kind: 'customer', objectKey: id }, clock.now());
       }
       // Its job may be done, waiting, or lost with its event. Once it has run, it wakes this customer again.
       if (at.behind) await enqueue(tx, { tenantId, kind: 'customer', objectKey: at.behind }, clock.now());
@@ -716,8 +723,11 @@ export function createHandlers(deps: EngineDeps) {
       await moveDeals(tx, tenantId, link.id);
     });
 
-  /** Resolves where the customer is now, or null for a deleted customer that has no contact. */
-  async function syncCustomer(c: Clients, tenantId: TenantId, id: string): Promise<Place | null> {
+  /**
+   * Resolves where the customer is now, or null for a deleted customer that has no contact. Only the customer's own job writes
+   * to Stripe. Any other, a payment's, would not come back here once the link is there, so it queues that job for it.
+   */
+  async function syncCustomer(c: Clients, tenantId: TenantId, id: string, ownJob = false): Promise<Place | null> {
     const customer = await c.stripe.getCustomer(id);
     if (customer.deleted) {
       const link = await linkOf(tenantId, 'customer', id);
@@ -744,8 +754,8 @@ export function createHandlers(deps: EngineDeps) {
     const write = two ? bothWays(c, tenantId, customer, doc, link, two) : oneWayOnly(c, id, doc, props);
     const at = await place(c, tenantId, customer, link, doc, write).catch(fieldGone(tenantId, 'customer'));
     // On another customer's contact nothing was written, so there is nothing to remember, and nothing goes to Stripe.
-    await note(tenantId, id, link, at);
-    if (at.toStripe) {
+    await note(tenantId, id, link, at, ownJob);
+    if (at.toStripe && ownJob) {
       const { change, key, after } = at.toStripe;
       await c.stripe.updateCustomer(id, change, key);
       await withTenant(sql, tenantId, (tx) => tx`
@@ -992,7 +1002,7 @@ export function createSyncEngine(deps: EngineDeps, tenants: TenantId[]): SyncEng
             await withTenant(sql, job.tenantId, (tx) =>
               tx`update connections set status = 'active' where provider = ${provider} and status = 'paused_outage'`);
           }
-        } else if (job.kind === 'customer') await syncCustomer(c, job.tenantId, job.objectKey);
+        } else if (job.kind === 'customer') await syncCustomer(c, job.tenantId, job.objectKey, true);
         else if (job.kind === 'payment') await syncPayment(c, job.tenantId, job.objectKey);
         else throw new Error(`unknown job kind ${job.kind}`);
         const flow = flowOf(job.kind);
