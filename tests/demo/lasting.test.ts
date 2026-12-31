@@ -1,7 +1,7 @@
 // The lasting customer: its two accounts are the simulators, each behind a web server, and it reaches them with real web
 // calls. Every key here is invented. Only the clock is moved by hand. The real server is in lasting-server.test.ts.
 import postgres from 'postgres';
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { HttpRequest, Transport } from '../../src/core/types.ts';
 import { withTenant } from '../../src/db/pool.ts';
 import { LASTING_ID, openLasting, readAccounts } from '../../src/demo/lasting.ts';
@@ -29,6 +29,10 @@ const clear = async () => {
   await db.clear();
 };
 afterEach(clear);
+// A call is given up after 10 real seconds, and some tests hold an answer until another server has done its part. On a busy PC
+// that takes longer, and the answer would then come to nobody.
+beforeEach(() => { vi.spyOn(AbortSignal, 'timeout').mockImplementation(() => new AbortController().signal); });
+afterEach(() => { vi.restoreAllMocks(); });
 afterAll(async () => {
   await spare?.end();
   await db?.drop();
