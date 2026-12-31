@@ -434,7 +434,8 @@ HubSpot allows one contact per email; Stripe allows any number of customers with
   does not know a customer costs that one call too.
 - The test run writes the records that the dry run listed (their ids are in its evidence) and no others, with the same
   handlers that real events use. For each object type it reads the links together, reads back the records by HubSpot id in
-  one batch and compares every field. A missing result or a refused record fails the test run and names the record. After
+  one batch and compares every field. For a customer deleted in Stripe it expects the mark only on a contact that still has
+  that customer's id: elsewhere nothing is written. A missing result or a refused record fails the test run and names the record. After
   go-live a payment refused for its currency follows the usual retries and raises a `GAVE_UP` incident without holding up
   other payments.
 - A listed customer can turn out to share the contact of an older one that the dry run could not know of. The test run then

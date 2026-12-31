@@ -225,6 +225,39 @@ it('a payment names who paid, or says that it has no customer, and a customer de
   expect(details).toContain(`${marked.customer}: is deleted in Stripe: mark contact ${known.id} (stripe_customer_deleted: empty -> "true")`);
 });
 
+it.each([['emptied', ''], ['another one typed', 'cus_FromOldAccount']])('a payer deleted in Stripe whose contact no longer has its Stripe id (%s) stops nothing: nothing is written there and nothing expected', async (_, typed) => {
+  const dara = add('Dara Whitlock');
+  pay(dara.id);
+  await upTo('test_run');
+  const { id } = contactOf(dara.id)!;
+  w.hubspot.admin.updateContact(id, { stripe_customer_id: typed });
+  w.stripe.admin.deleteCustomer(dara.id);
+  const contact = inHubSpot().get(`contact ${id}`);
+  for (let round = 0; round < 2; round++) {
+    const dry = await testRunDoesWhatWasAnnounced();
+    expect(dry.details).toContain(`${dara.id}: is deleted in Stripe and has no contact of its own (nothing is written)`);
+  }
+  for (const step of ['sign_off', 'live'] as const) expect((await check(step)).status).toBe('passed');
+  expect(inHubSpot().get(`contact ${id}`)).toEqual(contact);
+}, 60_000);
+
+it('a contact of a customer deleted in Stripe that did not keep the mark fails the test run', async () => {
+  const dara = add('Dara Whitlock');
+  pay(dara.id);
+  await upTo('test_run');
+  w.stripe.admin.deleteCustomer(dara.id);
+  const { id } = contactOf(dara.id)!;
+  await upTo('dry_run');
+  const real = w.hubspot.handle;
+  w.hubspot.handle = async (req, o) => {
+    const res = await real(req, o);
+    if (req.method === 'PATCH' && req.body?.includes('stripe_customer_deleted')) w.hubspot.admin.updateContact(id, { stripe_customer_deleted: '' });
+    return res;
+  };
+  clock.advance(15_000);
+  expect(await check('test_run')).toMatchObject({ status: 'failed', details: [`${dara.id}: stripe_customer_deleted should be "true" and is ""`] });
+});
+
 it('two customers with one email, of whom the newer has the contact: the older one shares it, as the test run does', async () => {
   const old = add('Older One', { email: 'first@example.test' });
   const newer = add('Newer One', { email: 'second@example.test' });

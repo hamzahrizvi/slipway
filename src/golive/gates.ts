@@ -196,6 +196,7 @@ export function createGoLive(deps: EngineDeps): GoLive {
       };
       const doc = await handlers.activeDoc(tenantId, 'customer_to_contact');
       let notListed: string | undefined;
+      const gone = new Set<string>();
       for (const id of customers) {
         const x = await c.stripe.getCustomer(id);
         await tryOne(id, 'contacts', async () => {
@@ -205,6 +206,7 @@ export function createGoLive(deps: EngineDeps): GoLive {
           else notListed = at?.behind;
           if (!x.deleted) return applyMapping(doc, x);
           // One that was deleted in Stripe has its contact marked, if it has one.
+          gone.add(id);
           return at && { stripe_customer_deleted: 'true' };
         });
         if (notListed) {
@@ -229,7 +231,7 @@ export function createGoLive(deps: EngineDeps): GoLive {
         const links = await withTenant(sql, tenantId, (tx) => tx<{ stripe_id: string; hubspot_id: string; shared: boolean }[]>`
           select stripe_id, hubspot_id, shared from links
           where stripe_type = ${type === 'contacts' ? 'customer' : 'payment_intent'} and stripe_id = any(${[...expected.keys()]}::text[])`);
-        const fields = [...new Set([...expected.values()].flatMap((want) => Object.keys(want)))];
+        const fields = [...new Set([...(type === 'contacts' ? ['stripe_customer_id'] : []), ...[...expected.values()].flatMap((want) => Object.keys(want))])];
         const records = await readBy(c.hubspot, type, links.map((l) => l.hubspot_id), fields);
         for (const [id, want] of expected) {
           const link = links.find((l) => l.stripe_id === id);
@@ -238,6 +240,8 @@ export function createGoLive(deps: EngineDeps): GoLive {
             problems.push(`${id}: HubSpot did not return the record.`);
             continue;
           }
+          // Only a contact that names the deleted customer is marked. On one that no longer does, nothing was written.
+          if (gone.has(id) && got.properties.stripe_customer_id !== id) continue;
           for (const [name, value] of Object.entries(want)) {
             // A customer sharing a contact wrote nothing to it. The email is what they have in common.
             if (link.shared && name !== 'email') continue;
