@@ -1,5 +1,5 @@
 import type { FieldMap, MappingDoc, StripeCustomer, StripeCustomerChange } from '../core/types.ts';
-import { applyMapping, cannotTurnBack, read } from './mapping.ts';
+import { applyMapping, cannotTurnBack, wasRead } from './mapping.ts';
 
 /** Who may change a field: Stripe only, HubSpot only, or both. */
 export type Owner = 'stripe' | 'hubspot' | 'both';
@@ -93,7 +93,7 @@ export function reconcile(
   /** What Stripe holds by HubSpot property, with '' for an empty field. */
   const mapped = (c: StripeCustomer): Record<string, string> => {
     const values = applyMapping({ ...doc, constants: {} }, c);
-    return Object.fromEntries(doc.fields.filter((f) => read(c, f.from) !== undefined)
+    return Object.fromEntries(doc.fields.filter((f) => wasRead(c, f.from))
       .map(({ to }) => [to, Object.hasOwn(values, to) ? values[to]! : '']));
   };
   let after = customer; // as Stripe will hold it

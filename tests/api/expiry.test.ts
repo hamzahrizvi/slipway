@@ -43,6 +43,7 @@ async function fillEveryTable(tenantId: string) {
   if (!(await has('links'))) await db.admin`insert into links (tenant_id, stripe_type, stripe_id, hubspot_type, hubspot_id) values (${tenantId}, 'customer', 'cus_1', 'contact', '1')`;
   if (!(await has('gate_results'))) await db.admin`insert into gate_results (tenant_id, gate, passed, checked_at) values (${tenantId}, 'g', true, ${at})`;
   if (!(await has('imports'))) await db.admin`insert into imports (tenant_id, state) values (${tenantId}, 'running')`;
+  if (!(await has('sending'))) await db.admin`insert into sending (tenant_id, stripe_type, stripe_id, fields) values (${tenantId}, 'customer', 'cus_1', '{phone}')`;
   await db.admin`insert into audit_log (tenant_id, actor, action, at) values (${tenantId}, 'test', 'seen', ${at})`;
 }
 

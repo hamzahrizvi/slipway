@@ -1,5 +1,5 @@
 import type { HubSpotProperty, MappingDoc, MappingProblem, Transform } from '../core/types.ts';
-import type { Owner } from './reconcile.ts';
+import type { Owner, Remembered } from './reconcile.ts';
 
 /** Reads a dot path. undefined when it is really missing; null when it, or a parent ("address": null), is empty. */
 export function read(source: unknown, path: string): unknown {
@@ -11,6 +11,10 @@ export function read(source: unknown, path: string): unknown {
   }
   return value;
 }
+
+/** Whether the source says anything about this field. Metadata has no key left for a value that was emptied. */
+export const wasRead = (source: unknown, path: string): boolean =>
+  read(source, path) !== undefined || (path.startsWith('metadata.') && read(source, 'metadata') !== undefined);
 
 // ponytail: Stripe's lists as documented; a currency Stripe adds later is treated as two-decimal until it is listed here.
 const ZERO_DECIMAL = ['BIF', 'CLP', 'DJF', 'GNF', 'JPY', 'KMF', 'KRW', 'MGA', 'PYG', 'RWF', 'UGX', 'VND', 'VUV', 'XAF', 'XOF', 'XPF'];
@@ -47,11 +51,23 @@ export function applyMapping(doc: MappingDoc, source: unknown): Record<string, s
   for (const field of doc.fields) {
     const value = read(source, field.from);
     // An object here means the path stops short ("address"); writing "[object Object]" helps nobody.
-    if (value == null || value === '' || typeof value === 'object') continue;
+    if (value == null || typeof value === 'object' || !String(value).trim()) continue;
     const result = transform(value, field.transform ?? 'identity', read(source, 'currency'));
     if (result !== '') out[field.to] = result;
   }
   return { ...out, ...doc.constants };
+}
+
+/**
+ * What the one-way sync writes to HubSpot: the values that Stripe has, and '' for a field that Stripe had a value for and has
+ * no more. It had one when that is remembered from the last sync, or when an earlier try may have written one (`sent`, by
+ * HubSpot field). A field that Stripe is not known to have had is left out, so what someone typed there in HubSpot stays.
+ * `reconcile` decides the same for a field that is Stripe's.
+ */
+export function oneWay(doc: MappingDoc, source: unknown, remembered: Remembered | null, sent: string[] = []): Record<string, string> {
+  const had = (to: string) => sent.includes(to) || (!!remembered && Object.hasOwn(remembered.stripe, to) && !!remembered.stripe[to]);
+  const emptied = doc.fields.filter((f) => had(f.to) && wasRead(source, f.from)).map((f) => [f.to, '']);
+  return { ...Object.fromEntries(emptied), ...applyMapping(doc, source) };
 }
 
 /** What Slipway can change in Stripe: these fields of a customer, and nothing of a payment. */

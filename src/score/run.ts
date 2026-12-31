@@ -1,6 +1,6 @@
 // Lab code: the score. Plays seeded worlds full of random work, injects faults one at a time, and checks two
 // things after each: did every record survive, and did the product name the cause without seeing the answer key.
-import type { Cause, FaultId, Provider, Side, World } from '../core/types.ts';
+import type { Cause, CustomerInput, FaultId, Provider, Side, World } from '../core/types.ts';
 import { FAULT_TRUTH } from '../core/types.ts';
 import { withSystem, withTenant } from '../db/pool.ts';
 import type { Sql } from '../db/pool.ts';
@@ -168,14 +168,14 @@ export function liveFor(worlds: World[], clock: ManualClock) {
 const FIRST = ['Ilse', 'Joren', 'Marit', 'Teun', 'Noor', 'Stig', 'Aske', 'Dara', 'Mary Ann', 'Øyvind'];
 const LAST = ['Brandvold', 'Akintola', 'van der Solheim', 'Okonjo', "O'Velloran", 'Ibekwe', 'Ravensholt-Lund'];
 
-// Left out on purpose: clearing a value (it stays in HubSpot, which the product does not handle yet), and changing
-// an email to one that another contact has (a person has to settle that, so it raises an incident of its own).
-// `say` hears in words what was done.
+// Left out on purpose: changing an email to one that another contact has (a person has to settle that, so it raises an
+// incident of its own). `say` hears in words what was done.
 export function workload(
   w: World, int: (min: number, max: number) => number, pick: <T>(xs: readonly T[]) => T, say: (did: string) => void = () => {},
 ) {
   const s = w.stripe.admin;
   let n = 0;
+  let edits = 0;
   const name = () => `${pick(FIRST)} ${pick(LAST)}`;
   const customers = () => s.snapshot().customers.filter((c) => !c.deleted).map((c) => c.id);
 
@@ -184,14 +184,32 @@ export function workload(
     // One in four was already in the CRM, so it must be adopted and not created again.
     const known = int(1, 4) === 1;
     if (known) w.hubspot.admin.createContact({ email, firstname: 'Already here' });
-    const { id } = s.createCustomer({ email, name: name(), phone: int(0, 1) ? `555-01${String(n).padStart(2, '0')}` : null });
+    const { id } = s.createCustomer({ email, name: name(), phone: int(0, 1) ? `555-01${String(n).padStart(2, '0')}` : null,
+      address: n % 2 ? { line1: null, line2: null, city: 'Oldtown', state: null, postal_code: null, country: 'NL' } : null });
     say(`add customer ${id} (${email}${known ? ', already in HubSpot' : ''})`);
     return id;
   };
   const edit = (id: string) => {
-    const patch = int(0, 3) ? { name: name() } : { email: `person${++n}.new@example.test` };
+    const patch: CustomerInput = int(0, 3) ? { name: name() } : { email: `person${++n}.new@example.test` };
+    const what = [];
+    // Some edits empty values too. Counted and not diced, so a seed plays the steps it always did. Not for a customer that
+    // has or had its email in common with another: on that one's contact stands what the other had.
+    edits++;
+    const all = s.snapshot().customers;
+    const c = all.find((x) => x.id === id)!;
+    if (all.every((x) => x.id === id || x.email !== c.email)) {
+      if (patch.name && edits % 3 === 0) patch.name = patch.name.split(' ')[0]!; // no last name
+      if (edits % 2 === 0) {
+        patch.phone = c.phone ? null : `555-02${String(edits).padStart(2, '0')}`;
+        what.push(patch.phone ? `, with the phone ${patch.phone}` : ', without a phone');
+      }
+      if (edits % 2 && c.address) {
+        patch.address = null;
+        what.push(', without an address');
+      }
+    }
     s.updateCustomer(id, patch);
-    say(patch.name ? `rename ${id} to ${patch.name}` : `change the email of ${id} to ${patch.email}`);
+    say((patch.name ? `rename ${id} to ${patch.name}` : `change the email of ${id} to ${patch.email}`) + what.join(''));
   };
   const pay = (id: string | null) => {
     const p = s.createSucceededPayment({ customer: id, amount: int(50, 250_000), currency: pick(['eur', 'usd', 'gbp', 'jpy', 'kwd']), description: `Order ${++n}` });

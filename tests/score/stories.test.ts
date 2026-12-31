@@ -28,7 +28,7 @@ it('25 random stories: nothing lost, duplicated or mismatched, and no job left',
     expect(s.steps.length).toBeLessThanOrEqual(20);
   }
   const all = stories.flatMap((s) => s.steps).join('\n');
-  for (const what of [/^add customer/m, /^rename/m, /^change the email/m, /pays/, /^refund/m, /^delete/m, /^start /m, /^start .* beside /m, /^put right /m, /^stop the worker/m]) {
+  for (const what of [/^add customer/m, /^rename/m, /^change the email/m, /^rename \S+ to \S+, /m, /without a phone/, /without an address/, /pays/, /^refund/m, /^delete/m, /^start /m, /^start .* beside /m, /^put right /m, /^stop the worker/m]) {
     expect(all).toMatch(what);
   }
 }, 180_000);

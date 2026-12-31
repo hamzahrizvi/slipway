@@ -394,7 +394,7 @@ it('more records than one call reads: all are remembered again, one that was del
   h.restoreProperty('contacts', 'phone');
   await w.settle();
   await w.settle();
-  expect(reads).toEqual([100, 20]);
+  expect(reads).toEqual([50, 50, 20]);
   const now = await remembered(db, w);
   expect({ ...now, [gone]: null }).toEqual({ ...before, [gone]: null });
   expect(await db.admin`select 1 from links where remembered::text like '%"removed"%'`).toHaveLength(0);
