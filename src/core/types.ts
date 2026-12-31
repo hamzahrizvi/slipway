@@ -214,6 +214,7 @@ export interface HubSpotProperty {
   fieldType: string;
   groupName: string;
   hasUniqueValue: boolean;
+  options?: { value: string; label: string }[];
   /** ISO 8601. HubSpot does not promise it. One that was removed and made again has the later time. */
   createdAt?: string;
   modificationMetadata?: { readOnlyValue: boolean };
@@ -241,6 +242,8 @@ export interface HubSpotClient {
   search(objectType: HubSpotObjectType, propertyName: string, value: string, properties?: string[]): Promise<HubSpotObject[]>;
   /** One record by its HubSpot id, or by its value of the unique `idProperty`, with the named properties. */
   get(objectType: HubSpotObjectType, id: string, properties: string[], idProperty?: string): Promise<HubSpotObject>;
+  /** Up to 100 records by HubSpot id or a unique property, with the named properties. Missing records are left out. */
+  getMany(objectType: HubSpotObjectType, ids: string[], properties: string[], idProperty?: string): Promise<HubSpotObject[]>;
   /** Up to 100 records by their HubSpot ids, with the history of the named properties. One that HubSpot does not have is left out. */
   getHistory(objectType: HubSpotObjectType, ids: string[], properties: string[]): Promise<HubSpotObject[]>;
   /** Idempotent. */

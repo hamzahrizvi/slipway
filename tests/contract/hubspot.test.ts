@@ -8,10 +8,10 @@ import { makeClock, providerError, simServer } from './world.ts';
 
 const serve = simServer();
 
-function setup() {
+function setup(scopes?: string[]) {
   const clock = makeClock();
   const sim = createHubSpotSim({ clock, seed: 7 });
-  const token = sim.admin.issueToken(['crm.objects.contacts.write', 'crm.objects.deals.write']);
+  const token = sim.admin.issueToken(scopes);
   const attempts: Attempt[] = [];
   const client = createHubSpotClient({ transport: fetchTransport, baseUrl: serve(sim.handle), token, clock, onAttempt: (a) => void attempts.push(a) });
   return { clock, sim, token, client, attempts };
@@ -21,7 +21,7 @@ const PI_PROP = { name: 'stripe_payment_intent_id', label: 'Stripe payment', typ
 
 describe('hubspot client against the simulated HubSpot: every method', () => {
   it('getTokenInfo', async () => {
-    const { client, attempts } = setup();
+    const { client, attempts } = setup(['crm.objects.contacts.write', 'crm.objects.deals.write']);
     const info = await client.getTokenInfo();
     expect(typeof info.hubId).toBe('number');
     expect(info.scopes).toEqual(['crm.objects.contacts.write', 'crm.objects.deals.write']);
@@ -60,6 +60,15 @@ describe('hubspot client against the simulated HubSpot: every method', () => {
     expect(got).toMatchObject({ id, properties: { firstname: 'One', email: 'one@quillfern.test' } });
     expect(got.properties).not.toHaveProperty('city');
     expect((await providerError(client.get('contacts', '999999', ['email']))).errorClass).toBe('not_found');
+  });
+
+  it('getMany returns the objects that exist with only the properties asked for', async () => {
+    const { client, attempts } = setup();
+    const { id } = await client.upsert('contacts', 'email', 'one@quillfern.test', { firstname: 'One', city: 'Leeds' });
+    const got = await client.getMany('contacts', [id, '999999'], ['firstname']);
+    expect(got).toMatchObject([{ id, properties: { firstname: 'One' } }]);
+    expect(got[0]!.properties).not.toHaveProperty('city');
+    expect(attempts.at(-1)).toMatchObject({ route: 'POST /crm/v3/objects/contacts/batch/read', status: 207, errorClass: null });
   });
 
   it('getHistory returns the objects that exist with what the properties asked for have held, and an empty list for an empty one', async () => {
@@ -116,9 +125,11 @@ describe('hubspot client against the simulated HubSpot: every method', () => {
   });
 
   it('search finds by exact value', async () => {
-    const { client } = setup();
+    const { client, clock } = setup();
     const { id } = await client.upsert('contacts', 'email', 'find@quillfern.test', { email: 'find@quillfern.test' });
     await client.upsert('contacts', 'email', 'other@quillfern.test', { email: 'other@quillfern.test' });
+    expect(await client.search('contacts', 'email', 'find@quillfern.test')).toEqual([]);
+    clock.advance(10_000);
     const hits = await client.search('contacts', 'email', 'find@quillfern.test');
     expect(hits.map((h) => h.id)).toEqual([id]);
     expect(hits[0]!.properties.email).toBe('find@quillfern.test');

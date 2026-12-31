@@ -60,6 +60,14 @@ export function createHubSpotClient(opts: {
         properties: idProperty ? [idProperty, ...properties] : properties,
         query: `properties=${properties.map(encodeURIComponent).join(',')}${idProperty ? `&idProperty=${encodeURIComponent(idProperty)}` : ''}`,
       }),
+    getMany: async (t, ids, properties, idProperty) =>
+      (
+        await call<{ results: HubSpotObject[] }>(api, 'POST', `/crm/v3/objects/${t}/batch/read`, {
+          body: JSON.stringify({ inputs: ids.map((id) => ({ id })), properties, idProperty }),
+          properties: idProperty ? [idProperty, ...properties] : properties,
+          rejects: (d) => !Array.isArray((d as { results?: unknown } | null | undefined)?.results),
+        })
+      ).results,
     getHistory: async (t, ids, properties) =>
       (
         await call<{ results: HubSpotObject[] }>(api, 'POST', `/crm/v3/objects/${t}/batch/read`, {

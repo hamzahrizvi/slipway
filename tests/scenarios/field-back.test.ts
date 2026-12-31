@@ -36,14 +36,27 @@ const allKnown = async (w: World) => {
 
 const { fields, constants } = defaultMappings().payment_to_deal;
 const DEAL = [...fields.map((f) => f.to), ...Object.keys(constants!)];
+// Valid for the field, but wrong for the payment.
+const wrong: Record<string, string> = {
+  amount: '50.00', deal_currency_code: 'USD', closedate: '2030-01-02T00:00:00Z',
+  dealstage: 'closedlost', pipeline: 'renewals',
+};
 it.each(DEAL.filter((name) => name !== 'stripe_payment_intent_id'))('a deal whose %s is wrong or empty is mismatched, and only that deal', async (name) => {
   const { w, s, h, admin } = await start(61);
+  const alternative = wrong[name] ?? 'something else';
+  if (name === 'pipeline') {
+    // The simulated account normally has only the default pipeline.
+    const pipeline = h.snapshot().properties.deals.find((p) => p.name === name)!;
+    pipeline.options!.push({ value: alternative, label: 'Renewals' });
+    h.archiveProperty('deals', name);
+    await admin.createProperty('deals', pipeline);
+  }
   const c = s.createCustomer({ email: 'ada@example.test', name: 'Ada Plain' });
   const [p] = [1, 2].map((i) => s.createSucceededPayment({ customer: c.id, amount: 4_900, currency: 'eur', description: `Order ${i}` }));
   await w.settle();
   expect(checkWorld(w)).toEqual(CLEAN);
   const deal = h.snapshot().deals.find((d) => d.properties.stripe_payment_intent_id === p!.id)!;
-  for (const value of ['something else', '']) {
+  for (const value of [alternative, '']) {
     await admin.update('deals', deal.id, { [name]: value });
     expect(checkWorld(w)).toEqual({ ...CLEAN, mismatched: [`${p!.id}.${name}`] });
   }

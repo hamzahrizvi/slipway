@@ -26,7 +26,7 @@ async function call(method: HttpRequest['method'], path: string, body?: unknown,
     headers: bearer === null ? {} : { authorization: `Bearer ${bearer}` },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
-  return { status: res.status, headers: res.headers, json: JSON.parse(res.body) };
+  return { status: res.status, headers: res.headers, json: res.body ? JSON.parse(res.body) : null };
 }
 
 const uniqueProp = (name: string) => ({
@@ -42,6 +42,22 @@ const upsert = (type: string, idProperty: string, id: string, properties: Record
   call('POST', `/crm/v3/objects/${type}/batch/upsert`, { inputs: [{ idProperty, id, properties }] });
 
 describe('auth', () => {
+  it.each([
+    ['GET', '/crm/v3/properties/contacts', 'crm.schemas.contacts.read'],
+    ['POST', '/crm/v3/properties/deals', 'crm.schemas.deals.write'],
+    ['GET', '/crm/v3/objects/deals/1', 'crm.objects.deals.read'],
+    ['POST', '/crm/v3/objects/contacts/search', 'crm.objects.contacts.read'],
+    ['POST', '/crm/v3/objects/deals/batch/read', 'crm.objects.deals.read'],
+    ['POST', '/crm/v3/objects/contacts/batch/upsert', 'crm.objects.contacts.write'],
+    ['PATCH', '/crm/v3/objects/deals/1', 'crm.objects.deals.write'],
+    ['PUT', '/crm/v4/objects/deals/1/associations/default/contacts/2', 'crm.objects.deals.write'],
+    ['DELETE', '/crm/v4/objects/deals/1/associations/contacts/2', 'crm.objects.contacts.write'],
+  ] as const)('%s %s requires %s before checking input', async (method, path, scope) => {
+    const { json } = await call('POST', '/oauth/v2/private-apps/get/access-token-info');
+    const restricted = sim.admin.issueToken(json.scopes.filter((s: string) => s !== scope));
+    expect(await call(method, path, {}, restricted)).toMatchObject({ status: 403, json: { category: 'MISSING_SCOPES' } });
+  });
+
   it('token info returns the hub and the scopes', async () => {
     const custom = sim.admin.issueToken(['crm.objects.contacts.read']);
     const res = await call('POST', '/oauth/v2/private-apps/get/access-token-info', { tokenKey: custom });
@@ -112,6 +128,92 @@ describe('properties', () => {
 });
 
 describe('objects', () => {
+  it.each([
+    ['amount', 'twelve'], ['amount', 'Infinity'], ['closedate', 'never'], ['closedate', '2030-02-30'],
+    ['dealstage', 'missing'], ['pipeline', 'other'], ['deal_currency_code', 'CAD'],
+  ])('refuses %s = %s on insert and update without changing anything', async (name, value) => {
+    await call('POST', '/crm/v3/properties/deals', uniqueProp('ref'));
+    const wrong = { dealname: 'changed', [name]: value };
+    const refusal = { status: 400, json: { category: 'VALIDATION_ERROR' } };
+    expect(await upsert('deals', 'ref', 'pi_bad', wrong)).toMatchObject(refusal);
+    expect(sim.admin.snapshot().deals).toEqual([]);
+    const made = await upsert('deals', 'ref', 'pi_good', {
+      amount: '12.50', closedate: '2030-01-02T12:00:00Z', dealstage: 'closedwon', pipeline: 'default', deal_currency_code: 'EUR',
+    });
+    const before = sim.admin.snapshot();
+    nowMs++;
+    expect(await call('PATCH', `/crm/v3/objects/deals/${made.json.results[0].id}`, { properties: wrong })).toMatchObject(refusal);
+    expect(sim.admin.snapshot()).toEqual(before);
+  });
+
+  it('checks custom fields by type and accepts dates in milliseconds and ISO format', async () => {
+    await call('POST', '/crm/v3/properties/contacts', { name: 'due', type: 'date' });
+    await call('POST', '/crm/v3/properties/contacts', { name: 'total', type: 'number' });
+    await call('POST', '/crm/v3/properties/contacts', { name: 'plan', type: 'enumeration', options: [{ value: 'basic' }] });
+    const write = (props: Record<string, string>) => upsert('contacts', 'email', 'a@b.test', props);
+    expect((await write({ due: 'not a date' })).status).toBe(400);
+    expect((await write({ total: '0xFF' })).status).toBe(400);
+    expect((await write({ plan: 'unknown' })).status).toBe(400);
+    expect((await write({ due: String(nowMs), total: '-0.5', plan: 'basic' })).status).toBe(200);
+    expect((await write({ due: '2030-01-01', total: '' })).status).toBe(200);
+  });
+
+  it('checks the whole batch for invalid values before writing any of it', async () => {
+    await call('POST', '/crm/v3/properties/deals', uniqueProp('ref'));
+    const res = await call('POST', '/crm/v3/objects/deals/batch/upsert', { inputs: [
+      { idProperty: 'ref', id: 'pi_1', properties: { amount: '1.00' } },
+      { idProperty: 'ref', id: 'pi_2', properties: { amount: 'two' } },
+    ] });
+    expect(res.status).toBe(400);
+    expect(sim.admin.snapshot().deals).toEqual([]);
+  });
+
+  it('lists the currency options it accepts, including all five used by the score', async () => {
+    const list = await call('GET', '/crm/v3/properties/deals');
+    const currency = list.json.results.find((p: { name: string }) => p.name === 'deal_currency_code');
+    const choices = currency.options.map((o: { value: string }) => o.value);
+    expect(choices).toEqual(expect.arrayContaining(['EUR', 'USD', 'GBP', 'JPY', 'KWD']));
+    await call('POST', '/crm/v3/properties/deals', uniqueProp('ref'));
+    for (const code of choices) {
+      expect((await upsert('deals', 'ref', 'pi_1', { deal_currency_code: code, closedate: String(nowMs) })).status).toBe(200);
+    }
+  });
+
+  it('reads by unique field immediately, with null for existing empty fields and nothing for unknown ones', async () => {
+    await call('POST', '/crm/v3/properties/deals', uniqueProp('ref'));
+    const made = await upsert('deals', 'ref', 'pi_1');
+    const id = made.json.results[0].id;
+    const read = (idProperty: string) => call('POST', '/crm/v3/objects/deals/batch/read', {
+      idProperty, inputs: [{ id: 'pi_1' }, { id: 'pi_no' }], properties: ['ref', 'amount', 'unknown'],
+    });
+    const got = await read('ref');
+    expect(got.status).toBe(207);
+    expect(got.json.results.map((r: { properties: unknown }) => r.properties)).toEqual([{ ref: 'pi_1', amount: null }]);
+    expect(got.json.errors[0].context.ids).toEqual(['pi_no']);
+    expect((await read('amount')).status).toBe(400);
+    expect((await read('unknown')).json.message).toContain('PROPERTY_DOESNT_EXIST');
+    expect((await call('GET', `/crm/v3/objects/deals/${id}?properties=amount,unknown`)).json.properties).toEqual({ amount: null });
+    nowMs += 10_000;
+    const search = await call('POST', '/crm/v3/objects/deals/search', { properties: ['deal_currency_code', 'unknown'] });
+    expect(search.json.results[0].properties.deal_currency_code).toBeNull();
+    expect(search.json.results[0].properties).not.toHaveProperty('unknown');
+  });
+
+  it('search waits ten seconds after creation and again after an edit, direct reads do not', async () => {
+    const { id } = sim.admin.createContact({ city: 'Old' });
+    const search = async () => (await call('POST', '/crm/v3/objects/contacts/search', { properties: ['city', 'phone'] })).json.results;
+    nowMs += 9_999;
+    expect(await search()).toEqual([]);
+    nowMs++;
+    expect(await search()).toMatchObject([{ id, properties: { city: 'Old', phone: null } }]);
+    sim.admin.updateContact(id, { city: 'New' });
+    nowMs += 9_999;
+    expect(await search()).toEqual([]);
+    expect((await call('GET', `/crm/v3/objects/contacts/${id}?properties=city,phone`)).json.properties).toEqual({ city: 'New', phone: null });
+    nowMs++;
+    expect(await search()).toMatchObject([{ id, properties: { city: 'New', phone: null } }]);
+  });
+
   beforeEach(async () => {
     await call('POST', '/crm/v3/properties/contacts', uniqueProp('stripe_customer_id'));
   });
@@ -228,8 +330,8 @@ describe('objects', () => {
       const gone = sim.admin.createContact({ email: 'e@f.test' });
       for (const name of ['city', 'plan', 'never_there']) sim.admin.restoreProperty('contacts', name);
       expect(await city(old)).toEqual({ city: 'Oldtown', plan: 'gold' });
-      expect(await city(bare)).toEqual({});
-      expect(await city(gone.id)).toEqual({});
+      expect(await city(bare)).toEqual({ city: null, plan: null });
+      expect(await city(gone.id)).toEqual({ city: null, plan: null });
       expect((await list()).find((p) => p.name === 'plan')!.createdAt).toBe('2030-01-01T00:00:00.001Z');
       expect((await list()).find((p) => p.name === 'city')).not.toHaveProperty('createdAt');
       expect((await list()).map((p) => p.name)).not.toContain('never_there');
@@ -244,7 +346,7 @@ describe('objects', () => {
     it('made anew under the same name: empty on every record, with a new creation date, and the old one is not to be had back', async () => {
       await call('POST', '/crm/v3/properties/contacts', { ...uniqueProp('plan'), hasUniqueValue: false });
       sim.admin.restoreProperty('contacts', 'plan');
-      expect(await city(old)).toEqual({});
+      expect(await city(old)).toEqual({ plan: null });
       expect((await list()).filter((p) => p.name === 'plan')).toMatchObject([{ createdAt: '2030-01-01T00:02:00.000Z' }]);
     });
   });
@@ -304,6 +406,7 @@ describe('objects', () => {
         properties,
         limit: 10,
       });
+    nowMs += 10_000;
     const hit = await search('a@b.test');
     expect(hit.status).toBe(200);
     expect(hit.json.total).toBe(1);
