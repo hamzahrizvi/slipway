@@ -153,11 +153,62 @@ it('a deal that is there already: a refund and a new description are named with 
   const real = w.hubspot.handle;
   w.hubspot.handle = async (req, o) => {
     const res = await real(req, o);
-    return req.method === 'GET' ? { ...res, body: res.body.replace('"49.00"', '"49"').replace(/"closedate":"(\d+)"/g, (_, ms) => `"closedate":"${new Date(Number(ms)).toISOString()}"`) } : res;
+    return req.url.endsWith('/batch/read') ? { ...res, body: res.body.replaceAll('"49.00"', '"49"').replace(/"closedate":"(\d+)"/g, (_, ms) => `"closedate":"${new Date(Number(ms)).toISOString()}"`) } : res;
   };
   expect((await upTo('dry_run')).details).toContain(`${p.id}: 49.00 EUR from Pim Castellane (${p.customer}): update deal ${deal.id} (no field changes)`);
   w.stripe.admin.refund(p.id, 900);
   expect((await check('dry_run')).details).toContain(`${p.id}: 40.00 EUR from Pim Castellane (${p.customer}): update deal ${deal.id} (amount: "49" -> "40.00")`);
+});
+
+it('a value emptied in Stripe is named as emptied, on a contact and on a deal, and is then emptied', async () => {
+  const freya = customer('Freya Mbeki');
+  const p = pay(freya.id);
+  await upTo('test_run');
+  const { id } = contactOf(freya.id)!;
+  w.stripe.admin.updateCustomer(freya.id, { phone: null });
+  const real = w.stripe.handle;
+  w.stripe.handle = async (req, o) => {
+    const res = await real(req, o);
+    return req.url.includes(`/payment_intents/${p.id}`) ? { ...res, body: JSON.stringify({ ...JSON.parse(res.body), description: null }) } : res;
+  };
+  const { details } = await testRunDoesWhatWasAnnounced();
+  expect(details).toContain(`${freya.id}: Freya Mbeki, update contact ${id} (phone: "${freya.phone}" -> empty)`);
+  expect(details).toContainEqual(expect.stringMatching(new RegExp(`^${p.id}: .* \\(dealname: "New order" -> empty\\)$`)));
+  expect(contactOf(freya.id)!.properties.phone ?? '').toBe('');
+});
+
+it('a contact that names a customer this Stripe account does not know stops nothing, and that customer is not listed', async () => {
+  // Left by an earlier connection to another Stripe account, or typed by hand.
+  const { id } = w.hubspot.admin.createContact({ email: 'dara@example.test', stripe_customer_id: 'cus_FromOldAccount' });
+  const dara = add('Dara Whitlock', { email: 'dara@example.test' });
+  const contact = inHubSpot().get(`contact ${id}`);
+  const asked: string[] = [];
+  const real = w.stripe.handle;
+  w.stripe.handle = (req, o) => { asked.push(req.url); return real(req, o); };
+  const again = async () => {
+    const dry = await testRunDoesWhatWasAnnounced();
+    expect(dry.details).toContain(`${dara.id}: Dara Whitlock, share the contact of cus_FromOldAccount, which has the same email (nothing is written)`);
+    expect(dry.details.filter((l) => l.startsWith('cus_FromOldAccount'))).toEqual([]);
+    expect(asked.filter((url) => url.includes('cus_FromOldAccount'))).toHaveLength(1); // by the dry run, not by the test run
+    asked.length = 0;
+  };
+  await again();
+  await again(); // now Dara's own link says that she shares it
+  for (const step of ['sign_off', 'live'] as const) expect((await check(step)).status).toBe('passed');
+  await w.settle();
+  expect(inHubSpot().get(`contact ${id}`)).toEqual(contact);
+}, 60_000);
+
+it('a payment in a currency that HubSpot does not offer fails the dry run, and its line names the currency and the field', async () => {
+  const ilse = customer('Ilse Brandvold');
+  const bad = w.stripe.admin.createSucceededPayment({ customer: ilse.id, amount: 700, currency: 'chf' });
+  const good = pay(ilse.id);
+  const dry = await upTo('dry_run');
+  expect(dry).toMatchObject({ status: 'failed', evidence: expect.stringMatching(/^Dry run on \d+ records: 1 would fail\. Nothing was written\./) });
+  expect(dry.details[0]).toBe(`${bad.id}: 7.00 CHF from Ilse Brandvold (${ilse.id}): HubSpot's field deal_currency_code does not offer CHF`);
+  expect(dry.details.filter((l) => l.startsWith(bad.id))).toHaveLength(1);
+  expect(dry.details).toContain(`${good.id}: 49.00 EUR from Ilse Brandvold (${ilse.id}): create a deal`);
+  await expect(check('test_run')).rejects.toMatchObject({ statusCode: 409 });
 });
 
 it('a payment names who paid, or says that it has no customer, and a customer deleted in Stripe is not made', async () => {
@@ -199,20 +250,24 @@ it('the dry run writes nothing, asks no more about a record it listed before, an
     w[provider].handle = (req, o) => { calls.push(req); return real(req, o); };
   }
   const count = async () => { calls.length = 0; const g = await check('dry_run'); return { n: calls.length, g }; };
-  /** Before: two per customer and three per payment, and one for each of the two lists. */
-  const before = (customers: number, payments: number) => 2 * customers + 3 * payments + 2;
+  /**
+   * Without the older customers and the currencies: one for each of Stripe's two lists, a payment and its charge for each
+   * payment, and in HubSpot the contacts by Stripe id, the contacts by email and the deals, each in one call.
+   */
+  const before = (payments: number) => 2 + 2 * payments + 3;
+  const currencies = 1;
   await upTo('mapping');
   const all = await count();
   expect(all.g.details).toHaveLength(19);
-  expect(all.n).toBeLessThanOrEqual(before(11, 8));
+  expect(all.n).toBeLessThanOrEqual(before(8) + currencies);
 
   for (let i = 0; i < 110; i++) add(`New Person${i}`); // the payers are not even among the newest hundred now
   clock.advance(15_000);
   const more = await count();
   const extra = more.g.details.length - 20;
   expect(extra).toBe(8);
-  expect(more.n).toBeLessThanOrEqual(before(12, 8) + 3 * extra);
-  const writes = calls.filter((r) => r.method !== 'GET' && !r.url.endsWith('/search'));
+  expect(more.n).toBeLessThanOrEqual(before(8) + currencies + 3 * extra);
+  const writes = calls.filter((r) => r.method !== 'GET' && !r.url.endsWith('/batch/read'));
   expect(writes).toEqual([]);
 }, 60_000);
 

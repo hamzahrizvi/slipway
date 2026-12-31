@@ -107,10 +107,17 @@ it('test run: names each record HubSpot refuses and still tries the others', asy
   expect(w.hubspot.admin.snapshot().contacts.filter((c) => c.properties.stripe_customer_id)).toHaveLength(9);
 });
 
-it('an unsupported currency fails the test run with the payment id, and other payments are written', async () => {
+it('a currency that HubSpot offers no more after the dry run fails the test run with the payment id, and other payments are written', async () => {
   const bad = w.stripe.admin.createSucceededPayment({ customer: null, amount: 700, currency: 'cad' });
   const good = w.stripe.admin.createSucceededPayment({ customer: null, amount: 800, currency: 'usd' });
-  expect(await upTo('test_run')).toMatchObject({ status: 'failed', details: [expect.stringContaining(bad.id)] });
+  const real = w.hubspot.handle;
+  w.hubspot.handle = async (req, o) => {
+    const res = await real(req, o);
+    return req.method === 'GET' && req.url.endsWith('/properties/deals') ? { ...res, body: res.body.replaceAll('"value":"GBP"', '"value":"CAD"') } : res;
+  };
+  expect((await upTo('dry_run')).status).toBe('passed');
+  w.hubspot.handle = real;
+  expect(gate(await check('test_run'), 'test_run')).toMatchObject({ status: 'failed', details: [expect.stringContaining(bad.id)] });
   const ids = w.hubspot.admin.snapshot().deals.map((d) => d.properties.stripe_payment_intent_id);
   expect(ids).not.toContain(bad.id);
   expect(ids).toContain(good.id);

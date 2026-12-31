@@ -1,9 +1,10 @@
 // The dry run: what the test run will write to HubSpot, record by record, worked out without writing anything. It plays
 // the steps of the sync (place() in src/sync/engine.ts) on what HubSpot holds now, in the order in which the test run takes them.
-import type { HubSpotClient, HubSpotObject, HubSpotObjectType, HubSpotProperty, MappingDoc, StripeClient, StripeCustomer, StripePaymentIntent, TenantId } from '../core/types.ts';
+import type { HubSpotClient, HubSpotObjectType, HubSpotProperty, MappingDoc, StripeClient, StripeCustomer, StripePaymentIntent, TenantId } from '../core/types.ts';
 import { withTenant } from '../db/pool.ts';
 import type { Sql } from '../db/pool.ts';
-import { applyMapping } from '../mapping/mapping.ts';
+import { oneWay } from '../mapping/mapping.ts';
+import type { Remembered } from '../mapping/reconcile.ts';
 import { HOLDER, unlessGone } from '../sync/engine.ts';
 import type { createHandlers } from '../sync/engine.ts';
 
@@ -47,7 +48,8 @@ function typeOf(doc: MappingDoc, name: string): HubSpotProperty['type'] | undefi
 function changes(doc: MappingDoc, now: Properties, props: Record<string, string>): string {
   const all = Object.entries(props).flatMap(([name, value]) => {
     const type = typeOf(doc, name);
-    if (sameValue(value, now[name], type, name)) return [];
+    if (!value && !now[name]) return []; // empty is '' or null, or not in the answer at all
+    if (value && sameValue(value, now[name], type, name)) return [];
     const shown = (v: string | null | undefined) => {
       if (!v) return 'empty';
       if (type === 'datetime' && !Number.isNaN(ms(v))) return new Date(ms(v)).toISOString();
@@ -58,9 +60,32 @@ function changes(doc: MappingDoc, now: Properties, props: Record<string, string>
   return all.length ? `(${all.join(', ')})` : '(no field changes)';
 }
 
+/** A sample fits in one batch per lookup. Shared contacts need only one read. */
+export async function readBy(hub: HubSpotClient, type: HubSpotObjectType, ids: string[], fields: string[], by?: string) {
+  const rows = ids.length ? await hub.getMany(type, [...new Set(ids)], fields, by) : [];
+  return new Map(rows.map((o) => [by ? o.properties[by] : o.id, o]));
+}
+
+/** What we know of a record ourselves. `owner`: whose contact it is that a customer shares. The rest is what oneWay() asks for. */
+interface Noted {
+  link: { shared: boolean; on: string; owner: string | null } | null;
+  remembered: Remembered | null;
+  sent: string[];
+}
+async function notedOf(sql: Sql, tenantId: TenantId, type: 'customer' | 'payment_intent', ids: string[]): Promise<Map<string, Noted>> {
+  if (!ids.length) return new Map();
+  const rows = await withTenant(sql, tenantId, (tx) => tx<{ id: string; shared: boolean | null; on: string; owner: string | null; remembered: Remembered | null; sent: string[] }[]>`
+    select i.id, l.shared, l.hubspot_id as "on", o.stripe_id as owner, l.remembered, coalesce(s.fields, '{}') as sent
+    from unnest(${ids}::text[]) i (id)
+    left join links l on l.stripe_type = ${type} and l.stripe_id = i.id
+    left join links o on l.shared and o.stripe_type = 'customer' and o.hubspot_id = l.hubspot_id and not o.shared
+    left join sending s on s.stripe_type = ${type} and s.stripe_id = i.id`);
+  return new Map(rows.map(({ id, shared, on, owner, remembered, sent }) => [id, { link: shared === null ? null : { shared, on, owner }, remembered, sent }]));
+}
+
 /**
- * Calls per customer: at most two to HubSpot, and one to Stripe for one that is not on the page. What more there is to know
- * comes from our own links.
+ * Three calls to HubSpot for the contacts and deals of all records together, and one for the currencies it offers. A customer
+ * that is not on the page costs one to Stripe, and at most two to HubSpot when only the first look shows that it belongs here.
  */
 export async function preview(
   sql: Sql, handlers: ReturnType<typeof createHandlers>, c: { stripe: StripeClient; hubspot: HubSpotClient }, tenantId: TenantId, s: Sample,
@@ -68,44 +93,42 @@ export async function preview(
   const doc = await handlers.activeDoc(tenantId, 'customer_to_contact');
   const names = [...new Set([...HOLDER, ...doc.fields.map((f) => f.to), ...Object.keys(doc.constants ?? {})])];
   const listed = new Map<string, StripeCustomer>();
-  /** `owner`: whose contact it is that a customer shares. */
-  const links = new Map<string, { shared: boolean; on: string; owner: string | null }>();
-  const linksRead = new Set<string>();
+  /** Named by a contact, but not a customer of this Stripe account: left by an earlier connection, or typed by hand. */
+  const unknown = new Set<string>();
+  const noted = new Map<string, Noted>();
+  const links = (id: string) => noted.get(id)?.link;
   /** What HubSpot has now, by contact id, as far as it was read. */
   const contacts = new Map<string, Properties>();
   const has = (name: string, value: string) => [...contacts.values()].some((p) => p[name] === value);
-  const keep = (o: HubSpotObject | undefined) => {
-    if (o) contacts.set(o.id, { ...o.properties, email: o.properties.email?.toLowerCase() });
-  };
 
   const readLinks = async (ids: string[]) => {
-    const fresh = ids.filter((id) => !linksRead.has(id));
-    if (!fresh.length) return;
-    const rows = await withTenant(sql, tenantId, (tx) => tx<{ id: string; shared: boolean; on: string; owner: string | null }[]>`
-      select l.stripe_id as id, l.shared, l.hubspot_id as "on", o.stripe_id as owner
-      from links l left join links o on l.shared and o.stripe_type = 'customer' and o.hubspot_id = l.hubspot_id and not o.shared
-      where l.stripe_type = 'customer' and l.stripe_id = any(${fresh}::text[])`);
-    for (const id of fresh) linksRead.add(id);
-    for (const { id, ...link } of rows) links.set(id, link);
+    const fresh = ids.filter((id) => !noted.has(id));
+    for (const [id, x] of await notedOf(sql, tenantId, 'customer', fresh)) noted.set(id, x);
+  };
+
+  /** Contacts by a unique field or by their own id, all in one call. Not searched for: the search is behind what was just written. */
+  const read = async (values: string[], by?: 'stripe_customer_id' | 'email') => {
+    const unread = values.filter((v) => (by ? !has(by, v) : !contacts.has(v)));
+    for (const o of (await readBy(c.hubspot, 'contacts', unread, names, by)).values()) {
+      contacts.set(o.id, { ...o.properties, email: o.properties.email?.toLowerCase() });
+    }
   };
 
   const add = async (ids: string[]) => {
     await readLinks(ids);
+    const found: StripeCustomer[] = [];
     for (const id of ids) {
-      const x = s.page.find((p) => p.id === id) ?? (await c.stripe.getCustomer(id));
-      listed.set(id, x);
-      if (!has('stripe_customer_id', id)) keep(await unlessGone(c.hubspot.get('contacts', id, names, 'stripe_customer_id')));
-      const email = x.email?.toLowerCase();
-      if (email && !has('email', email)) {
-        const [hit] = await c.hubspot.search('contacts', 'email', email, names);
-        if (hit && !contacts.has(hit.id)) keep(hit); // the search lags behind a contact that was read itself
-      }
-      const link = links.get(id);
-      if (!link?.shared || link.owner) continue;
-      // It was put on the contact of a customer that we have no link for. The contact itself says whose it is.
-      if (!contacts.has(link.on)) keep(await unlessGone(c.hubspot.get('contacts', link.on, names)));
-      link.owner = contacts.get(link.on)?.stripe_customer_id ?? null;
+      const x = s.page.find((p) => p.id === id) ?? (await unlessGone(c.stripe.getCustomer(id)));
+      if (x) found.push(x);
+      else unknown.add(id);
     }
+    for (const x of found) listed.set(x.id, x);
+    await read(found.map((x) => x.id), 'stripe_customer_id');
+    await read(found.flatMap((x) => x.email?.toLowerCase() ?? []), 'email');
+    // Put on the contact of a customer that we have no link for. The contact itself says whose it is.
+    const unowned = found.flatMap((x) => links(x.id) ?? []).filter((l) => l.shared && !l.owner);
+    await read(unowned.map((l) => l.on));
+    for (const l of unowned) l.owner = contacts.get(l.on)?.stripe_customer_id ?? null;
   };
 
   /** The older customers first: the newest ones are the sample, so whoever comes with them is older. */
@@ -129,7 +152,7 @@ export async function preview(
         const had = now.get(contact);
         say(`${what} ${had
           ? changes(doc, contacts.get(contact) ?? had, props) // against what HubSpot has now, also when a line above changes it too
-          : `(${Object.entries(props).filter(([k]) => k !== 'stripe_customer_id').map(([k, v]) => `${k}: "${v}"`).join(', ')})`}`);
+          : `(${Object.entries(props).filter(([k, v]) => k !== 'stripe_customer_id' && v).map(([k, v]) => `${k}: "${v}"`).join(', ')})`}`);
         now.set(contact, { ...had, ...props, ...(props.email ? { email: props.email.toLowerCase() } : {}) });
       };
       const share = (owner: string) => {
@@ -143,9 +166,9 @@ export async function preview(
         else say('is deleted in Stripe and has no contact of its own (nothing is written)');
         continue;
       }
-      const link = links.get(id);
+      const link = links(id);
       if (link?.shared && link.owner) others.add(link.owner);
-      const props = applyMapping(doc, x);
+      const props = oneWay(doc, x, noted.get(id)!.remembered, noted.get(id)!.sent);
       const holder = x.email ? find('email', x.email.toLowerCase()) : undefined;
       if (holder && holder !== mine) {
         const { stripe_customer_id: owner, stripe_customer_deleted: gone } = now.get(holder)!;
@@ -162,12 +185,12 @@ export async function preview(
           const own = same(y) && find('stripe_customer_id', y.id);
           return own && (!link || own === link.on);
         });
-        if (!link) for (const y of s.page) if (same(y) && links.get(y.id)?.shared === false) others.add(y.id);
+        if (!link) for (const y of s.page) if (same(y) && links(y.id)?.shared === false) others.add(y.id);
         if (changed) share(changed.id);
         else write('create a contact', `new ${id}`, props);
       }
     }
-    return { fine, problems, missing: [...others].filter((id) => !listed.has(id)) };
+    return { fine, problems, missing: [...others].filter((id) => !listed.has(id) && !unknown.has(id)) };
   };
 
   await readLinks([...new Set([...s.page.map((x) => x.id), ...s.payments.flatMap((p) => p.customer ?? [])])]);
@@ -178,24 +201,29 @@ export async function preview(
     ({ fine, problems, missing } = play());
   }
 
-  const dealDoc = await handlers.activeDoc(tenantId, 'payment_to_deal');
-  for (const pi of s.payments) {
-    const props = await handlers.dealProps(c, tenantId, pi, dealDoc);
-    const deal = await unlessGone(c.hubspot.get('deals', pi.id, Object.keys(props), 'stripe_payment_intent_id'));
-    const payer = pi.customer && listed.get(pi.customer)?.name?.trim();
-    const from = !pi.customer ? ', no customer' : payer ? ` from ${payer} (${pi.customer})` : ` from customer ${pi.customer}`;
-    fine.push(`${pi.id}: ${props.amount} ${props.deal_currency_code ?? ''}${from}: ${
-      deal ? `update deal ${deal.id} ${changes(dealDoc, deal.properties, props)}` : 'create a deal'}`);
+  if (s.payments.length) {
+    const ids = s.payments.map((p) => p.id);
+    const dealDoc = await handlers.activeDoc(tenantId, 'payment_to_deal');
+    const offered = (await c.hubspot.listProperties('deals')).find((p) => p.name === 'deal_currency_code')?.options;
+    const fields = [...new Set(['stripe_payment_intent_id', ...dealDoc.fields.map((f) => f.to), ...Object.keys(dealDoc.constants ?? {})])];
+    const deals = await readBy(c.hubspot, 'deals', ids, fields, 'stripe_payment_intent_id');
+    const known = await notedOf(sql, tenantId, 'payment_intent', ids);
+    for (const pi of s.payments) {
+      const { remembered, sent } = known.get(pi.id)!;
+      const props = { ...oneWay(dealDoc, pi, remembered, sent), ...(await handlers.dealProps(c, tenantId, pi, dealDoc)) };
+      const deal = deals.get(pi.id);
+      const currency = props.deal_currency_code;
+      const payer = pi.customer && listed.get(pi.customer)?.name?.trim();
+      const from = !pi.customer ? ', no customer' : payer ? ` from ${payer} (${pi.customer})` : ` from customer ${pi.customer}`;
+      const line = `${pi.id}: ${props.amount} ${currency ?? ''}${from}`;
+      if (currency && offered?.length && !offered.some((o) => o.value === currency)) {
+        problems.push(`${line}: HubSpot's field deal_currency_code does not offer ${currency}`);
+      } else fine.push(`${line}: ${deal ? `update deal ${deal.id} ${changes(dealDoc, deal.properties, props)}` : 'create a deal'}`);
+    }
   }
   return {
     fine, problems,
     records: { customers: inOrder().map((x) => x.id), payments: s.payments.map((p) => p.id) },
     leftOut: s.more || s.page.some((x) => !listed.has(x.id)),
   };
-}
-
-/** A sample fits in one batch per lookup. Shared contacts need only one read. */
-export async function readBy(hub: HubSpotClient, type: HubSpotObjectType, ids: string[], fields: string[], by?: string) {
-  const rows = ids.length ? await hub.getMany(type, [...new Set(ids)], fields, by) : [];
-  return new Map(rows.map((o) => [by ? o.properties[by] : o.id, o]));
 }
