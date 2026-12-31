@@ -33,6 +33,11 @@ answer again, with the header `idempotent-replayed: true`, and nothing else happ
 
 Read on 27 December 2026. Nothing was tried on a real account.
 
+Customer updates refuse a name over 256 characters, an email over 512 or a phone over 20, the limits in the
+customer update reference. The simulator counts Unicode code points and returns 400 `invalid_request_error`
+with code `parameter_invalid_string_length`. Nothing in the form is applied, no event is emitted and the
+idempotency key stays free. The lab admin can still make test data directly.
+
 | Page | What it settles |
 |---|---|
 | https://docs.stripe.com/api/customers/update | the call and its fields; "Any parameters not provided are left unchanged" |
@@ -44,6 +49,7 @@ Read on 27 December 2026. Nothing was tried on a real account.
 
 Not confirmed, to be tried on a real test account before anything writes to one:
 
+- The exact error code and message for overlong fields, how characters are counted and behaviour at the limits.
 - **Whether the unnamed parts of an address keep their value.** The client sends only `address[city]` or
   `address[country]`. "Not provided are left unchanged" and the separate `EmptyParam` for each part say they are kept, but no
   page says it of the parts of an address. If Stripe replaces the whole address, a new city would wipe the street.
@@ -54,7 +60,7 @@ Not confirmed, to be tried on a real test account before anything writes to one:
 - Two requests with one key at the same moment: real Stripe answers 409 `idempotency_key_in_use`. The sim answers one
   request at a time, so this never happens here.
 
-Not simulated: Stripe's limits on length (name 256, email 512, phone 20 characters) and its check that an email is valid.
+The simulator does not check email syntax.
 Real lists also hold payments that did not succeed; the sim only makes succeeded ones.
 
 ## Choices the brief left open

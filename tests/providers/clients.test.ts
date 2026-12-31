@@ -318,6 +318,14 @@ describe('Stripe requests', () => {
 });
 
 describe('HubSpot requests', () => {
+  it('names the unique id field once for a batch read', async () => {
+    const h = harness(res(207, { results: [] }));
+    await h.hubspot.getMany('contacts', ['cus_1', 'cus_2'], ['email'], 'stripe_customer_id');
+    expect(JSON.parse(h.requests[0]!.req.body!)).toEqual({
+      idProperty: 'stripe_customer_id', inputs: [{ id: 'cus_1' }, { id: 'cus_2' }], properties: ['email'],
+    });
+  });
+
   it('upserts through the batch endpoint with one input and reads created from "new"', async () => {
     const row = { id: '101', properties: { email: 'a@b.test' }, createdAt: 'x', updatedAt: 'x', archived: false };
     const h = harness(res(200, { status: 'COMPLETE', results: [{ ...row, new: true }] }), res(200, { status: 'COMPLETE', results: [{ ...row, new: false }] }));
