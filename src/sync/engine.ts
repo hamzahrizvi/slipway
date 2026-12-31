@@ -284,8 +284,10 @@ const LOOK_UP_MAX = 10;
 interface Remembered { at?: string; stripe: Record<string, string>; hubspot: Record<string, string>; removed?: string[] }
 const emailHash = (email: string | null | undefined) => (email ? createHash('sha256').update(email.toLowerCase()).digest('hex') : null);
 
-/** SQL for the time of a link's last write by HubSpot's clock. By ours when HubSpot gave none, or from before it was kept. */
-const wroteAt = (tx: Tx) => tx`coalesce(substring(remembered::text from '^[{]"at":"([^"]+)"')::timestamptz, synced_at)`;
+/** SQL for the time of a link's last write by HubSpot's clock. By ours when HubSpot gave none, or from before it was kept (migration 017). */
+const wroteAt = (tx: Tx) => tx`last_write(remembered, synced_at)`;
+/** SQL for whether a link remembers fields as `removed`. As in the index of these links, or all are gone through to find them. */
+const someRemoved = (tx: Tx) => tx`remembered::text like '%"removed":%'`;
 
 /**
  * How many records are read from HubSpot in one call, and at most in one look at its fields. HubSpot's guide names no number
@@ -691,7 +693,7 @@ export function createSyncEngine(deps: EngineDeps, tenants: TenantId[]): SyncEng
         for (const to of empty) await forgetField(tx, type, to, madeAt(to));
         return tx<{ id: string; record: string; was: string; at: Date }[]>`
           select id, hubspot_id as record, remembered::text as was, ${wroteAt(tx)} as at from links
-          where stripe_type = ${type} and remembered::text ~ any(${back.map(namedRemoved)}::text[]) order by id limit ${READ_BACK_MAX}`;
+          where stripe_type = ${type} and ${someRemoved(tx)} and remembered::text ~ any(${back.map(namedRemoved)}::text[]) order by id limit ${READ_BACK_MAX}`;
       });
       for (let i = 0; i < links.length; i += READ_BATCH) {
         const some = links.slice(i, i + READ_BATCH).map((l) => ({ ...l, r: JSON.parse(l.was) as Remembered }));
@@ -1026,15 +1028,15 @@ export function createSyncEngine(deps: EngineDeps, tenants: TenantId[]): SyncEng
         }
         // Only where something is remembered or the open incident names a field, and not while HubSpot may not be called.
         return tx<(Look & { tenant: TenantId })[]>`
-          select m.tenant_id as tenant, t.type, t."objectType", m.doc, l.oldest, coalesce(l.waiting, false) as waiting, i.named, coalesce((
+          select m.tenant_id as tenant, t.type, t."objectType", m.doc, l.oldest, l.waiting, i.named, coalesce((
             select a.error_class from attempts a where a.tenant_id = m.tenant_id and a.provider = 'hubspot'
             order by a.at desc, a.id desc limit 1) = any(${NOT_TAKEN}::text[]), false) as failing
           from mappings m
           join (values ('customer_to_contact', 'customer', 'contacts'), ('payment_to_deal', 'payment_intent', 'deals')) t (flow, type, "objectType") on t.flow = m.flow
           join connections c on c.tenant_id = m.tenant_id and c.provider = 'hubspot'
           cross join lateral (
-            select min(${wroteAt(tx)}) as oldest, bool_or(remembered::text like '%"removed":%') as waiting from links
-            where tenant_id = m.tenant_id and stripe_type = t.type and remembered is not null) l
+            select (select min(${wroteAt(tx)}) from links where tenant_id = m.tenant_id and stripe_type = t.type and remembered is not null) as oldest,
+              exists (select 1 from links where tenant_id = m.tenant_id and stripe_type = t.type and ${someRemoved(tx)}) as waiting) l
           left join lateral (
             select missing_fields as named from incidents where tenant_id = m.tenant_id and cause = 'SCHEMA_DRIFT' and state <> 'resolved') i on true
           where m.tenant_id = any(${due}::uuid[]) and m.active
