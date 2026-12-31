@@ -1,5 +1,6 @@
 // Many customers changed at the same moment, none with a phone: one call to HubSpot for each, and hardly any more.
 import { afterAll, afterEach, beforeAll, expect, it } from 'vitest';
+import type { World } from '../../src/core/types.ts';
 import { createManualClock } from '../../src/lab/clock.ts';
 import { checkWorld } from '../../src/lab/oracle.ts';
 import { createWorld } from '../../src/lab/world.ts';
@@ -12,12 +13,31 @@ beforeAll(async () => { db = await createTestDb(); }, 60_000);
 afterEach(() => db.clear());
 afterAll(() => db?.drop());
 
+/**
+ * Brings the new customers to HubSpot, eight at a time and without its limit. Only what comes after is measured, and one at
+ * a time this took more than half of the test.
+ */
+async function bringOver(w: World) {
+  w.hubspot.admin.setRateLimit(100_000);
+  const due = w.stripe.admin.dueDeliveries();
+  const each = async (work: () => Promise<boolean>) => { await Promise.all(Array.from({ length: 8 }, async () => { while (await work()); })); };
+  await each(async () => {
+    const d = due.shift();
+    if (d) w.stripe.admin.reportDelivery(d.deliveryId, (await w.engine.receiveWebhook(w.tenantId, 'stripe', d.request)).status);
+    return !!d;
+  });
+  await each(() => w.engine.runOnce('setup'));
+  w.hubspot.admin.setRateLimit(null);
+  await w.settle();
+}
+
 /** Renames `count` live customers at once, and lives on for a minute at the demo's rhythm. */
 async function renameAll(count: number, seed: number) {
   const clock = createManualClock();
   const w = await createWorld({ sql: db.sql, clock, seed });
   const customers = Array.from({ length: count }, (_, i) => w.stripe.admin.createCustomer({ email: `p${i}@example.test`, name: `Person Number${i}` }));
-  await w.settle();
+  await bringOver(w);
+  expect(w.hubspot.admin.snapshot().contacts).toHaveLength(count);
   const incidents = async () => (await db.admin`select 1 from incidents`).length;
   const before = await incidents();
   let calls = 0;
