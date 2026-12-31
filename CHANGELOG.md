@@ -5,6 +5,9 @@ minor version is made when a piece of the [roadmap](ROADMAP.md) is finished.
 
 ## Unreleased
 
+- A value emptied in Stripe is emptied in HubSpot
+- Editing many customers at once no longer doubles the calls to HubSpot, and what Slipway remembers of a removed field is right
+- The simulators refuse what the real HubSpot and Stripe refuse, and the go-live checks stay within HubSpot's rate limit
 - Two servers never spoil each other's work for the customer on real accounts, and its log says only what is true
 - An import of 50,000 old records survives 20 interruptions, played by a command of its own
 - The server's log says when a payment on the real accounts does not get through, and it is tried again by itself

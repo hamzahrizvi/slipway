@@ -58,9 +58,10 @@ every start gives `slipway_app` that password and leaves `slipway_lab` without o
 | `inbox_events` | Every webhook received, and the events the sweep and the test run found in Stripe's log | unique `(tenant_id, provider, event_id)`; `disposition` (`accepted`, `duplicate`, `rejected`, `recovered`); raw body, of a rejected one only the event id it names |
 | `jobs` | The queue | `kind`, `object_key`, `state` (`ready`, `running`, `done`, `dead`), `run_at`, `attempts`, `locked_by`, `locked_at`, `last_error`, `diagnosed` (a dead job that has raised its incident); unique partial index on `(tenant_id, kind, object_key) where state = 'ready'` |
 | `links` | Stripe id to HubSpot id | unique `(tenant_id, stripe_type, stripe_id)`; `synced_at`; `email_held_by`, the contact that has a customer's email, and `synced_hash`, a hash of the email seen on it then; `remembered`, what each side held at the last sync (see Two-way rules) |
-| `attempts` | Every outbound call, except the regular look at HubSpot's list of fields while HubSpot answers (see Two-way rules). Those of the lasting customer are kept for 30 days | the `Attempt` type plus `tenant_id`, `job_id` |
+| `attempts` | Every outbound call, except the regular look at HubSpot's fields while HubSpot answers (see Two-way rules). Those of the lasting customer are kept for 30 days | the `Attempt` type plus `tenant_id`, `job_id` |
 | `incidents` | Open and past findings | `cause`, `side`, `provider`, `state` (`open`, `recovering`, `resolved`), `detected_at`, `resolved_at`, `summary`, `fix`, `missing_fields` (see Removed fields) |
 | `gate_results` | Go-live checklist | `gate`, `passed`, `evidence jsonb`, `checked_at` |
+| `sending` | The fields a sync gave a value and of which HubSpot's answer is not noted yet (see Sync rules) | one row per record, with field names only |
 | `imports` | The history import, one per customer | `state` (`running`, `stopped`, `finished`), `customers_done`, `payments_done`, and its place: `phase` and `page` (see History import) |
 | `audit_log` | Who did what | append-only: a trigger refuses `UPDATE` and `DELETE` |
 | `lab.fault_log` | The answer key | readable by `slipway_lab` only |
@@ -104,6 +105,17 @@ is never touched.
 - Payment to deal: only `succeeded` payment intents. Upsert keyed on `stripe_payment_intent_id`, stage
   `closedwon`, then associate the deal to the customer's contact. A refund updates the deal. A deal that moves is taken off
   the old contact first, and the new one is noted before the call, so a lost answer never leaves it on two.
+- **A value emptied in Stripe is emptied in HubSpot,** of a deal at its next refund. Stripe had the value when the last sync
+  remembered it (`links.remembered`), or when an earlier try may have sent it: the fields that get a value are noted in `sending`
+  before the call and taken off when the link is saved. So a lost answer, a stopped worker or a job that was given up leaves no
+  old value behind. A customer that shares another one's contact keeps its row, for when it takes that contact over.
+- **A value that Stripe is not known to have had wipes nothing.** What someone typed in HubSpot stays while Stripe's field is empty,
+  at the first sync of a contact that was there already too. A last name counts as never had while Stripe's name is one word and no
+  sync saw a last name: 'Mira' renamed to 'Ada' leaves 'Van Oost'. `oneWay` in `src/mapping/mapping.ts` decides this, and
+  `reconcile` decides the same for a field that is Stripe's (`tests/mapping/one-way.test.ts`). One-way sync does not look at the
+  contact first, so it keeps no other split of a name than Stripe's, and can double a word that HubSpot has as the last name.
+- What an earlier, deleted owner of a contact left there stays when another customer takes the contact over, unless that one had
+  such a value too.
 - A deleted Stripe customer marks the contact; it does not delete it.
 - A contact that someone deleted in HubSpot is made again while its customer is in Stripe: at that customer's next change,
   payment or refund, or at the next payment or refund of a customer that shared it. The earlier deals are put on the new
@@ -130,8 +142,10 @@ When HubSpot refuses a call because it does not have a field that the call names
 - **It names every such field** as HubSpot calls it, and says whether it is a contact or a deal field: in the summary, the
   advice, its line in Activity and, while it is open, the runbook. The advice is to restore the old field, because a new one with
   the same name starts empty.
-- **There is one open incident,** and a field that goes missing later is added to it, in the summary and the advice. A field that
-  is back is not taken off it while another is still missing. Activity's line stays as it was when the incident opened.
+- **There is one open incident,** and a field that goes missing later is added to it, in the summary and the advice. One that HubSpot
+  has again while another is still missing is taken off it by the next look at HubSpot's fields (see When HubSpot is asked for its
+  fields), within a minute while the connection is active. With all of them back it keeps the last names and closes once no change waits.
+  Activity's line stays as it was when the incident opened, and its closing line names no field.
 - **It speaks of refused calls and not of writes,** because looking up a contact by `stripe_customer_id` can be refused too. So while
   that field is missing the incident also opens for a customer that was deleted in Stripe and never reached HubSpot.
 - **When HubSpot's answer names no field,** the incident opens too and says so, for the kind of record that the call was about. A
@@ -229,7 +243,7 @@ customer has one policy (`stripe_wins`, `hubspot_wins`, `ask`). `remembered` is 
 side. A side that still holds its own is unchanged, so our own write coming back is no change.
 
 - **Not read is not emptied.** `null` and `''` are empty, on either side. A field that is missing was not read: it is written to
-  neither side and what was remembered stays.
+  neither side and what was remembered stays. A key missing in Stripe's metadata is empty, because Stripe keeps no empty ones.
 - **An empty field wipes nothing unless it was emptied.** A field that is empty, and was empty at the last sync or has nothing
   remembered, leaves the other side's value alone, whoever owns the field.
 - **Nor does a last name that Stripe never had.** While Stripe's name is one word, and was at the last sync or nothing is
@@ -267,7 +281,7 @@ side. A side that still holds its own is unchanged, so our own write coming back
 
 What each side held is kept with every link, in `links.remembered`: for each field of the mapping the value Stripe had, as
 the mapping gives it, and the value HubSpot has, from its answer to the write. Both are always there, `''` when empty; the fixed
-values of a mapping are not in it. Nothing reads it yet.
+values of a mapping are not in it. One-way sync reads Stripe's side, to know what was emptied (see Sync rules).
 
 - It is saved with the link in one transaction, after HubSpot has answered. When the answer is lost or the worker stops
   before that, the values from before stay until the next try.
@@ -276,16 +290,15 @@ values of a mapping are not in it. Nothing reads it yet.
   a link from before this was kept, until its next sync.
 - When a mapped field is removed in HubSpot, it is remembered as empty in HubSpot on every link of that kind, because its
   values are gone. So nobody takes it for a person emptying the field record by record. It is noticed when HubSpot refuses a
-  write for it, and otherwise by the tick, which asks HubSpot every 30 seconds which fields it has. Such a link also lists the
-  field under `removed`, beside the two sides, until the field is back.
-- HubSpot's answer to a write leaves out an empty field and a removed one alike. When it leaves one out of a record that was
-  there before, that job also asks HubSpot which fields it has, without an `attempts` row, and lists the missing ones under
-  `removed`, whether or not the link knew a value for them. Without an answer to that it lists all that were left out.
-- A field that is back is told by its `createdAt`. If it is newer than a link's last sync, the field was made anew and is empty
-  there. If not, it was restored with its old values: the tick reads them from HubSpot, 100 records in a call and at most 1,000
-  of each kind every 30 seconds, and remembers them. It writes nothing to HubSpot for that. The look raises no
-  incident, waits while the connection is paused, and is not made for a customer with nothing remembered. It makes an
-  `attempts` row only while the newest call to HubSpot on file was refused, turned away or not answered.
+  write for it, and otherwise by the look at HubSpot's fields. Such a link also lists the field under `removed`, beside the two
+  sides, until the field is back and was read.
+- HubSpot's answer to a write leaves out an empty field and a removed one alike. So a link lists under `removed` every field that
+  was left out, unless the write made the record, which had nothing before. The next look reads what those fields held at the
+  moment of the write, from HubSpot's history of each field. A value that came back with a restored field was there before, and is
+  remembered. What a person typed or changed after the write was not, so it still counts as that person's change.
+- A field that is back is told by its `createdAt`. If it is newer than a link's last write, the field was made anew and is empty
+  there. If not, it was restored with its old values, and they are read. The time of a write is the one in HubSpot's own answer to
+  it, kept with the link (`at`), so it does not matter whether HubSpot's clock and ours agree.
 
 The table goes from top to bottom: the first row that fits decides. "Before" is what was remembered, and "none" when that is
 missing for one side or both. A name counts as one field.
@@ -319,10 +332,22 @@ holds instead, whatever the setting and the policy. A value is remembered for ea
 Fields are decided one by one: a field waiting for a person does not hold back the others. Doing what the answer says
 and asking again gives nothing to write, except for fields that wait for a person.
 
+**When HubSpot is asked for its fields.** By the tick, every 30 seconds. The go-live checks ask too, but no job does, so
+changing a record costs no call for its fields.
+
+- A look is one call for each kind of record, contacts and deals, of which something is remembered or which the open incident for
+  removed fields names. Then one call for each 50 records of which a field is still to be read, at most 1,000 of each kind in a
+  look. Mostly those are the records changed since the last look that have an empty mapped field: 60 such customers renamed at
+  once cost 63 calls, 60 writes, the list and two reads. HubSpot's guide allows 100 records in a batch and names no number for a read
+  with history, so it is half of that.
+- Of a customer at rest it costs two calls every 30 seconds at most, or as often as the server ticks. It writes nothing to HubSpot.
+- It raises no incident and waits while the connection is paused or on hold. A look that gets no answer is made again 30 seconds
+  later. It makes `attempts` rows only while the newest call to HubSpot on file was refused, turned away or not answered.
+
 **What the switch to two ways has to do first.** Before anything is written, it shows a person every field that is empty in Stripe
-and filled in HubSpot, a last name beside a name of one word in Stripe included. One-way sync leaves a value in HubSpot when it is
-removed in Stripe, so such a value looks like one typed in HubSpot, and `reconcile` would bring it back to Stripe once
-HubSpot may change the field. The switch is not built.
+and filled in HubSpot, a last name beside a name of one word in Stripe included. `reconcile` would bring such a value to Stripe
+once HubSpot may change the field. Most are typed in HubSpot, but one that was emptied in Stripe before Slipway first saw the
+customer, or that a deleted customer left on the contact, looks the same. The switch is not built.
 
 ## Customers with one email
 
@@ -361,15 +386,26 @@ HubSpot allows one contact per email; Stripe allows any number of customers with
   runs only when every gate before it has passed. Every run is kept in `gate_results`.
 - A result counts only while everything before it is older. Running a check again undoes what came after it, the
   sign-off included.
+- The permissions gate asks for read and write access to both the objects and the schemas of contacts and deals.
+  Setup needs schema write access to create the fields that hold Stripe ids.
 - The dry run lists up to 20 of the newest records, and with them the older customers they bring along: the one who paid
   a listed payment, and the one whose contact a listed customer shares. It writes nothing. `src/golive/preview.ts` plays the
   steps of the sync on what HubSpot holds, so keep the two alike. For a contact or deal that is there already it names
-  every mapped field that would change, with its value now and afterwards. A customer costs it at most two calls to
-  HubSpot, and one to Stripe when it is not among the newest hundred.
+  every mapped field that would change, with its value now and afterwards, emptied ones included. A payment in a currency
+  that HubSpot's `deal_currency_code` does not offer counts as one that would fail.
+- A contact can name a customer that this Stripe account does not know, left by an earlier connection or typed by hand. A
+  listed customer with its email shares that contact, as in the sync. The unknown one is not listed and nothing is written.
+- The dry run reads contacts by Stripe id and by email and deals by payment id, each in one batch, so it sees changes while
+  search is still behind, and asks once which currencies HubSpot offers. An older customer that is not among the newest hundred
+  costs one call to Stripe, and at most two to HubSpot when it is only found through a shared contact. Finding that Stripe
+  does not know a customer costs that one call too.
 - The test run writes the records that the dry run listed (their ids are in its evidence) and no others, with the same
-  handlers that real events use, reads them back and compares every field. A listed customer can turn out to share the
-  contact of an older one that the dry run could not know of. The test run then stops before it touches that contact, and the
-  checklist goes back to the dry run, which now finds it.
+  handlers that real events use. For each object type it reads the links together, reads back the records by HubSpot id in
+  one batch and compares every field. A missing result or a refused record fails the test run and names the record. After
+  go-live a payment refused for its currency follows the usual retries and raises a `GAVE_UP` incident without holding up
+  other payments.
+- A listed customer can turn out to share the contact of an older one that the dry run could not know of. The test run then
+  stops before it touches that contact, and the checklist goes back to the dry run, which now finds it.
 - The test report shows the details of the dry run that counts, of every run that failed, and of every earlier dry run: once a
   test run has written, only that one knows what the contacts held before.
 - Going live runs the four read-only checks once more. If one fails, the checklist goes back to that gate.
@@ -490,8 +526,13 @@ TLS adds to the bytes:
 | Refresh of Break it | 6 when something happened since the last one, otherwise 0 |
 | A new visitor's customer | 36 |
 | Checks: credentials, permissions, required fields, mapping | 36, 48, 36, 84 |
-| Checks: dry run, test run, sign-off, live | 232, 990, 25, 135 (the first two measured anew on 30 December) |
+| Checks: dry run, test run, sign-off, live | 132, 841, 25, 135 |
 | One payment | 6 for the request and 68 to bring it to HubSpot |
+
+The dry run and test run figures are measured for checks run back to back on the new demo customer, with the
+four existing contacts still outside the simulator's ten-second search window. Each check reads its payment mapping
+once for the preview or comparison. From setup through live this takes 72 HubSpot calls, under the
+budget of 90 in one ten-second window. The test in `tests/golive/checks.test.ts` counts them at the transport.
 
 ## The lasting customer
 
@@ -501,7 +542,7 @@ Without them it is the demo alone. It has been tried against the simulators behi
 | Setting | What it is |
 |---|---|
 | `STRIPE_SECRET_KEY` | The secret key of a Stripe sandbox, `sk_test_` or `rk_test_`. Anything else stops the start, also when the others are missing. A restricted key needs `customer_read`, `payment_intent_read`, `charge_read`, `event_read` and `webhook_write` |
-| `HUBSPOT_TOKEN` | The token of a HubSpot test account, with the scopes of the permissions check and `crm.schemas.contacts.write` and `crm.schemas.deals.write` |
+| `HUBSPOT_TOKEN` | The token of a HubSpot test account with the eight scopes of the permissions check |
 | `PUBLIC_URL` | Where the internet reaches this server. Stripe calls `/webhooks/stripe` there. Not needed on Render, which sets its own `RENDER_EXTERNAL_URL` |
 | `STRIPE_API_URL`, `HUBSPOT_API_URL` | Only for a trial: a simulator behind a web server, called instead of the real one |
 
@@ -581,8 +622,10 @@ demo server has while something is going on (a sweep and a tick every five secon
 settle, every record must match (of a deal every field of the mapping, the fixed values and its contact), and the product
 must have named the right cause, side and provider with no incident of another cause. `--world <seed>` plays one world again. `npm run score:nightly` injects 500 and records the run in `score/history`.
 
-What it does not cover: trouble at Stripe itself, two faults at once on one customer (the pairs and the stories do), values
-cleared in Stripe, and an email changed to one that another contact already has. Several customers side by side are covered by
+Some edits empty a last name, a phone or an address in Stripe; HubSpot may then not have a value that the customer had before.
+
+What it does not cover: trouble at Stripe itself, two faults at once on one customer (the pairs and the stories do), and an
+email changed to one that another contact already has. Several customers side by side are covered by
 `tests/scenarios/two-visitors.test.ts`.
 
 A stopped worker (`worker_crash`) stops during the next job it gets. In the score and the stories that is before any one of
@@ -618,8 +661,8 @@ and no job `ready`, `running` or `dead`, a dead job whose record a later job bro
 named is not judged. A story that failed is printed with its seed and its steps, and the command exits 1; `--story <seed>`
 plays it again step for step. 25 stories run with the normal tests.
 
-What the stories leave out is printed with every result: a value emptied in Stripe, an email changed to one that another
-contact has, changes made in HubSpot.
+What the stories leave out is printed with every result: an email changed to one that another contact has, changes made in
+HubSpot.
 
 ## Fault to cause
 

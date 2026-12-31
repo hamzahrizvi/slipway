@@ -14,12 +14,42 @@ HubSpot's public documentation, read on 26 December 2026.
 | `POST /crm/v3/properties/{type}` | **201** with the property; 409 if the name exists |
 | `POST /crm/v3/objects/{type}/batch/upsert` | 200 `{status: "COMPLETE", results}` each with `new` |
 | `GET /crm/v3/objects/{type}/{id}` | 200 with the object and the `properties` asked for; 404 if missing. With `idProperty` the id is that unique property's value |
-| `POST /crm/v3/objects/{type}/batch/read` | 200 `{status: "COMPLETE", results}` with the `properties` asked for, for 1 to 100 `inputs: [{id}]`; **207** with `numErrors` and `errors` as well when some ids do not exist |
+| `POST /crm/v3/objects/{type}/batch/read` | 200 `{status: "COMPLETE", results}` with the `properties` asked for, for 1 to 100 `inputs: [{id}]`. An optional top-level `idProperty` names the unique field to read by. **207** with `numErrors` and `errors` as well when some ids do not exist. With `propertiesWithHistory: [name]` each record also has the history of those properties, `{name: [{value, timestamp, sourceType}]}`, newest first and `[]` when it never had a value |
 | `PATCH /crm/v3/objects/{type}/{id}` | 200 with the object; 404 if missing |
 | `POST /crm/v3/objects/{type}/search` | 200 `{total, results}`, and `paging.next.after` while there are more |
 | `PUT /crm/v4/objects/deals/{dealId}/associations/default/contacts/{contactId}` | 200 `{}`; 404 if either is missing |
+| `DELETE /crm/v4/objects/deals/{dealId}/associations/contacts/{contactId}` | 204 even if the link was already gone |
 
-Order of checks on every call: token (401), rate limit (429), then the route.
+The token is checked first (401), then the rate limit (429). A valid CRM request without its permissions gets
+403 `MISSING_SCOPES` and changes nothing. Token info needs no CRM permission.
+
+| Operation | Required for each type (`contacts` or `deals`) |
+|---|---|
+| List or create properties | `crm.schemas.{type}.read` or `crm.schemas.{type}.write`, respectively |
+| Get, batch read or search | `crm.objects.{type}.read` |
+| Upsert or patch | `crm.objects.{type}.write` |
+| Add or remove a deal association | Object write permission for both types |
+
+## Values and reads
+
+Upserts and patches return 400 `VALIDATION_ERROR` for the following values. Validation runs before any record in
+the request changes. An empty string or null can clear a field.
+
+- A number that is not a finite decimal number. Signs, fractional parts and exponents are allowed.
+- A date or datetime outside the supported forms of integer milliseconds since the epoch, an ISO calendar date,
+  or an ISO timestamp with a time zone. Impossible dates such as 30 February are refused.
+- An enumeration value absent from the field's `options`. This account uses the `default` pipeline and stages
+  `appointmentscheduled`, `qualifiedtobuy`, `presentationscheduled`, `decisionmakerboughtin`, `contractsent`,
+  `closedwon` and `closedlost`. Its currencies are EUR, USD, GBP, JPY and KWD, the five used by the score.
+
+Single and batch reads are immediate. Search omits a new or changed record for exactly ten seconds from its last
+write. All three return `null` for an explicitly requested field that exists but has never been filled. Unknown
+and archived fields are omitted from the result.
+
+**Still to compare with a real account** are the permissions per route (especially associations), error bodies,
+accepted number and date formats, field options and the exact delay and visibility of old values during indexing.
+Also check nulls, batch reads by email or a custom id, and the answer when none of a batch exists. In particular,
+reading a contact by a nonexistent `idProperty` gives 400 with `PROPERTY_DOESNT_EXIST` here. The real reply is unknown.
 
 ## Choices a client writer should know
 
@@ -40,14 +70,21 @@ Order of checks on every call: token (401), rate limit (429), then the route.
 - **A missing or archived `idProperty` returns the 400 `PROPERTY_DOESNT_EXIST` body** naming it. An existing
   but non-unique one returns a plain 400 `VALIDATION_ERROR`.
 - **Several unknown properties in one write** are all listed in the one 400 message.
-- **A refused write changes nothing**, but a batch is not atomic: with several inputs, the ones before the
-  refused input stay written.
+- **A uniqueness conflict changes nothing on the refused record.** In a batch, earlier inputs can stay written
+  on a 409. Slipway upserts one at a time.
 
 - **A property made through the API has `createdAt`.** Slipway tells by it that a field was removed and made anew. The
   reference lists it for every property but does not require it
   (https://developers.hubspot.com/docs/api-reference/legacy/crm/properties/get-properties); the default ones here have none.
-- **Upsert and PATCH answer with every property the record has.** Slipway remembers from that answer what HubSpot holds. The
-  real API may answer with little more than the properties that were written: look at this with the first real account.
+- **Upsert and PATCH answer with every property the record has.** Slipway remembers from that answer what HubSpot holds, and
+  reads the mapped fields that it leaves out within a minute. The real API may answer with little more than the properties
+  that were written: then nearly every changed record is read again, 100 in a call.
+- **The history of a property** has the shape of the reference
+  (https://developers.hubspot.com/docs/api-reference/latest/crm/objects/objects/batch/get-objects, read on 30 December 2026).
+  Its order is not documented, so Slipway sorts it. Batch calls are limited to 100 records in the guide, which names no smaller
+  number for a read with history: look at that with the first real account.
+- **No two changes share a time.** When the lab's clock stands still, `createdAt`, `updatedAt` and the times in a history are
+  still each a millisecond later than the one before, because in a real account two changes are never made at one moment.
 - **Search returns only the default properties** (email and names for contacts) plus those named in `properties`, as
   HubSpot's documentation says. The docs disagree on whether dates and `hs_object_id` are among the defaults.
 - **Batch upsert keyed on our own property answers 409 with the other contact's id when the email is taken.** Users
@@ -72,6 +109,8 @@ deleted for good. The API reference calls the removal a move "to the recycling b
   and another that the name of a removed property stays taken
   (https://community.hubspot.com/t/deleted-custom-property-internal-name-still-reserved/160300).
 - That restoring gives no webhooks and does not move the time of a record's last change. Here it does neither.
+- That a restored property has its old history, with the old times. It has here. If the real one gave the values the time at which
+  they were restored, Slipway would take them for typed by a person after its last write.
 
 The 90 days are not simulated.
 
@@ -142,15 +181,14 @@ Every write to a contact, a merge included, moves `updatedAt`. The same time can
   so the others move up one and one of them can be missed.
 - Without `sorts` the order is that of creation, as documented.
 - **A deleted or merged-away contact is in no search**, so polling alone never learns of it.
-- The real search is a few moments behind and takes five calls a second. Here it is up to date at once and only the
-  ordinary limit counts.
+- The real search is a few moments behind and takes five calls a second. Here the delay is fixed and only the
+  ordinary rate limit counts.
 - `lastmodifieddate` is not in the list of properties, so writing it is refused as an unknown property. The real API lists
   it as read-only. Deals have `hs_lastmodifieddate` on the real service and nothing here.
 
 ## Left out on purpose
 
-- Scopes are returned by token info but not enforced: no 403.
-- Property values are not checked against the property type; everything is stored as a string.
+- Boolean validation, date-only midnight restrictions, and separate limits for search are left out.
 - Objects carry only the properties written to them (no `hs_object_id`, `createdate`), apart from
   `lastmodifieddate` as above.
 - Search supports `EQ`, and `GTE` on a contact's `lastmodifieddate`. Any other operator or sort is a 400.

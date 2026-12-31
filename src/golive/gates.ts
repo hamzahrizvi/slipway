@@ -11,7 +11,7 @@ import type { Tx } from '../db/pool.ts';
 import { applyMapping, validateMapping } from '../mapping/mapping.ts';
 import { troubleOf } from './connections.ts';
 import { renderDocument } from './documents.ts';
-import { preview, sameValue } from './preview.ts';
+import { preview, readBy, sameValue } from './preview.ts';
 import type { Preview, Sample } from './preview.ts';
 import { HISTORY } from './records.ts';
 import { clientsFor, createHandlers, OUR_PROPERTIES } from '../sync/engine.ts';
@@ -22,7 +22,7 @@ const ORDER: GateId[] = ['credentials', 'permissions', 'required_fields', 'mappi
 const RECHECK: GateId[] = ['credentials', 'permissions', 'required_fields', 'mapping'];
 const SCOPES = [
   'crm.objects.contacts.read', 'crm.objects.contacts.write', 'crm.objects.deals.read', 'crm.objects.deals.write',
-  'crm.schemas.contacts.read', 'crm.schemas.deals.read',
+  'crm.schemas.contacts.read', 'crm.schemas.contacts.write', 'crm.schemas.deals.read', 'crm.schemas.deals.write',
 ];
 const SAMPLE = 20;
 const SAMPLE_PAYMENTS = 10;
@@ -123,7 +123,7 @@ export function createGoLive(deps: EngineDeps): GoLive {
       await readable('charges', () => c.stripe.getCharge('ch_slipway_permission_check'));
       return missing.length
         ? { passed: false, text: `${n(missing.length, 'permission')} missing. Grant what is listed, then run this check again.`, details: missing }
-        : { passed: true, text: 'HubSpot lets us read and write contacts and deals and read their fields. Stripe lets us read customers, payments, charges and events.' };
+        : { passed: true, text: 'HubSpot lets us read and write contacts, deals and their fields. Stripe lets us read customers, payments, charges and events.' };
     },
 
     async required_fields(c) {
@@ -182,20 +182,12 @@ export function createGoLive(deps: EngineDeps): GoLive {
       const types: Record<HubSpotObjectType, Map<string, HubSpotProperty['type']>> = { contacts: new Map(), deals: new Map() };
       for (const t of ['contacts', 'deals'] as const) for (const p of await c.hubspot.listProperties(t)) types[t].set(p.name, p.type);
 
-      /** Writes one record with the handler that real events use, reads it back and compares every field. */
-      const tryOne = async (id: string, stripeType: string, type: HubSpotObjectType, write: () => Promise<unknown>, wanted: () => Promise<Record<string, string>>) => {
+      const written: Record<HubSpotObjectType, Map<string, Record<string, string>>> = { contacts: new Map(), deals: new Map() };
+      /** Write through the event handler and keep the expected fields for a separate read. */
+      const tryOne = async (id: string, type: HubSpotObjectType, sync: () => Promise<Record<string, string> | null>) => {
         try {
-          await write();
-          const link = await handlers.linkOf(tenantId, stripeType, id);
-          const want = await wanted();
-          // A customer sharing a contact wrote nothing to it. The email is what they have in common.
-          if (link?.shared) for (const name of Object.keys(want)) if (name !== 'email') delete want[name];
-          const got = link ? await c.hubspot.get(type, link.id, Object.keys(want)) : undefined;
-          for (const [name, value] of Object.entries(want)) {
-            if (!sameValue(value, got?.properties[name], types[type].get(name), name)) {
-              problems.push(`${id}: ${name} should be "${value}" and is "${got?.properties[name] ?? ''}"`);
-            }
-          }
+          const want = await sync();
+          if (want) written[type].set(id, want);
         } catch (e) {
           // A refusal is about this record, so the others are still worth trying. Anything else is about the provider.
           if (!(e instanceof ProviderError) || !['validation', 'conflict', 'not_found'].includes(e.errorClass)) throw e;
@@ -204,19 +196,17 @@ export function createGoLive(deps: EngineDeps): GoLive {
       };
       const doc = await handlers.activeDoc(tenantId, 'customer_to_contact');
       let notListed: string | undefined;
-      /** The contact it shares can wait for the job of the customer that owns it, and before go-live no job runs. So that one is synced here too. */
-      const syncCustomer = async (id: string) => {
-        const at = await handlers.syncCustomer(c, tenantId, id);
-        if (!at?.behind) return;
-        if (customers.includes(at.behind)) await handlers.syncCustomer(c, tenantId, at.behind);
-        else notListed = at.behind;
-      };
       for (const id of customers) {
         const x = await c.stripe.getCustomer(id);
-        // One that was deleted in Stripe has its contact marked, if it has one.
-        const wanted = async (): Promise<Record<string, string>> =>
-          !x.deleted ? applyMapping(doc, x) : (await handlers.linkOf(tenantId, 'customer', id)) ? { stripe_customer_deleted: 'true' } : {};
-        await tryOne(id, 'customer', 'contacts', () => syncCustomer(id), wanted);
+        await tryOne(id, 'contacts', async () => {
+          const at = await handlers.syncCustomer(c, tenantId, id);
+          // A shared contact can be waiting for its owner's job, and no job runs before go-live.
+          if (at?.behind && customers.includes(at.behind)) await handlers.syncCustomer(c, tenantId, at.behind);
+          else notListed = at?.behind;
+          if (!x.deleted) return applyMapping(doc, x);
+          // One that was deleted in Stripe has its contact marked, if it has one.
+          return at && { stripe_customer_deleted: 'true' };
+        });
         if (notListed) {
           // Nobody has seen what would change in that one, so it is not touched. The next dry run finds it by our link.
           return {
@@ -225,9 +215,37 @@ export function createGoLive(deps: EngineDeps): GoLive {
           };
         }
       }
+      const payment = payments.length ? await handlers.activeDoc(tenantId, 'payment_to_deal') : undefined;
       for (const id of payments) {
         const x = await c.stripe.getPaymentIntent(id);
-        await tryOne(id, 'payment_intent', 'deals', () => handlers.syncPayment(c, tenantId, id), () => handlers.dealProps(c, tenantId, x));
+        await tryOne(id, 'deals', async () => {
+          await handlers.syncPayment(c, tenantId, id);
+          return handlers.dealProps(c, tenantId, x, payment);
+        });
+      }
+      for (const type of ['contacts', 'deals'] as const) {
+        const expected = written[type];
+        if (!expected.size) continue;
+        const links = await withTenant(sql, tenantId, (tx) => tx<{ stripe_id: string; hubspot_id: string; shared: boolean }[]>`
+          select stripe_id, hubspot_id, shared from links
+          where stripe_type = ${type === 'contacts' ? 'customer' : 'payment_intent'} and stripe_id = any(${[...expected.keys()]}::text[])`);
+        const fields = [...new Set([...expected.values()].flatMap((want) => Object.keys(want)))];
+        const records = await readBy(c.hubspot, type, links.map((l) => l.hubspot_id), fields);
+        for (const [id, want] of expected) {
+          const link = links.find((l) => l.stripe_id === id);
+          const got = link && records.get(link.hubspot_id);
+          if (!got) {
+            problems.push(`${id}: HubSpot did not return the record.`);
+            continue;
+          }
+          for (const [name, value] of Object.entries(want)) {
+            // A customer sharing a contact wrote nothing to it. The email is what they have in common.
+            if (link.shared && name !== 'email') continue;
+            if (!sameValue(value, got.properties[name], types[type].get(name), name)) {
+              problems.push(`${id}: ${name} should be "${value}" and is "${got.properties[name] ?? ''}"`);
+            }
+          }
+        }
       }
       const synced = `${n(customers.length, 'customer')} and ${n(payments.length, 'payment')}`;
       return problems.length

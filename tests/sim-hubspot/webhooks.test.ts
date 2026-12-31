@@ -223,6 +223,7 @@ describe('contacts changed since a moment', () => {
     await patch(a, { city: 'Leeds' });
     nowMs = start + 3_000;
     sim.admin.updateContact(b, { city: 'York' });
+    nowMs += 10_000;
 
     expect(ids(await since(start))).toEqual([c, a, b]);
     expect(ids(await since(start + 2_000))).toEqual([a, b]); // the moment itself is included
@@ -247,6 +248,7 @@ describe('contacts changed since a moment', () => {
       nowMs += 1_000;
       await patch(id, { city: 'Leeds' });
     }
+    nowMs += 10_000;
     const first = await since(start);
     expect(first.json.total).toBe(25);
     expect(first.json.results).toHaveLength(10);

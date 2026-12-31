@@ -57,7 +57,8 @@ function mapping(docs: MappingDoc[]): string {
   });
   return `${flows.join('')}<h2>Rules</h2>${list([
     'Stripe is the source. A mapped field changed by hand in HubSpot is overwritten when the record next changes in Stripe.',
-    'A field that is empty in Stripe is left as it is in HubSpot, also when it was emptied later.',
+    'A field that is emptied in Stripe is emptied in HubSpot too. One that Stripe never had leaves what is in HubSpot as it is.',
+    'The same goes for the last name: while the name in Stripe is one word and Slipway has seen no last name there, the last name in HubSpot stays.',
     'A customer whose email is already on a contact takes that contact over instead of creating a second one.',
     'Two Stripe customers with one email share one contact, because HubSpot allows one contact per email. The details of the first stand, and the payments of both are attached.',
     'A customer deleted in Stripe keeps its contact, with stripe_customer_deleted set to "true".',

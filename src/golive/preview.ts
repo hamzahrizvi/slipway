@@ -1,6 +1,6 @@
 // The dry run: what the test run will write to HubSpot, record by record, worked out without writing anything. It plays
 // the steps of the sync (place() in src/sync/engine.ts) on what HubSpot holds now, in the order in which the test run takes them.
-import type { HubSpotClient, HubSpotObject, HubSpotProperty, MappingDoc, StripeClient, StripeCustomer, StripePaymentIntent, TenantId } from '../core/types.ts';
+import type { HubSpotClient, HubSpotObject, HubSpotObjectType, HubSpotProperty, MappingDoc, StripeClient, StripeCustomer, StripePaymentIntent, TenantId } from '../core/types.ts';
 import { withTenant } from '../db/pool.ts';
 import type { Sql } from '../db/pool.ts';
 import { applyMapping } from '../mapping/mapping.ts';
@@ -192,4 +192,10 @@ export async function preview(
     records: { customers: inOrder().map((x) => x.id), payments: s.payments.map((p) => p.id) },
     leftOut: s.more || s.page.some((x) => !listed.has(x.id)),
   };
+}
+
+/** A sample fits in one batch per lookup. Shared contacts need only one read. */
+export async function readBy(hub: HubSpotClient, type: HubSpotObjectType, ids: string[], fields: string[], by?: string) {
+  const rows = ids.length ? await hub.getMany(type, [...new Set(ids)], fields, by) : [];
+  return new Map(rows.map((o) => [by ? o.properties[by] : o.id, o]));
 }

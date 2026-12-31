@@ -20,6 +20,7 @@ export const DEFAULT_RETRY_SCHEDULE_MS = [1_000, 5_000, 30_000, 120_000];
 
 /** Stripe keeps an idempotency key for at least this long. */
 const KEY_LIFE_MS = 24 * 3_600_000;
+const CUSTOMER_LIMITS = { name: 256, email: 512, phone: 20 };
 const NO_ADDRESS: StripeAddress = { line1: null, line2: null, city: null, state: null, postal_code: null, country: null };
 
 interface Endpoint {
@@ -259,8 +260,11 @@ export function createStripeSim(opts: { clock: Clock; seed: number; retrySchedul
     const patch: CustomerInput = {};
     for (const [key, value] of form) {
       const part = /^address\[(\w+)\]$/.exec(key)?.[1];
-      if (key === 'name' || key === 'email' || key === 'phone') patch[key] = value || null;
-      else if (part && part in NO_ADDRESS) patch.address = { ...NO_ADDRESS, ...customer.address, ...patch.address, [part]: value || null };
+      if (key === 'name' || key === 'email' || key === 'phone') {
+        const max = CUSTOMER_LIMITS[key];
+        if ([...value].length > max) return error(400, `${key} must be at most ${max} characters.`, 'parameter_invalid_string_length');
+        patch[key] = value || null;
+      } else if (part && part in NO_ADDRESS) patch.address = { ...NO_ADDRESS, ...customer.address, ...patch.address, [part]: value || null };
       else return error(400, `Received unknown parameter: ${key}`, 'parameter_unknown');
     }
     return json(200, admin.updateCustomer(customer.id, patch));

@@ -51,6 +51,17 @@ it('a product that never sweeps loses records, and the score says so', async () 
   expect(r.byFault.dropped_webhook!.correct).toBe(0);
 }, 120_000);
 
+it('a product that leaves a value in HubSpot that Stripe lost fails the score, and it says which fields', async () => {
+  const r = await run(10, 2026, sabotage((w) => {
+    const real = w.hubspot.handle;
+    w.hubspot.handle = (req, o) => real({ ...req, body: req.body?.replace(/"(phone|lastname|city|country)":"",?/g, '').replace(',}', '}') }, o);
+  }));
+  expect(r.status).toBe('failed');
+  expect(r.recordsMismatched).toBeGreaterThan(0);
+  const fields = new Set(r.failures.flatMap((e) => e.mismatched).map((m) => m.split('.')[1]));
+  expect([...fields].toSorted()).toEqual(['city', 'country', 'lastname', 'phone']);
+}, 120_000);
+
 it('a record nobody asked for is counted once, and an error stops the world', async () => {
   const extra = await run(5, 6, sabotage((w) => { w.hubspot.admin.createContact({ stripe_customer_id: 'cus_nobody' }); }));
   expect(extra).toMatchObject({ status: 'failed', recordsDuplicated: 1, faultsInjected: 5 });

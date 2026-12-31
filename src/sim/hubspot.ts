@@ -12,6 +12,7 @@ import type {
 } from '../core/types.ts';
 
 const WINDOW_MS = 10_000;
+const SEARCH_LAG_MS = 10_000;
 const DEFAULT_LIMIT = 100;
 const MINUTE_MS = 60_000;
 /** Wait before each retry of a webhook delivery. HubSpot documents ten within 24 hours, not when; the times are ours. */
@@ -51,6 +52,31 @@ function prop(
   return { name, label, type, fieldType, groupName, hasUniqueValue };
 }
 
+function choice(name: string, label: string, options: string[]): HubSpotProperty {
+  return {
+    ...prop('dealinformation', name, label, 'enumeration', name === 'dealstage' ? 'radio' : 'select'),
+    options: options.map((value) => ({ value, label: value })),
+  };
+}
+
+function validDate(value: string): boolean {
+  if (/^-?\d+$/.test(value)) return Number.isFinite(new Date(Number(value)).getTime());
+  if (!/^\d{4}-\d\d-\d\d(?:T\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:Z|[+-]\d\d:\d\d))?$/.test(value)) return false;
+  // Date.parse normalizes February 30 to March. Check the calendar day separately from the time zone.
+  const day = value.slice(0, 10);
+  return Number.isFinite(Date.parse(value)) && new Date(day).toISOString().startsWith(day);
+}
+
+function accepts(p: HubSpotProperty, value: string): boolean {
+  switch (p.type) {
+    case 'number': return /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/.test(value) && Number.isFinite(Number(value));
+    case 'date':
+    case 'datetime': return validDate(value);
+    case 'enumeration': return p.options?.some((o) => o.value === value) ?? false;
+    default: return true;
+  }
+}
+
 /** changeSource: who made a change. All an app learns about it is that some app's API call did it, not whose. */
 type Source = 'INTEGRATION' | 'CRM_UI';
 
@@ -87,10 +113,11 @@ export function createHubSpotSim(opts: { clock: Clock; seed: number }): HubSpotS
     deals: [
       prop('dealinformation', 'dealname', 'Deal Name'),
       prop('dealinformation', 'amount', 'Amount', 'number', 'number'),
-      prop('dealinformation', 'dealstage', 'Deal Stage', 'enumeration', 'radio'),
-      prop('dealinformation', 'pipeline', 'Pipeline', 'enumeration', 'select'),
+      choice('dealstage', 'Deal Stage', ['appointmentscheduled', 'qualifiedtobuy', 'presentationscheduled',
+        'decisionmakerboughtin', 'contractsent', 'closedwon', 'closedlost']),
+      choice('pipeline', 'Pipeline', ['default']),
       prop('dealinformation', 'closedate', 'Close Date', 'datetime', 'date'),
-      prop('dealinformation', 'deal_currency_code', 'Currency', 'enumeration', 'select'),
+      choice('deal_currency_code', 'Currency', ['EUR', 'USD', 'GBP', 'JPY', 'KWD']),
     ],
   };
   const objects: Record<HubSpotObjectType, Map<string, HubSpotObject>> = { contacts: new Map(), deals: new Map() };
@@ -98,7 +125,10 @@ export function createHubSpotSim(opts: { clock: Clock; seed: number }): HubSpotS
   const archived: Record<HubSpotObjectType, Map<string, { property: HubSpotProperty; values: Map<string, string | null> }>> = {
     contacts: new Map(), deals: new Map(),
   };
+  /** What each record has had in a property, newest first. By the property itself: one made anew has a history of its own. */
+  const histories = new WeakMap<HubSpotProperty, Map<string, { value: string; timestamp: string; sourceType: Source }[]>>();
   const associations: { dealId: string; contactId: string }[] = [];
+  let lastChange = 0;
   let nextId = 101;
   let limit = DEFAULT_LIMIT;
   let serial = 0;
@@ -111,6 +141,11 @@ export function createHubSpotSim(opts: { clock: Clock; seed: number }): HubSpotS
   let eventSeq = 0;
   /** What the listener is subscribed to; the place in the list is the subscription's id. */
   const subscriptions: string[] = [];
+
+  /** The time of a change. No two have the same one, as in a real account, also when the lab's clock stands still. */
+  const changedAt = () => new Date((lastChange = Math.max(clock.now().getTime(), lastChange + 1))).toISOString();
+  /** When each record last changed by the lab's own clock, which the search is a fixed time behind. */
+  const storedAt = new WeakMap<HubSpotObject, number>();
 
   const json = (status: number, body: unknown, headers: Record<string, string> = {}): HttpResponse => ({
     status,
@@ -137,10 +172,18 @@ export function createHubSpotSim(opts: { clock: Clock; seed: number }): HubSpotS
     return invalid(`Property values were not valid: ${JSON.stringify(list)}`);
   }
 
-  /** Why this write must be refused, or null. Nothing is changed here, so a refused write leaves no trace. */
-  function refusal(type: HubSpotObjectType, self: HubSpotObject | null, vals: Record<string, string | null>) {
+  function invalidValues(type: HubSpotObjectType, vals: Record<string, string | null>) {
     const unknown = unknownProperty(type, Object.keys(vals));
     if (unknown) return unknown;
+    for (const p of props[type]) {
+      const v = vals[p.name];
+      if (!v) continue; // clearing a value
+      if (!accepts(p, v)) return invalid(`Invalid value for ${p.type} property "${p.name}"`);
+    }
+    return null;
+  }
+
+  function conflict(type: HubSpotObjectType, self: HubSpotObject | null, vals: Record<string, string | null>) {
     for (const p of props[type]) {
       const v = vals[p.name];
       if (!p.hasUniqueValue || !v) continue;
@@ -154,9 +197,19 @@ export function createHubSpotSim(opts: { clock: Clock; seed: number }): HubSpotS
     return null;
   }
 
-  function only(type: HubSpotObjectType, o: HubSpotObject, names: string[]) {
+  function only(type: HubSpotObjectType, o: HubSpotObject, names: string[], defaults: string[] = []) {
     const all = type === 'contacts' ? { ...o.properties, [CHANGED]: o.updatedAt } : o.properties;
-    return Object.fromEntries(names.filter((name) => name in all).map((name) => [name, all[name]]));
+    const asked = names.filter((name) => Object.hasOwn(all, name) || props[type].some((p) => p.name === name));
+    return Object.fromEntries([...defaults.filter((name) => Object.hasOwn(all, name)), ...asked].map((name) => [name, all[name] ?? null]));
+  }
+
+  /** Single and batch reads use the current record, even while search is behind. */
+  function lookup(type: HubSpotObjectType, by: string | null | undefined) {
+    if (!by) return (id: string) => objects[type].get(id);
+    const unknown = unknownProperty(type, [by]);
+    if (unknown) return unknown;
+    if (!props[type].some((p) => p.name === by && p.hasUniqueValue)) return invalid(`Property "${by}" cannot be used as idProperty`);
+    return (id: string) => [...objects[type].values()].find((o) => o.properties[by] === id);
   }
 
   function emit(
@@ -182,12 +235,19 @@ export function createHubSpotSim(opts: { clock: Clock; seed: number }): HubSpotS
   }
 
   function save(type: HubSpotObjectType, self: HubSpotObject | null, vals: Record<string, string | null>, source: Source) {
-    const now = clock.now().toISOString();
+    const now = changedAt();
     const o = self ?? { id: String(nextId++), properties: {}, createdAt: now, updatedAt: now, archived: false };
     const changed = Object.entries(vals).filter(([name, v]) => (v ?? '') !== (o.properties[name] ?? ''));
     Object.assign(o.properties, vals);
     o.updatedAt = now;
+    storedAt.set(o, clock.now().getTime());
     objects[type].set(o.id, o);
+    for (const [name, v] of changed) {
+      const p = props[type].find((x) => x.name === name)!;
+      if (!histories.has(p)) histories.set(p, new Map());
+      const history = histories.get(p)!;
+      history.set(o.id, [{ value: v ?? '', timestamp: now, sourceType: source }, ...(history.get(o.id) ?? [])]);
+    }
     if (type === 'contacts') {
       if (!self) emit('creation', o.id, source);
       for (const [name, v] of changed) emit('propertyChange', o.id, source, { propertyName: name, propertyValue: v ?? '' });
@@ -221,6 +281,16 @@ export function createHubSpotSim(opts: { clock: Clock; seed: number }): HubSpotS
       return json(200, { userId: 1, hubId, appId: 1, scopes: token.scopes });
     }
 
+    const crm = /^(\w+) \/crm\/v[34]\/(properties|objects)\/(contacts|deals)(\/.*)?$/.exec(key);
+    if (crm) {
+      const [, method, resource, type, path] = crm;
+      const read = method === 'GET' || (method === 'POST' && (path === '/search' || path === '/batch/read'));
+      const scopes = [`crm.${resource === 'properties' ? 'schemas' : 'objects'}.${type}.${read ? 'read' : 'write'}`];
+      if (path?.includes('/associations/')) scopes.push('crm.objects.contacts.write');
+      const missing = scopes.filter((s) => !token.scopes.includes(s));
+      if (missing.length) return error(403, 'MISSING_SCOPES', `Missing scopes: ${missing.join(', ')}`);
+    }
+
     if ((m = /^(GET|POST) \/crm\/v3\/properties\/(contacts|deals)$/.exec(key))) {
       const list = props[m[2] as HubSpotObjectType];
       if (m[1] === 'GET') return json(200, { results: list });
@@ -235,7 +305,8 @@ export function createHubSpotSim(opts: { clock: Clock; seed: number }): HubSpotS
         fieldType: String(body.fieldType ?? 'text'),
         groupName: String(body.groupName ?? ''),
         hasUniqueValue: body.hasUniqueValue === true,
-        createdAt: clock.now().toISOString(),
+        ...(body.type === 'enumeration' ? { options: arr(body.options).filter((o) => typeof o?.value === 'string') } : {}),
+        createdAt: changedAt(),
       };
       list.push(created);
       archived[m[2] as HubSpotObjectType].delete(created.name); // a new property: the old one's values are not its own
@@ -246,9 +317,7 @@ export function createHubSpotSim(opts: { clock: Clock; seed: number }): HubSpotS
       const type = m[1] as HubSpotObjectType;
       const inputs = arr(body?.inputs);
       if (!inputs.length) return invalid('inputs must be a non-empty array');
-      const results: (HubSpotObject & { new: boolean })[] = [];
-      // ponytail: not atomic across inputs. A refused input returns its error and earlier inputs in the
-      // same call stay written. The product sends one input per call; make it all-or-nothing if that changes.
+      const checked: { idProperty: string; vals: Record<string, string | null> }[] = [];
       for (const input of inputs) {
         const idProperty: unknown = input?.idProperty;
         const id: unknown = input?.id;
@@ -260,8 +329,15 @@ export function createHubSpotSim(opts: { clock: Clock; seed: number }): HubSpotS
           return invalid(`Property "${idProperty}" cannot be used as idProperty: its values are not unique`);
         }
         const vals = lowerEmail(type, { ...values(input.properties), [idProperty]: id });
+        const refused = invalidValues(type, vals);
+        if (refused) return refused;
+        checked.push({ idProperty, vals });
+      }
+      // ponytail: uniqueness conflicts can still leave earlier inputs written. The product upserts one at a time.
+      const results: (HubSpotObject & { new: boolean })[] = [];
+      for (const { idProperty, vals } of checked) {
         const existing = [...objects[type].values()].find((o) => o.properties[idProperty] === vals[idProperty]) ?? null;
-        const refused = refusal(type, existing, vals); // also covers an idProperty that no longer exists
+        const refused = conflict(type, existing, vals);
         if (refused) return refused;
         results.push({ ...structuredClone(save(type, existing, vals, 'INTEGRATION')), new: !existing });
       }
@@ -291,12 +367,12 @@ export function createHubSpotSim(opts: { clock: Clock; seed: number }): HubSpotS
       }
       const matches = (o: HubSpotObject, f: Json) =>
         byTime(f) ? Date.parse(o.updatedAt) >= Number(f.value) : o.properties[f.propertyName] === String(f.value);
-      const found = [...objects[type].values()].filter(
-        (o) => !groups.length || groups.some((fs) => fs.every((f) => matches(o, f))),
-      );
+      const visibleThrough = clock.now().getTime() - SEARCH_LAG_MS;
+      const found = [...objects[type].values()].filter((o) =>
+        (!groups.length || groups.some((fs) => fs.every((f) => matches(o, f)))) && storedAt.get(o)! <= visibleThrough);
       if (sorts.length) found.sort((a, b) => Date.parse(a.updatedAt) - Date.parse(b.updatedAt));
-      const names = [...SEARCH_DEFAULTS[type], ...arr(body?.properties).map(String)];
-      const results = found.slice(after, after + size).map((o) => ({ ...o, properties: only(type, o, names) }));
+      const names = arr(body?.properties).map(String);
+      const results = found.slice(after, after + size).map((o) => ({ ...o, properties: only(type, o, names, SEARCH_DEFAULTS[type]) }));
       const paging = after + size < found.length ? { paging: { next: { after: String(after + size) } } } : {};
       return json(200, { total: found.length, results, ...paging });
     }
@@ -305,9 +381,18 @@ export function createHubSpotSim(opts: { clock: Clock; seed: number }): HubSpotS
       const type = m[1] as HubSpotObjectType;
       const ids = arr(body?.inputs).map((input) => String(input?.id));
       if (!ids.length || ids.length > READ_CAP) return invalid(`inputs must hold from 1 to ${READ_CAP} records`);
-      const missing = ids.filter((id) => !objects[type].has(id));
-      const results = ids.flatMap((id) => objects[type].get(id) ?? [])
-        .map((o) => ({ ...o, properties: only(type, o, arr(body?.properties).map(String)) }));
+      const find = lookup(type, body?.idProperty);
+      if (typeof find !== 'function') return find;
+      const missing: string[] = [];
+      const results: HubSpotObject[] = [];
+      const past = props[type].filter((p) => arr(body?.propertiesWithHistory).includes(p.name));
+      const history = (o: HubSpotObject) => Object.fromEntries(past.map((p) => [p.name, histories.get(p)?.get(o.id) ?? []]));
+      const names = arr(body?.properties).map(String);
+      for (const id of ids) {
+        const o = find(id);
+        if (o) results.push({ ...o, properties: only(type, o, names), ...(past.length ? { propertiesWithHistory: history(o) } : {}) });
+        else missing.push(id);
+      }
       if (!missing.length) return json(200, { status: 'COMPLETE', results });
       const notFound = { status: 'error', category: 'OBJECT_NOT_FOUND', message: 'Could not get some objects', context: { ids: missing } };
       return json(207, { status: 'COMPLETE', results, numErrors: 1, errors: [notFound] });
@@ -315,12 +400,9 @@ export function createHubSpotSim(opts: { clock: Clock; seed: number }): HubSpotS
 
     if ((m = /^GET \/crm\/v3\/objects\/(contacts|deals)\/([^/]+)$/.exec(key))) {
       const type = m[1] as HubSpotObjectType;
-      const by = query.get('idProperty');
-      const unknown = by && unknownProperty(type, [by]);
-      if (unknown) return unknown;
-      if (by && !props[type].some((p) => p.name === by && p.hasUniqueValue)) return invalid(`Property "${by}" cannot be used as idProperty`);
-      const id = decodeURIComponent(m[2]!);
-      const o = by ? [...objects[type].values()].find((x) => x.properties[by] === id) : objects[type].get(id);
+      const find = lookup(type, query.get('idProperty'));
+      if (typeof find !== 'function') return find;
+      const o = find(decodeURIComponent(m[2]!));
       if (!o) return error(404, 'OBJECT_NOT_FOUND', `Object not found. objectId: ${m[2]}`);
       // Only the properties asked for come back, as in the real service.
       return json(200, { ...o, properties: only(type, o, (query.get('properties') ?? '').split(',')) });
@@ -331,7 +413,7 @@ export function createHubSpotSim(opts: { clock: Clock; seed: number }): HubSpotS
       const o = objects[type].get(m[2]!);
       if (!o) return error(404, 'OBJECT_NOT_FOUND', `Object not found. objectId: ${m[2]}`);
       const vals = lowerEmail(type, values(body?.properties));
-      return refusal(type, o, vals) ?? json(200, save(type, o, vals, 'INTEGRATION'));
+      return invalidValues(type, vals) ?? conflict(type, o, vals) ?? json(200, save(type, o, vals, 'INTEGRATION'));
     }
 
     if ((m = /^PUT \/crm\/v4\/objects\/deals\/([^/]+)\/associations\/default\/contacts\/([^/]+)$/.exec(key))) {
@@ -404,7 +486,7 @@ export function createHubSpotSim(opts: { clock: Clock; seed: number }): HubSpotS
   }
   function saveByHand(self: HubSpotObject | null, properties: Record<string, string>): HubSpotObject {
     const vals = lowerEmail('contacts', properties);
-    const refused = refusal('contacts', self, vals);
+    const refused = invalidValues('contacts', vals) ?? conflict('contacts', self, vals);
     if (refused) throw new Error(JSON.parse(refused.body).message);
     return structuredClone(save('contacts', self, vals, 'CRM_UI'));
   }
@@ -471,7 +553,8 @@ export function createHubSpotSim(opts: { clock: Clock; seed: number }): HubSpotS
         liveContact(drop);
         objects.contacts.delete(drop);
         for (const a of associations) if (a.contactId === drop) a.contactId = keep;
-        kept.updatedAt = clock.now().toISOString();
+        kept.updatedAt = changedAt();
+        storedAt.set(kept, clock.now().getTime());
         emit('merge', keep, 'CRM_UI', { primaryObjectId: Number(keep), mergedObjectIds: [Number(drop)], numberOfPropertiesMoved: 0 });
       },
       registerWebhook(url) {

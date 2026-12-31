@@ -21,7 +21,7 @@ const start = async (seed: number) => {
   return { w, clock, work, s: w.stripe.admin, h: w.hubspot.admin };
 };
 const incidents = async () => [...await db.admin<{ cause: string; state: string; summary: string; fix: string; affected: string[] }[]>`
-  select cause, state, summary, fix, affected from incidents order by detected_at`];
+  select cause, state, summary, fix, array(select unnest(affected) order by 1) as affected from incidents order by detected_at`];
 /** Each write to HubSpot is refused like this. */
 const refuseWrites = (w: World, answer: HttpResponse) => {
   const real = w.hubspot.handle;
@@ -80,6 +80,33 @@ it('a second field that goes missing while the incident is open is added to it, 
   expect(second).toMatchObject({ state: 'open' });
   expect(second!.summary).toContain('the contact field "city"');
   expect(second!.summary).not.toMatch(/phone|dealname/);
+}, 60_000);
+
+it.each([['deals', 'closedate', 'the deal field'], ['contacts', 'phone', 'the contact field']] as const)('of two removed fields one comes back (%s.%s): within a minute the incident names only the other', async (type, back, words) => {
+  const { w, clock, work, s, h } = await start(78);
+  h.archiveProperty('deals', 'dealname');
+  h.archiveProperty(type, back);
+  s.createSucceededPayment({ customer: null, amount: 4_900, currency: 'eur', description: 'Order 1' });
+  s.createCustomer(PAT);
+  await work();
+  const [both] = await incidents();
+  for (const text of [both!.summary, both!.fix]) for (const name of [`${words} "${back}"`, 'the deal field "dealname"']) expect(text).toContain(name);
+
+  h.restoreProperty(type, back);
+  const live = async (ms: number) => { for (let t = 0; t < ms; t += 5_000) { clock.advance(5_000); await work(); } };
+  await live(55_000);
+  const one = [{
+    cause: 'SCHEMA_DRIFT', state: 'open', affected: both!.affected, summary: 'HubSpot refused calls because the deal field "dealname" no longer exists there.',
+    fix: expect.stringMatching(/^Restore the deal field "dealname" in HubSpot's settings and do not make it anew/),
+  }];
+  expect(await incidents()).toEqual(one);
+  await live(120_000); // the calls that are refused meanwhile name only that one too
+  expect(await incidents()).toEqual(one);
+
+  h.restoreProperty('deals', 'dealname');
+  await w.settle();
+  expect(await incidents()).toEqual([{ ...one[0], state: 'resolved' }]);
+  expect(checkWorld(w)).toEqual({ lost: [], duplicated: [], mismatched: [] });
 }, 60_000);
 
 it('an answer that names no field opens the incident too, which says so until a later answer names it', async () => {
