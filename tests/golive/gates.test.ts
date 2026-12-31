@@ -107,16 +107,58 @@ it('test run: names each record HubSpot refuses and still tries the others', asy
   expect(w.hubspot.admin.snapshot().contacts.filter((c) => c.properties.stripe_customer_id)).toHaveLength(9);
 });
 
+it('an unsupported currency fails the test run with the payment id, and other payments are written', async () => {
+  const bad = w.stripe.admin.createSucceededPayment({ customer: null, amount: 700, currency: 'cad' });
+  const good = w.stripe.admin.createSucceededPayment({ customer: null, amount: 800, currency: 'usd' });
+  expect(await upTo('test_run')).toMatchObject({ status: 'failed', details: [expect.stringContaining(bad.id)] });
+  const ids = w.hubspot.admin.snapshot().deals.map((d) => d.properties.stripe_payment_intent_id);
+  expect(ids).not.toContain(bad.id);
+  expect(ids).toContain(good.id);
+});
+
+it('after go-live an unsupported currency raises one incident for that payment alone', async () => {
+  await upTo('test_run');
+  await check('sign_off', 'Demo operator');
+  expect(gate(await check('live'), 'live').status).toBe('passed');
+  const bad = w.stripe.admin.createSucceededPayment({ customer: null, amount: 700, currency: 'cad' });
+  const good = w.stripe.admin.createSucceededPayment({ customer: null, amount: 800, currency: 'usd' });
+  await w.settle();
+  expect(await db.admin`select cause, affected, summary from incidents`).toMatchObject([
+    { cause: 'GAVE_UP', affected: [bad.id], summary: expect.stringContaining(bad.id) },
+  ]);
+  const ids = w.hubspot.admin.snapshot().deals.map((d) => d.properties.stripe_payment_intent_id);
+  expect(ids).not.toContain(bad.id);
+  expect(ids).toContain(good.id);
+});
+
 it('test run: a value that HubSpot stored differently is caught by reading it back', async () => {
   await upTo('dry_run');
   const real = w.hubspot.handle;
   w.hubspot.handle = async (req, o) => {
     const res = await real(req, o);
-    return req.method === 'GET' ? { ...res, body: res.body.replace('"city":"Bergen"', '"city":"Berg"') } : res;
+    return req.url.endsWith('/batch/read') ? { ...res, body: res.body.replace('"city":"Bergen"', '"city":"Berg"') } : res;
   };
   const g = gate(await check('test_run'), 'test_run');
   expect(g.status).toBe('failed');
   expect(g.details).toEqual([expect.stringContaining('city should be "Bergen" and is "Berg"')]);
+});
+
+it('test run: a partial batch read names the missing payment even when results arrive in reverse order', async () => {
+  await upTo('dry_run');
+  const real = w.hubspot.handle;
+  let missing: string | undefined;
+  w.hubspot.handle = async (req, o) => {
+    const res = await real(req, o);
+    if (!req.url.endsWith('/deals/batch/read')) return res;
+    const body = JSON.parse(res.body);
+    expect(body.results).toHaveLength(8);
+    missing = body.results.pop().properties.stripe_payment_intent_id;
+    body.results.reverse();
+    return { ...res, status: 207, body: JSON.stringify(body) };
+  };
+  const result = gate(await check('test_run'), 'test_run');
+  expect(missing).toBeTruthy();
+  expect(result).toMatchObject({ status: 'failed', details: [`${missing}: HubSpot did not return the record.`] });
 });
 
 it('test run: a new customer with the email that an older one, no longer in the sample, just changed to', async () => {
