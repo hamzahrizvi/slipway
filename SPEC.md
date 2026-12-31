@@ -52,16 +52,16 @@ every start gives `slipway_app` that password and leaves `slipway_lab` without o
 
 | Table | Purpose | Key points |
 |---|---|---|
-| `tenants` | One per customer | `id`, `name`, `created_at`, `expires_at` (set on sandbox tenants only, in the insert that makes one), `live_at` (null until go-live passes) |
+| `tenants` | One per customer | `id`, `name`, `created_at`, `expires_at` (set on sandbox tenants only, in the insert that makes one), `live_at` (null until go-live passes); `two_way` (off for everybody), `field_settings` and `clash_rule` (see The two-way job) |
 | `connections` | One per tenant and provider | `status` (`active`, `paused_auth`, `paused_outage`, `disconnected`), `not_before` (rate-limit pause), encrypted secrets, `webhook_secret_at` (when the signing secret on file was entered), `webhook_since` (the lasting customer's only: when its first one came on file), `api_base_url` |
 | `mappings` | Versioned `MappingDoc` per tenant and flow | unique `(tenant_id, flow, version)`, `active` flag, `flow_paused` |
 | `inbox_events` | Every webhook received, and the events the sweep and the test run found in Stripe's log | unique `(tenant_id, provider, event_id)`; `disposition` (`accepted`, `duplicate`, `rejected`, `recovered`); raw body, of a rejected one only the event id it names |
 | `jobs` | The queue | `kind`, `object_key`, `state` (`ready`, `running`, `done`, `dead`), `run_at`, `attempts`, `locked_by`, `locked_at`, `last_error`, `diagnosed` (a dead job that has raised its incident); unique partial index on `(tenant_id, kind, object_key) where state = 'ready'` |
-| `links` | Stripe id to HubSpot id | unique `(tenant_id, stripe_type, stripe_id)`; `synced_at`; `email_held_by`, the contact that has a customer's email, and `synced_hash`, a hash of the email seen on it then; `remembered`, what each side held at the last sync (see Two-way rules) |
+| `links` | Stripe id to HubSpot id | unique `(tenant_id, stripe_type, stripe_id)`; `synced_at`; `email_held_by`, the contact that has a customer's email, and `synced_hash`, a hash of the email seen on it then; `remembered`, what each side held at the last sync (see Two-way rules); `waiting`, what waits for a person, with both values (see The two-way job) |
 | `attempts` | Every outbound call, except the regular look at HubSpot's fields while HubSpot answers (see Two-way rules). Those of the lasting customer are kept for 30 days | the `Attempt` type plus `tenant_id`, `job_id` |
 | `incidents` | Open and past findings | `cause`, `side`, `provider`, `state` (`open`, `recovering`, `resolved`), `detected_at`, `resolved_at`, `summary`, `fix`, `missing_fields` (see Removed fields) |
 | `gate_results` | Go-live checklist | `gate`, `passed`, `evidence jsonb`, `checked_at` |
-| `sending` | The fields a sync gave a value and of which HubSpot's answer is not noted yet (see Sync rules) | one row per record, with field names only |
+| `sending` | The fields a sync gave a value and of which HubSpot's answer is not noted yet (see Sync rules) | one row per record, with field names only. With two ways on also the write under way to each side, `to_hubspot` and `to_stripe`, with its values, until the link remembers it |
 | `imports` | The history import, one per customer | `state` (`running`, `stopped`, `finished`), `customers_done`, `payments_done`, and its place: `phase` and `page` (see History import) |
 | `audit_log` | Who did what | append-only: a trigger refuses `UPDATE` and `DELETE` |
 | `lab.fault_log` | The answer key | readable by `slipway_lab` only |
@@ -113,7 +113,13 @@ is never touched.
   at the first sync of a contact that was there already too. A last name counts as never had while Stripe's name is one word and no
   sync saw a last name: 'Mira' renamed to 'Ada' leaves 'Van Oost'. `oneWay` in `src/mapping/mapping.ts` decides this, and
   `reconcile` decides the same for a field that is Stripe's (`tests/mapping/one-way.test.ts`). One-way sync does not look at the
-  contact first, so it keeps no other split of a name than Stripe's, and can double a word that HubSpot has as the last name.
+  contact first, so two cases come out wrong, and remain so for a customer that syncs one way:
+  - **It keeps no other split of a name than Stripe's,** and can double a word. Stripe's 'Quill' beside an empty first name and the last
+    name 'Quill' in HubSpot becomes 'Quill Quill', and 'Ada Quill' once Stripe's is renamed to 'Ada'.
+  - **It can empty what a person typed before the first sync.** When a try did not get through, it does not know whether HubSpot has the
+    values of that try. If Stripe has lost a phone or last name by the next one, the contact's own is emptied.
+
+  With two ways on both come out right (see The two-way job).
 - What an earlier, deleted owner of a contact left there stays when another customer takes the contact over, unless that one had
   such a value too.
 - A deleted Stripe customer marks the contact; it does not delete it.
@@ -170,7 +176,8 @@ so what changed meanwhile arrives afterwards, once. The tick goes on as always: 
   Activity then says that the provider answers but refuses our login, not that no change is waiting.
 - After a refusal only the key matters. A call that fails in another way, such as a go-live check or one that was under way
   at that moment, does not send the sweep back to Stripe and raises no incident.
-- A timeout at Stripe is never `AMBIGUOUS_TIMEOUT`: Slipway only reads there, so no write is in doubt.
+- A timeout at Stripe is never `AMBIGUOUS_TIMEOUT`. One-way sync only reads there, and after a write of two-way sync the next try
+  asks Stripe whether it was carried out (see The two-way job).
 - Before go-live a check can get through with the same key, because the missing permission was granted. The sweep then asks
   again, until Stripe answers it, and lifts the pause.
 - A webhook rejected more than a day before the sweep can compare it (see Rejected webhooks) is named as missed, not as
@@ -236,7 +243,8 @@ answered `400` and raises no incident.
 
 `reconcile(mapping, settings, policy, remembered, customer, contact)` in `src/mapping/reconcile.ts` decides everything about a
 customer and its contact in one step. It is a plain function: no network, no database. It gives the change for Stripe, the
-values for HubSpot, what to remember for each side, and what waits for a person, with the value of each side. Nothing uses it yet.
+values for HubSpot, what to remember for each side, and what waits for a person, with the value of each side. The job of a customer
+with two ways on uses it (see The two-way job).
 
 Each field has a setting (`stripe` owns it, `hubspot` owns it, or `both` may change it; without one it is Stripe's); the
 customer has one policy (`stripe_wins`, `hubspot_wins`, `ask`). `remembered` is what each side held at the last sync, a value per
@@ -281,7 +289,8 @@ side. A side that still holds its own is unchanged, so our own write coming back
 
 What each side held is kept with every link, in `links.remembered`: for each field of the mapping the value Stripe had, as
 the mapping gives it, and the value HubSpot has, from its answer to the write. Both are always there, `''` when empty; the fixed
-values of a mapping are not in it. One-way sync reads Stripe's side, to know what was emptied (see Sync rules).
+values of a mapping are not in it. With two ways on, a field on which the two sides never agreed is missing. One-way sync reads
+Stripe's side, to know what was emptied (see Sync rules).
 
 - It is saved with the link in one transaction, after HubSpot has answered. When the answer is lost or the worker stops
   before that, the values from before stay until the next try.
@@ -347,7 +356,47 @@ changing a record costs no call for its fields.
 **What the switch to two ways has to do first.** Before anything is written, it shows a person every field that is empty in Stripe
 and filled in HubSpot, a last name beside a name of one word in Stripe included. `reconcile` would bring such a value to Stripe
 once HubSpot may change the field. Most are typed in HubSpot, but one that was emptied in Stripe before Slipway first saw the
-customer, or that a deleted customer left on the contact, looks the same. The switch is not built.
+customer, or that a deleted customer left on the contact before the switch, looks the same. The switch is not built.
+
+## The two-way job
+
+Whether a customer syncs two ways is kept in `tenants.two_way`, the setting of each field in `field_settings` (by its HubSpot name; one
+that is not named is Stripe's) and the rule for clashes in `clash_rule`. Everybody is one way: no page, web call or start setting
+changes that yet. For a one-way customer nothing here applies and no call is added.
+
+With two ways on, the job of a customer does what `reconcile` says, once:
+
+1. It reads the customer, and its contact with every mapped field.
+2. It writes to HubSpot what differs there, saves the link, and then writes to Stripe what differs there. A job that finds nothing
+   to change costs those two reads.
+3. It remembers what both sides hold. Of a field that it wrote, HubSpot's side is HubSpot's answer. Of any other it is the contact as it
+   was read, because the answer can have what a person typed in between, and that is still to be seen as a change.
+
+- **What waits for a person** is in `links.waiting`, with both values. Each job writes it anew, so it is gone once the two sides agree.
+- **The webhook about our own write** queues a job that finds nothing to change, so nothing goes round.
+- **Nothing asks for a job when a contact changes in HubSpot yet.** Such a change is seen at the customer's next job.
+- **A contact that is made,** the first time or again after someone deleted it, gets all that Stripe has, whoever may change the field.
+
+**Lost answers and stopped workers.** Each write is noted in `sending` before the call, with what both sides hold if it goes through.
+A try that finds one without an answer first finds out whether it did:
+
+- At HubSpot from the history of the fields it wrote: they had its values at some time after the contact was read.
+- At Stripe from the customer, or else from Stripe's log of events since: the customer had its values at some time.
+- So what a person typed after the write is a change like any other, and what was typed before it is a clash that the rule
+  decides. A write that did not go through is decided anew, from both sides as they are then.
+- The write to Stripe has a key made for that change. When the same change is tried again the key is the same; any other change,
+  and the same one wanted again after it went through, has a new one.
+
+**Nothing false goes to Stripe:**
+
+- A customer that shares another one's contact changes neither side. That contact goes with its own customer.
+- While a new email waits for another contact, the old one there never goes to Stripe.
+- A field that is empty in HubSpot empties Stripe's only when HubSpot's history of the contact has the field. One that was removed and made
+  anew has none there, and one that was put back is compared with the value it had before. While a field is away
+  that Stripe has a value for, nothing of the customer syncs: HubSpot refuses the write that names it, as in one-way sync (see
+  Removed fields).
+- What a customer deleted in Stripe left on a contact that another one takes over stays in HubSpot and does not go to that one's
+  record in Stripe, until a person changes it on the contact. For this the link lists such fields under `left`.
 
 ## Changes made in HubSpot
 
