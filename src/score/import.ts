@@ -20,6 +20,10 @@ const KINDS = ['asked to stop', 'the import broke off', 'the worker stopped in a
 const AT_LEAST = 3; // of each kind
 const GATES: GateId[] = ['credentials', 'permissions', 'required_fields', 'mapping', 'dry_run', 'test_run', 'sign_off', 'live'];
 const DAY_MS = 86_400_000;
+const HANGS_AFTER = 3_600; // seconds on the simulated clock without a page: an hour
+const DELETED = 7; // which customer is deleted in Stripe, counted from 0
+/** The fewest records whose company has that customer: half of them are customers, and there is one more. */
+export const SMALLEST = 2 * DELETED - 1;
 
 export interface Interruption { kind: (typeof KINDS)[number]; phase: string; done: number }
 /**
@@ -71,7 +75,7 @@ export async function oldCompany(
     if (i % 6 === 0) s.refund(p.id, i % 12 ? undefined : 300);
     clock.advance(apart);
   }
-  s.deleteCustomer(ids[7]!);
+  s.deleteCustomer(ids[DELETED]!);
   clock.advance(60 * DAY_MS - ids.length * apart - payments * apart);
   for (const d of s.dueDeliveries()) s.reportDelivery(d.deliveryId, 200); // that was before Stripe knew our address
   for (const gate of GATES) {
@@ -97,7 +101,7 @@ function doomed(deps: EngineDeps, at: () => boolean): { deps: EngineDeps; died: 
 
 /** Plays one import. Everything in it but the time it takes follows from the seed and the number of records. */
 export async function playImport(sql: Sql, seed: number, records: number, opts: {
-  createWorld?: CreateWorld; onStop?: (at: Interruption) => void; onProgress?: (done: number) => void;
+  createWorld?: CreateWorld; beforeStop?: (kind: Interruption['kind'], w: World) => Promise<void>; onStop?: (at: Interruption) => void; onProgress?: (done: number) => void;
 } = {}): Promise<ImportRun> {
   const customers = Math.ceil(records / 2);
   const run: ImportRun = {
@@ -143,9 +147,16 @@ export async function playImport(sql: Sql, seed: number, records: number, opts: 
     select state, phase, customers_done + payments_done as done, cardinality(page) as queued,
       (select count(*)::int from jobs where tenant_id = ${tenantId} and state = 'ready') as ready from imports`))[0]!;
   const jobs = async () => { while (await worker.engine.runOnce('import')); };
+  let waited = 0; // seconds since the last page
+  const page = async () => {
+    const queued = await worker.history.step(tenantId);
+    if (queued) waited = 0;
+    return queued;
+  };
   /** Nothing to do now: a second goes by, with a sweep and a tick every five, as in the demo server. */
   const wait = async () => {
     clock.advance(1_000);
+    waited++;
     if (clock.now().getTime() % SWEEP_EVERY_MS >= 1_000) return;
     const from = performance.now() - inSimulators;
     await worker.engine.sweep(tenantId);
@@ -153,13 +164,14 @@ export async function playImport(sql: Sql, seed: number, records: number, opts: 
     inRounds += performance.now() - inSimulators - from;
   };
 
+  /** Plays one. It is given up, and has not ended, when the import hangs in it. */
   const interrupt = async (kind: Interruption['kind']) => {
     if (kind === 'asked to stop') {
       await worker.history.stop(tenantId);
       worker = fresh();
       for (let second = 0; second < 20; second++) { // what waits still goes in, and nothing is added
         await jobs();
-        if (await worker.history.step(tenantId)) wrong.push('it went on although it was asked to stop');
+        if (await page()) wrong.push('it went on although it was asked to stop');
         await wait();
       }
       await worker.history.start(tenantId);
@@ -168,16 +180,16 @@ export async function playImport(sql: Sql, seed: number, records: number, opts: 
       let points = 0;
       const { deps: dying, died } = doomed(deps, () => points++ === point);
       worker.history = createHistoryImport(dying);
-      while (!died()) {
+      while (!died() && waited < HANGS_AFTER) {
         points = 0;
         await jobs();
-        await worker.history.step(tenantId).catch((e) => { if (!died()) throw e; });
+        await page().catch((e) => { if (!died()) throw e; });
         if (!died()) await wait();
       }
     } else {
       w.faults.inject('worker_crash');
       const stopped = () => w.faults.truth().at(-1)!.endedAt !== null;
-      while (!stopped()) if (!(await w.step()) && !(await worker.history.step(tenantId))) await wait();
+      while (!stopped() && waited < HANGS_AFTER) if (!(await w.step()) && !(await page())) await wait();
     }
     worker = fresh();
   };
@@ -188,18 +200,19 @@ export async function playImport(sql: Sql, seed: number, records: number, opts: 
   try {
     if (!(await worker.history.start(tenantId))) throw new Error('the import did not start');
     let jobsLeft: number | undefined; // of this page, before it is interrupted, so that it happens anywhere in a page
-    for (let waited = 0; waited < 3_600;) { // an hour without a page: it hangs
+    while (waited < HANGS_AFTER) {
       if (jobsLeft !== undefined && jobsLeft-- === 0) {
         jobsLeft = undefined;
         const { phase, done } = await place();
         const [kind] = deck.splice(int(0, deck.length - 1), 1);
+        await opts.beforeStop?.(kind!, w);
         await interrupt(kind!);
+        if (waited >= HANGS_AFTER) break;
         run.interruptions.push({ kind: kind!, phase, done });
         opts.onStop?.(run.interruptions.at(-1)!);
       }
       if (await worker.engine.runOnce('import')) continue;
-      if (!(await worker.history.step(tenantId))) { await wait(); waited++; continue; }
-      waited = 0;
+      if (!(await page())) { await wait(); continue; }
       const { state, done, queued, ready } = await place();
       marks.push({ done, at: performance.now(), simulators: inSimulators, rounds: inRounds });
       opts.onProgress?.(done);
