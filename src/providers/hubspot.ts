@@ -42,7 +42,7 @@ export function createHubSpotClient(opts: {
         rejects: (d) => !(d as Result | undefined)?.results?.[0],
       });
       const o = r.results![0]!;
-      return { id: o.id, created: o.new === true, properties: o.properties };
+      return { id: o.id, created: o.new === true, properties: o.properties, updatedAt: o.updatedAt };
     },
     update: (t, id, properties) => json('PATCH', `/crm/v3/objects/${t}/:id`, { properties }, { id }, Object.keys(properties)),
     // ponytail: first 10 matches only, no paging. Enough to find a contact by email; page on `total` if a caller needs all.
@@ -65,6 +65,14 @@ export function createHubSpotClient(opts: {
         await call<{ results: HubSpotObject[] }>(api, 'POST', `/crm/v3/objects/${t}/batch/read`, {
           body: JSON.stringify({ inputs: ids.map((id) => ({ id })), properties, idProperty }),
           properties: idProperty ? [idProperty, ...properties] : properties,
+          rejects: (d) => !Array.isArray((d as { results?: unknown } | null | undefined)?.results),
+        })
+      ).results,
+    getHistory: async (t, ids, properties) =>
+      (
+        await call<{ results: HubSpotObject[] }>(api, 'POST', `/crm/v3/objects/${t}/batch/read`, {
+          body: JSON.stringify({ inputs: ids.map((id) => ({ id })), properties: [], propertiesWithHistory: properties }),
+          properties,
           rejects: (d) => !Array.isArray((d as { results?: unknown } | null | undefined)?.results),
         })
       ).results,

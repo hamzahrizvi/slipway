@@ -172,50 +172,178 @@ it('a deal without a name that a person named, refunded while the field is away 
   expect((await remembered(db, w))[p.id]).toMatchObject({ stripe: { dealname: '', amount: '40.00' }, hubspot: { dealname: 'Typed by hand', amount: '40.00' } });
 }, 60_000);
 
-it('an empty field is told from a missing one by asking HubSpot for its fields: what a person fills in after our write is not taken for ours', async () => {
-  const { w, s, h, clock } = await start(69);
-  let lists = 0;
-  let refuse = false;
-  let afterWrite = () => {};
+/** Runs `at` before HubSpot handles a call and `after` when it has, for the first call whose method and address fit. */
+const onCall = (w: World, method: string, part: string, { at, after }: { at?: () => unknown; after?: () => unknown }) => {
   const real = w.hubspot.handle;
+  let met = false;
   w.hubspot.handle = async (req, o) => {
-    if (req.method === 'GET' && req.url.includes('/properties/')) {
-      lists++;
-      if (refuse) return { status: 503, headers: {}, body: '' };
-    }
+    if (met || req.method !== method || !req.url.includes(part)) return real(req, o);
+    met = true;
+    await at?.();
     const res = await real(req, o);
-    if (req.url.endsWith('/upsert')) afterWrite();
+    await after?.();
     return res;
   };
-  const work = async () => { lists = 0; for (let i = 0; i < 100 && (await w.step()); i++); return lists; };
-  const contact = () => h.snapshot().contacts[0]!.id;
-  const kept = () => db.admin`select route from attempts where route like '%/properties/%'`;
+};
+const work = async (w: World) => { for (let i = 0; i < 100 && (await w.step()); i++); };
+/** Time passes at the demo's rhythm. */
+const live = async ({ w, clock }: Awaited<ReturnType<typeof start>>, ms: number) => {
+  for (let t = 0; t < ms; t += 5_000) { await work(w); await w.engine.sweep(w.tenantId); await w.engine.tick(); clock.advance(5_000); }
+};
+const syncedAt = async (id: string) => (await db.admin`select synced_at from links where stripe_id = ${id}`)[0]!.synced_at as Date;
+
+/** When the field goes and comes back around one write. `gone` and `back` do it, `write` changes the record in Stripe. */
+type Moment = (x: Awaited<ReturnType<typeof start>>, does: { fields: string; gone: () => void; back: () => void; write: () => void }) => Promise<void>;
+const MOMENTS: Record<string, Moment> = {
+  'removed just before the write, restored before its answer': async ({ w }, { gone, back, write }) => {
+    onCall(w, 'POST', '/upsert', { at: gone, after: back });
+    write();
+    await work(w);
+  },
+  'removed just before the write, restored after its job': async ({ w }, { gone, back, write }) => {
+    onCall(w, 'POST', '/upsert', { at: gone });
+    write();
+    await work(w);
+    back();
+  },
+  'removed just before the write, restored as Slipway asks for the fields': async ({ w }, { fields, gone, back, write }) => {
+    onCall(w, 'POST', '/upsert', { at: gone });
+    onCall(w, 'GET', fields, { at: back });
+    write();
+    await work(w);
+  },
+  'removed just after Slipway asked for the fields, restored before the answer to the next write': async (x, { fields, gone, back, write }) => {
+    onCall(x.w, 'GET', fields, { after: gone });
+    await live(x, 35_000);
+    onCall(x.w, 'POST', '/upsert', { after: back });
+    write();
+    await work(x.w);
+  },
+  'removed just after Slipway asked for the fields, restored after the next look': async (x, { fields, gone, back, write }) => {
+    onCall(x.w, 'GET', fields, { after: gone });
+    await live(x, 30_000);
+    write();
+    await live(x, 35_000);
+    back();
+  },
+};
+for (const [moment, play] of Object.entries(MOMENTS)) {
+  for (const type of ['contacts', 'deals'] as const) {
+    for (const known of [true, false]) {
+      it(`${type}, a value that the link ${known ? 'knew' : 'did not know'}, ${moment}: it is remembered within two minutes`, async () => {
+        const x = await start(70);
+        const { w, s, h, admin } = x;
+        const c = s.createCustomer({ email: 'ada@example.test', name: 'Ada Plain' });
+        const p = s.createSucceededPayment({ customer: null, amount: 4_900, currency: 'eur' });
+        await w.settle();
+        const [id, field] = type === 'contacts' ? [c.id, 'phone'] : [p.id, 'dealname'];
+        let n = 0;
+        const write = () => { if (type === 'contacts') s.updateCustomer(id, { name: `Ada Renamed${++n}` }); else s.refund(id, 100); };
+        await admin.update(type, h.snapshot()[type][0]!.id, { [field]: 'typed by hand' });
+        if (known) { write(); await w.settle(); }
+        expect((await remembered(db, w))[id]!.hubspot[field]).toBe(known ? 'typed by hand' : '');
+
+        await play(x, { fields: `/properties/${type}`, gone: () => h.archiveProperty(type, field), back: () => h.restoreProperty(type, field), write });
+        const at = await syncedAt(id);
+        await live(x, 115_000);
+        expect(h.snapshot()[type][0]!.properties[field]).toBe('typed by hand');
+        await allKnown(w);
+        expect(await syncedAt(id)).toEqual(at);
+      }, 60_000);
+    }
+  }
+}
+
+it('what a person types into an empty field right after our write is not taken for ours, and a write asks HubSpot nothing more', async () => {
+  const x = await start(69);
+  const { w, s, h } = x;
   const c = s.createCustomer({ email: 'ada@example.test', name: 'Ada Plain' });
-  expect(await work()).toBe(0); // the contact is new: it had nothing before
+  const p = s.createSucceededPayment({ customer: c.id, amount: 4_900, currency: 'eur' });
+  await w.settle();
+  const kept = () => db.admin`select route from attempts where route like '%/properties/%' or route like '%/batch/read'`;
   const before = (await kept()).length;
-
-  afterWrite = () => h.updateContact(contact(), { phone: '555-0111' });
+  const calls: string[] = [];
+  const real = w.hubspot.handle;
+  w.hubspot.handle = (req, o) => { calls.push(new URL(req.url).pathname); return real(req, o); };
+  const contact = h.snapshot().contacts[0]!.id;
+  onCall(w, 'POST', '/contacts/batch/upsert', { after: () => h.updateContact(contact, { phone: '555-0111' }) });
+  onCall(w, 'POST', '/deals/batch/upsert', { after: () => x.admin.update('deals', h.snapshot().deals[0]!.id, { dealname: 'Typed by hand' }) });
   s.updateCustomer(c.id, { name: 'Ada Renamed' });
-  expect(await work()).toBe(1);
-  expect((await raw(db, w))[c.id]).not.toHaveProperty('removed');
-  await w.settle();
-  expect((await raw(db, w))[c.id]!.hubspot.phone).toBe('');
-
-  // Without an answer it cannot tell, so the fields are read later. The write itself went through.
-  afterWrite = () => {};
-  clock.advance(1_000);
-  h.archiveProperty('contacts', 'phone');
-  refuse = true;
-  s.updateCustomer(c.id, { name: 'Ada Again' });
-  expect(await work()).toBe(1);
-  refuse = false;
-  clock.advance(1_000);
-  h.restoreProperty('contacts', 'phone');
-  await w.settle();
-  await allKnown(w);
-  expect((await raw(db, w))[c.id]!.hubspot).toMatchObject({ lastname: 'Again', phone: '555-0111' });
+  s.refund(p.id, 100);
+  await work(w);
+  expect(calls).toEqual(['/crm/v3/objects/contacts/batch/upsert', '/crm/v3/objects/deals/batch/upsert', expect.stringContaining('/associations/')]);
+  await live(x, 120_000);
+  const now = await remembered(db, w);
+  expect(now[c.id]!.hubspot).toMatchObject({ lastname: 'Renamed', phone: '' });
+  expect(now[p.id]!.hubspot).toMatchObject({ amount: '48.00', dealname: '' });
+  expect(Object.values(await raw(db, w)).filter((r) => r && 'removed' in r)).toEqual([]);
   expect(await kept()).toHaveLength(before);
-  expect(await db.admin`select 1 from jobs where last_error is not null`).toHaveLength(0);
+}, 60_000);
+
+it('what a person changes in a restored field before Slipway has read it is not taken for its old value', async () => {
+  const x = await start(71);
+  const { w, s, h } = x;
+  const c = s.createCustomer({ email: 'ada@example.test', name: 'Ada Plain' });
+  await w.settle();
+  const contact = h.snapshot().contacts[0]!.id;
+  h.updateContact(contact, { phone: '555-0111' });
+  h.archiveProperty('contacts', 'phone');
+  s.updateCustomer(c.id, { name: 'Ada Renamed' });
+  await work(w);
+  h.restoreProperty('contacts', 'phone');
+  h.updateContact(contact, { phone: '555-0222' });
+  await live(x, 120_000);
+  expect((await remembered(db, w))[c.id]!.hubspot.phone).toBe('555-0111');
+}, 60_000);
+
+/** HubSpot's clock is this far ahead of ours: every time in its answers is. */
+const skew = (w: World, ms: number) => {
+  const real = w.hubspot.handle;
+  w.hubspot.handle = async (req, o) => {
+    const res = await real(req, o);
+    return { ...res, body: res.body.replace(/"(createdAt|updatedAt|timestamp)":"([^"]+)"/g, (_, k, t) => `"${k}":"${new Date(Date.parse(t) + ms).toISOString()}"`) };
+  };
+};
+it.each([20, 0, -20])("a field made anew between two payments, HubSpot's clock %i seconds ahead of ours: what is remembered is what HubSpot holds", async (ahead) => {
+  const x = await start(72);
+  const { w, s, h, clock, admin } = x;
+  skew(w, ahead * 1_000);
+  const pay = (n: number) => s.createSucceededPayment({ customer: null, amount: 1_000 + n, currency: 'eur', description: `Order ${n}` });
+  const anew = async () => { h.archiveProperty('deals', 'dealname'); await admin.createProperty('deals', text('dealname')); };
+  await live(x, 60_000);
+  const before = pay(1);
+  await work(w);
+  clock.advance(2_000);
+  await anew();
+  clock.advance(2_000);
+  const after = pay(2);
+  await work(w);
+  await live(x, 120_000);
+  await allKnown(w);
+  let now = await remembered(db, w);
+  expect([before, after].map((p) => now[p.id]!.hubspot.dealname)).toEqual(['', 'Order 2']);
+
+  // While the payment's job runs: before its write, and between the write and what is remembered of it.
+  onCall(w, 'POST', '/upsert', { at: anew });
+  const first = pay(3);
+  await work(w);
+  onCall(w, 'POST', '/upsert', { after: anew });
+  const second = pay(4);
+  await work(w);
+  await live(x, 120_000);
+  await allKnown(w);
+  now = await remembered(db, w);
+  expect([first, second].map((p) => now[p.id]!.hubspot.dealname)).toEqual(['', '']);
+}, 60_000);
+
+it('nothing is remembered for a customer that was deleted in Stripe and whose contact no longer names it', async () => {
+  const { w, s, h } = await start(73);
+  const c = s.createCustomer({ email: 'ada@example.test', name: 'Ada Plain' });
+  await w.settle();
+  h.updateContact(h.snapshot().contacts[0]!.id, { stripe_customer_id: '' });
+  s.deleteCustomer(c.id);
+  await w.settle();
+  expect(await remembered(db, w)).toEqual({ [c.id]: null });
 }, 60_000);
 
 it('one of two removed fields comes back, then the other, and one is removed a second time after it was made anew', async () => {

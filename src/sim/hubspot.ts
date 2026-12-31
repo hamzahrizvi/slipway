@@ -125,7 +125,10 @@ export function createHubSpotSim(opts: { clock: Clock; seed: number }): HubSpotS
   const archived: Record<HubSpotObjectType, Map<string, { property: HubSpotProperty; values: Map<string, string | null> }>> = {
     contacts: new Map(), deals: new Map(),
   };
+  /** What each record has had in a property, newest first. By the property itself: one made anew has a history of its own. */
+  const histories = new WeakMap<HubSpotProperty, Map<string, { value: string; timestamp: string; sourceType: Source }[]>>();
   const associations: { dealId: string; contactId: string }[] = [];
+  let lastChange = 0;
   let nextId = 101;
   let limit = DEFAULT_LIMIT;
   let serial = 0;
@@ -138,6 +141,11 @@ export function createHubSpotSim(opts: { clock: Clock; seed: number }): HubSpotS
   let eventSeq = 0;
   /** What the listener is subscribed to; the place in the list is the subscription's id. */
   const subscriptions: string[] = [];
+
+  /** The time of a change. No two have the same one, as in a real account, also when the lab's clock stands still. */
+  const changedAt = () => new Date((lastChange = Math.max(clock.now().getTime(), lastChange + 1))).toISOString();
+  /** When each record last changed by the lab's own clock, which the search is a fixed time behind. */
+  const storedAt = new WeakMap<HubSpotObject, number>();
 
   const json = (status: number, body: unknown, headers: Record<string, string> = {}): HttpResponse => ({
     status,
@@ -227,12 +235,19 @@ export function createHubSpotSim(opts: { clock: Clock; seed: number }): HubSpotS
   }
 
   function save(type: HubSpotObjectType, self: HubSpotObject | null, vals: Record<string, string | null>, source: Source) {
-    const now = clock.now().toISOString();
+    const now = changedAt();
     const o = self ?? { id: String(nextId++), properties: {}, createdAt: now, updatedAt: now, archived: false };
     const changed = Object.entries(vals).filter(([name, v]) => (v ?? '') !== (o.properties[name] ?? ''));
     Object.assign(o.properties, vals);
     o.updatedAt = now;
+    storedAt.set(o, clock.now().getTime());
     objects[type].set(o.id, o);
+    for (const [name, v] of changed) {
+      const p = props[type].find((x) => x.name === name)!;
+      if (!histories.has(p)) histories.set(p, new Map());
+      const history = histories.get(p)!;
+      history.set(o.id, [{ value: v ?? '', timestamp: now, sourceType: source }, ...(history.get(o.id) ?? [])]);
+    }
     if (type === 'contacts') {
       if (!self) emit('creation', o.id, source);
       for (const [name, v] of changed) emit('propertyChange', o.id, source, { propertyName: name, propertyValue: v ?? '' });
@@ -291,7 +306,7 @@ export function createHubSpotSim(opts: { clock: Clock; seed: number }): HubSpotS
         groupName: String(body.groupName ?? ''),
         hasUniqueValue: body.hasUniqueValue === true,
         ...(body.type === 'enumeration' ? { options: arr(body.options).filter((o) => typeof o?.value === 'string') } : {}),
-        createdAt: clock.now().toISOString(),
+        createdAt: changedAt(),
       };
       list.push(created);
       archived[m[2] as HubSpotObjectType].delete(created.name); // a new property: the old one's values are not its own
@@ -354,7 +369,7 @@ export function createHubSpotSim(opts: { clock: Clock; seed: number }): HubSpotS
         byTime(f) ? Date.parse(o.updatedAt) >= Number(f.value) : o.properties[f.propertyName] === String(f.value);
       const visibleThrough = clock.now().getTime() - SEARCH_LAG_MS;
       const found = [...objects[type].values()].filter((o) =>
-        (!groups.length || groups.some((fs) => fs.every((f) => matches(o, f)))) && Date.parse(o.updatedAt) <= visibleThrough);
+        (!groups.length || groups.some((fs) => fs.every((f) => matches(o, f)))) && storedAt.get(o)! <= visibleThrough);
       if (sorts.length) found.sort((a, b) => Date.parse(a.updatedAt) - Date.parse(b.updatedAt));
       const names = arr(body?.properties).map(String);
       const results = found.slice(after, after + size).map((o) => ({ ...o, properties: only(type, o, names, SEARCH_DEFAULTS[type]) }));
@@ -370,10 +385,12 @@ export function createHubSpotSim(opts: { clock: Clock; seed: number }): HubSpotS
       if (typeof find !== 'function') return find;
       const missing: string[] = [];
       const results: HubSpotObject[] = [];
+      const past = props[type].filter((p) => arr(body?.propertiesWithHistory).includes(p.name));
+      const history = (o: HubSpotObject) => Object.fromEntries(past.map((p) => [p.name, histories.get(p)?.get(o.id) ?? []]));
       const names = arr(body?.properties).map(String);
       for (const id of ids) {
         const o = find(id);
-        if (o) results.push({ ...o, properties: only(type, o, names) });
+        if (o) results.push({ ...o, properties: only(type, o, names), ...(past.length ? { propertiesWithHistory: history(o) } : {}) });
         else missing.push(id);
       }
       if (!missing.length) return json(200, { status: 'COMPLETE', results });
@@ -536,7 +553,8 @@ export function createHubSpotSim(opts: { clock: Clock; seed: number }): HubSpotS
         liveContact(drop);
         objects.contacts.delete(drop);
         for (const a of associations) if (a.contactId === drop) a.contactId = keep;
-        kept.updatedAt = clock.now().toISOString();
+        kept.updatedAt = changedAt();
+        storedAt.set(kept, clock.now().getTime());
         emit('merge', keep, 'CRM_UI', { primaryObjectId: Number(keep), mergedObjectIds: [Number(drop)], numberOfPropertiesMoved: 0 });
       },
       registerWebhook(url) {

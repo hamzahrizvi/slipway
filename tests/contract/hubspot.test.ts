@@ -71,6 +71,17 @@ describe('hubspot client against the simulated HubSpot: every method', () => {
     expect(attempts.at(-1)).toMatchObject({ route: 'POST /crm/v3/objects/contacts/batch/read', status: 207, errorClass: null });
   });
 
+  it('getHistory returns the objects that exist with what the properties asked for have held, and an empty list for an empty one', async () => {
+    const { client, attempts } = setup();
+    const { id } = await client.upsert('contacts', 'email', 'one@quillfern.test', { firstname: 'One', city: 'Leeds' });
+    const { updatedAt } = await client.upsert('contacts', 'email', 'one@quillfern.test', { firstname: 'Two', city: 'Leeds' });
+    const got = await client.getHistory('contacts', [id, '999999'], ['firstname', 'phone']);
+    expect(got).toMatchObject([{ id }]);
+    expect(got[0]!.propertiesWithHistory).toMatchObject({ firstname: [{ value: 'Two', timestamp: updatedAt }, { value: 'One' }], phone: [] });
+    expect(got[0]!.propertiesWithHistory).not.toHaveProperty('city');
+    expect(attempts.at(-1)).toMatchObject({ route: 'POST /crm/v3/objects/contacts/batch/read', status: 207, errorClass: null });
+  });
+
   it('get finds an object by a unique property of ours, and refuses one that is not unique', async () => {
     const { client } = setup();
     await client.createProperty('contacts', { name: 'shop_id', label: 'Shop', type: 'string', fieldType: 'text', groupName: 'contactinformation', hasUniqueValue: true });
@@ -85,7 +96,7 @@ describe('hubspot client against the simulated HubSpot: every method', () => {
     const first = await client.upsert('contacts', 'email', 'ada@quillfern.test', { email: 'ada@quillfern.test', firstname: 'Ada' });
     expect(first.created).toBe(true);
     const second = await client.upsert('contacts', 'email', 'ada@quillfern.test', { email: 'ada@quillfern.test', firstname: 'Ada' });
-    expect(second).toEqual({ id: first.id, created: false, properties: { email: 'ada@quillfern.test', firstname: 'Ada' } });
+    expect(second).toEqual({ id: first.id, created: false, updatedAt: expect.any(String), properties: { email: 'ada@quillfern.test', firstname: 'Ada' } });
     const { contacts } = sim.admin.snapshot();
     expect(contacts).toHaveLength(1);
     expect(contacts[0]).toMatchObject({ id: first.id, properties: { email: 'ada@quillfern.test', firstname: 'Ada' } });
@@ -98,7 +109,7 @@ describe('hubspot client against the simulated HubSpot: every method', () => {
   it('upsert adopts a contact that was in the CRM before we connected', async () => {
     const { sim, client } = setup();
     const old = sim.admin.createContact({ email: 'old@quillfern.test', firstname: 'Old' });
-    expect(await client.upsert('contacts', 'email', 'old@quillfern.test', { firstname: 'New' })).toEqual({ id: old.id, created: false, properties: { email: 'old@quillfern.test', firstname: 'New' } });
+    expect(await client.upsert('contacts', 'email', 'old@quillfern.test', { firstname: 'New' })).toEqual({ id: old.id, created: false, updatedAt: expect.any(String), properties: { email: 'old@quillfern.test', firstname: 'New' } });
     expect(sim.admin.snapshot().contacts).toHaveLength(1);
   });
 
@@ -132,7 +143,7 @@ describe('hubspot client against the simulated HubSpot: every method', () => {
     const deal = await client.upsert('deals', PI_PROP.name, 'pi_17', { [PI_PROP.name]: 'pi_17', dealname: 'Order 17' });
     expect(deal.created).toBe(true);
     expect(await client.upsert('deals', PI_PROP.name, 'pi_17', { [PI_PROP.name]: 'pi_17', dealname: 'Order 17' }))
-      .toEqual({ id: deal.id, created: false, properties: { [PI_PROP.name]: 'pi_17', dealname: 'Order 17' } });
+      .toEqual({ id: deal.id, created: false, updatedAt: expect.any(String), properties: { [PI_PROP.name]: 'pi_17', dealname: 'Order 17' } });
     expect(sim.admin.snapshot().deals).toHaveLength(1);
 
     await client.associateDealToContact(deal.id, contact.id);

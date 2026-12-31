@@ -213,6 +213,7 @@ describe('HubSpot error details', () => {
     ['search', (c) => c.search('deals', 'pi_id', 'pi_1', ['plan'])],
     ['get', (c) => c.get('deals', 'pi_1', ['plan'], 'pi_id')],
     ['getMany', (c) => c.getMany('deals', ['1'], ['pi_id', 'plan'])],
+    ['getHistory', (c) => c.getHistory('deals', ['1'], ['pi_id', 'plan'])],
   ];
   it.each(NAMING)('%s: of an answer about missing properties only the names that the call sent are kept', async (_, call) => {
     const list = [
@@ -329,8 +330,8 @@ describe('HubSpot requests', () => {
   it('upserts through the batch endpoint with one input and reads created from "new"', async () => {
     const row = { id: '101', properties: { email: 'a@b.test' }, createdAt: 'x', updatedAt: 'x', archived: false };
     const h = harness(res(200, { status: 'COMPLETE', results: [{ ...row, new: true }] }), res(200, { status: 'COMPLETE', results: [{ ...row, new: false }] }));
-    expect(await h.hubspot.upsert('contacts', 'stripe_customer_id', 'cus_1', { email: 'a@b.test' })).toEqual({ id: '101', created: true, properties: row.properties });
-    expect(await h.hubspot.upsert('contacts', 'stripe_customer_id', 'cus_1', { email: 'a@b.test' })).toEqual({ id: '101', created: false, properties: row.properties });
+    expect(await h.hubspot.upsert('contacts', 'stripe_customer_id', 'cus_1', { email: 'a@b.test' })).toEqual({ id: '101', created: true, properties: row.properties, updatedAt: 'x' });
+    expect(await h.hubspot.upsert('contacts', 'stripe_customer_id', 'cus_1', { email: 'a@b.test' })).toEqual({ id: '101', created: false, properties: row.properties, updatedAt: 'x' });
     const { req } = h.requests[0]!;
     expect(req.method).toBe('POST');
     expect(req.url).toBe('https://api.hubapi.com/crm/v3/objects/contacts/batch/upsert');

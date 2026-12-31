@@ -92,7 +92,7 @@ const RECOVERED: Record<Exclude<Cause, 'DUPLICATE_DELIVERY' | 'OUT_OF_ORDER'>, (
   RATE_LIMITED: (them) => `${them} takes our calls again and no change is waiting.`,
   PROVIDER_OUTAGE: (them) => `${them} answers again and no change is waiting.`,
   AMBIGUOUS_TIMEOUT: (them) => `The call to ${them} was made again. Writes are keyed on the Stripe id, so there is no second record.`,
-  SCHEMA_DRIFT: (them) => `${them} has the field again and no change is waiting.`,
+  SCHEMA_DRIFT: (them) => `${them} takes every field we send again and no change is waiting.`,
   WORKER_CRASH: () => 'The job went back to the queue and another worker ran it, unless that was its last try.',
   EMAIL_CONFLICT: () => 'The email clash is settled.',
   GAVE_UP: () => 'The record went through after all.',
