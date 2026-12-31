@@ -71,7 +71,7 @@ export function oneWay(doc: MappingDoc, source: unknown, remembered: Remembered 
 }
 
 /** What Slipway can change in Stripe: these fields of a customer, and nothing of a payment. */
-const CHANGEABLE = ['name', 'email', 'phone', 'address.city', 'address.country'];
+export const CHANGEABLE = ['name', 'email', 'phone', 'address.city', 'address.country'];
 const changeable = (doc: MappingDoc) => (doc.flow === 'customer_to_contact' ? CHANGEABLE : []);
 
 /** Why a field that HubSpot may change cannot be turned back into its Stripe field, or null when it can. */

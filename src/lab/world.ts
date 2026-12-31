@@ -11,6 +11,7 @@ import { createStripeSim } from '../sim/stripe.ts';
 import { createSyncEngine, provisionTenant, SWEEP_GRACE_MS } from '../sync/engine.ts';
 import type { EngineDeps } from '../sync/engine.ts';
 import type { ManualClock } from './clock.ts';
+import type { Owner, Policy } from '../mapping/reconcile.ts';
 import { addHistory } from './company.ts';
 
 export const WEBHOOK_EVENTS = [
@@ -36,6 +37,8 @@ export async function createWorld(opts: {
    * has, true stops it there. Default: before the first of them, so the job's lease brings all of it back.
    */
   stopHere?: () => boolean;
+  /** Two ways on, with who may change each contact field and the rule for clashes. Default: one way. The product has no switch for it. */
+  twoWay?: { settings: Record<string, Owner>; policy: Policy };
 }): Promise<World> {
   const { sql, clock, seed } = opts;
   let agoMs = 0; // history is written by turning Stripe's clock back
@@ -69,6 +72,10 @@ export async function createWorld(opts: {
   });
   // The lab may skip the checklist. The product has no way to.
   if (opts.live !== false) await withTenant(sql, tenantId, (tx) => tx`update tenants set live_at = ${clock.now()}`);
+  if (opts.twoWay) {
+    const { settings, policy } = opts.twoWay;
+    await withTenant(sql, tenantId, (tx) => tx`update tenants set two_way = true, field_settings = ${tx.json(settings)}, clash_rule = ${policy}`);
+  }
   const engine = createSyncEngine(deps, [tenantId]);
   const golive = createGoLive(deps);
   const advance = (clock as Partial<ManualClock>).advance?.bind(clock);
