@@ -61,12 +61,36 @@ async function renameAll(count: number, seed: number) {
   return { calls, seconds, raised: (await incidents()) - before };
 }
 
-it('60 customers renamed at once cost at most 65 calls to HubSpot and raise no incident', async () => {
+it('60 customers renamed at once cost at most 66 calls to HubSpot and raise no incident', async () => {
   const { calls, seconds, raised } = await renameAll(60, 81);
   expect(raised).toBe(0);
-  expect(calls).toBeLessThanOrEqual(65);
+  expect(calls).toBeLessThanOrEqual(66);
   expect(seconds).toBe(0);
 }, 60_000);
+
+it('120 records that wait for the look are all remembered in the same one, with three calls of at most 50 records', async () => {
+  const clock = createManualClock();
+  const w = await createWorld({ sql: db.sql, clock, seed: 83 });
+  w.hubspot.admin.setRateLimit(100_000);
+  const customers = Array.from({ length: 120 }, (_, i) => w.stripe.admin.createCustomer({ email: `p${i}@example.test`, name: `Person Number${i}` }));
+  await bringOver(w);
+  w.hubspot.admin.setRateLimit(100_000);
+  const waiting = async () => Object.values(await raw(db, w)).filter((r) => r && 'removed' in r).length;
+  customers.forEach((c, i) => w.stripe.admin.updateCustomer(c.id, { name: `Person Renamed${i}` }));
+  while (await w.step());
+  expect(await waiting()).toBe(120);
+  const reads: number[] = [];
+  const real = w.hubspot.handle;
+  w.hubspot.handle = (req, o) => {
+    if (req.url.endsWith('/batch/read')) reads.push(JSON.parse(req.body!).inputs.length);
+    return real(req, o);
+  };
+  clock.advance(30_000);
+  await w.engine.tick();
+  expect(reads).toEqual([50, 50, 20]);
+  expect(await waiting()).toBe(0);
+  expect(await remembered(db, w)).toEqual(held(w));
+}, 120_000);
 
 it('300 customers renamed at once are in sync within 35 seconds', async () => {
   expect((await renameAll(300, 82)).seconds).toBeLessThanOrEqual(35);

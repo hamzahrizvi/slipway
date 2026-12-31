@@ -8,7 +8,7 @@ import type {
 import { withSystem, withTenant } from '../db/pool.ts';
 import type { Sql, Tx } from '../db/pool.ts';
 import { aboutMissing, diagnose } from '../diagnosis/diagnose.ts';
-import { applyMapping, defaultMappings } from '../mapping/mapping.ts';
+import { applyMapping, defaultMappings, oneWay } from '../mapping/mapping.ts';
 import { createHubSpotClient } from '../providers/hubspot.ts';
 import { createStripeClient } from '../providers/stripe.ts';
 import { verifyStripeSignature } from '../providers/webhook.ts';
@@ -259,6 +259,7 @@ interface Link {
   /** The contact is another customer's copy. */
   shared: boolean;
   contactId: string | null;
+  remembered: Remembered | null;
 }
 /**
  * Where a customer ended up. `emailHeldBy` is the other contact that has its email, and `held` the email seen on that
@@ -286,8 +287,11 @@ const emailHash = (email: string | null | undefined) => (email ? createHash('sha
 /** SQL for the time of a link's last write by HubSpot's clock. By ours when HubSpot gave none, or from before it was kept. */
 const wroteAt = (tx: Tx) => tx`coalesce(substring(remembered::text from '^[{]"at":"([^"]+)"')::timestamptz, synced_at)`;
 
-/** How many records are read from HubSpot in one call, and at most in one look at its fields. */
-const READ_BATCH = 100;
+/**
+ * How many records are read from HubSpot in one call, and at most in one look at its fields. HubSpot's guide names no number
+ * for a read with history, and nobody is told of a refusal there, so it is half of what a batch may hold.
+ */
+const READ_BATCH = 50;
 const READ_BACK_MAX = 1_000;
 // Looked for in the text as it is stored: Postgres cannot look into json with a zero character or half an emoji in it.
 const quoted = (field: string) => JSON.stringify(field).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -345,24 +349,46 @@ export async function unlessGone<T>(call: Promise<T>): Promise<T | undefined> {
 /** What a job does for one record. The go-live test run uses these too, so it proves the real path. */
 export function createHandlers(deps: EngineDeps) {
   const { sql, clock } = deps;
-  const activeDoc = async (tenantId: TenantId, flow: Flow): Promise<MappingDoc> => {
-    const [row] = await withTenant(sql, tenantId, (tx) =>
-      tx<{ doc: MappingDoc }[]>`select doc from mappings where flow = ${flow} and active order by version desc limit 1`);
+  const docIn = async (tx: Tx, flow: Flow): Promise<MappingDoc> => {
+    const [row] = await tx<{ doc: MappingDoc }[]>`select doc from mappings where flow = ${flow} and active order by version desc limit 1`;
     if (!row) throw new Error(`no active mapping for ${flow}`);
     return row.doc;
   };
+  const activeDoc = (tenantId: TenantId, flow: Flow) => withTenant(sql, tenantId, (tx) => docIn(tx, flow));
   const linkOf = async (tenantId: TenantId, stripeType: string, stripeId: string): Promise<Link | undefined> => {
     const [row] = await withTenant(sql, tenantId, (tx) => tx<Link[]>`
-      select hubspot_id as id, shared, contact_id as "contactId" from links
+      select hubspot_id as id, shared, contact_id as "contactId", remembered from links
       where stripe_type = ${stripeType} and stripe_id = ${stripeId}`);
     return row;
   };
+  /**
+   * What to write for a record, its mapping and its link. The fields that get a value are noted before the call, beside the ones of
+   * earlier tries that nobody noted an answer to: HubSpot may have those values, so they are emptied if Stripe has none now.
+   */
+  const prepare = (
+    tenantId: TenantId, flow: Flow, stripeType: string, stripeId: string, source: unknown,
+  ): Promise<{ doc: MappingDoc; link: Link | undefined; props: Record<string, string> }> => withTenant(sql, tenantId, async (tx) => {
+    const doc = await docIn(tx, flow);
+    const [row] = await tx<(Link & { sent: string[] })[]>`
+      with s as (
+        insert into sending (tenant_id, stripe_type, stripe_id, fields)
+        values (${tenantId}, ${stripeType}, ${stripeId}, ${Object.keys(applyMapping(doc, source))}::text[])
+        on conflict (tenant_id, stripe_type, stripe_id)
+        do update set fields = array(select distinct unnest(sending.fields || excluded.fields)) returning fields)
+      select s.fields as sent, l.hubspot_id as id, l.shared, l.contact_id as "contactId", l.remembered
+      from s left join links l on l.stripe_type = ${stripeType} and l.stripe_id = ${stripeId}`;
+    const { sent, ...link } = row!;
+    return { doc, link: link.id ? link : undefined, props: oneWay(doc, source, link.remembered, sent) };
+  });
   const saveLink = async (
     tx: Tx, tenantId: TenantId, stripeType: string, stripeId: string, hubspotType: string,
     l: { id: string; shared?: boolean; emailHeldBy?: string | null; held?: string | null; contactId?: string | null },
     remembered: Remembered | null,
   ): Promise<void> => {
+    // On another customer's contact nothing was written, so what this one sends stays noted until it has a contact of its own.
     await tx`
+      with noted as (delete from sending
+        where tenant_id = ${tenantId} and stripe_type = ${stripeType} and stripe_id = ${stripeId} and not ${l.shared ?? false})
       insert into links (tenant_id, stripe_type, stripe_id, hubspot_type, hubspot_id, shared, email_held_by, synced_hash, contact_id, synced_at, remembered)
       values (${tenantId}, ${stripeType}, ${stripeId}, ${hubspotType}, ${l.id}, ${l.shared ?? false}, ${l.emailHeldBy ?? null},
         ${emailHash(l.held)}, ${l.contactId ?? null}, ${clock.now()}, ${remembered && JSON.stringify(remembered)}::text::json)
@@ -471,10 +497,9 @@ export function createHandlers(deps: EngineDeps) {
 
   /** Writes the customer to its contact, and finds that contact first when it has none of its own. */
   async function place(
-    c: Clients, tenantId: TenantId, customer: StripeCustomer, link: Link | undefined, doc: MappingDoc,
+    c: Clients, tenantId: TenantId, customer: StripeCustomer, link: Link | undefined, doc: MappingDoc, props: Record<string, string>,
   ): Promise<Place> {
     const { id } = customer;
-    const props = applyMapping(doc, customer);
     const email = doc.matchBy === 'email' ? customer.email?.toLowerCase() : undefined;
     let holderId: string | undefined;
     try {
@@ -531,8 +556,8 @@ export function createHandlers(deps: EngineDeps) {
   /** Resolves where the customer is now, or null for a deleted customer that has no contact. */
   async function syncCustomer(c: Clients, tenantId: TenantId, id: string): Promise<Place | null> {
     const customer = await c.stripe.getCustomer(id);
-    const link = await linkOf(tenantId, 'customer', id);
     if (customer.deleted) {
+      const link = await linkOf(tenantId, 'customer', id);
       const own = await ownContact(c, id);
       if (own) {
         await c.hubspot.update('contacts', own.id, { stripe_customer_deleted: 'true' });
@@ -552,29 +577,31 @@ export function createHandlers(deps: EngineDeps) {
       });
       return null;
     }
-    const doc = await activeDoc(tenantId, 'customer_to_contact');
-    const at = await place(c, tenantId, customer, link, doc).catch(fieldGone(tenantId, 'customer'));
+    const { doc, link, props } = await prepare(tenantId, 'customer_to_contact', 'customer', id, customer);
+    const at = await place(c, tenantId, customer, link, doc, props).catch(fieldGone(tenantId, 'customer'));
     // On another customer's contact nothing was written, so there is nothing to remember.
-    await note(tenantId, id, link, at, at.wrote ? whatBothHold(doc, applyMapping(doc, customer), at.wrote) : null);
+    await note(tenantId, id, link, at, at.wrote ? whatBothHold(doc, props, at.wrote) : null);
     return at;
   }
 
-  async function dealProps(c: Clients, tenantId: TenantId, pi: StripePaymentIntent, doc?: MappingDoc): Promise<Record<string, string>> {
-    // A refund shows on the charge, not on the payment intent: the deal carries what is left.
+  /** The payment with what is left of its amount. A refund shows on the charge, not on the payment intent. */
+  const afterRefunds = async (c: Clients, pi: StripePaymentIntent): Promise<StripePaymentIntent> => {
     const refunded = pi.latest_charge ? (await c.stripe.getCharge(pi.latest_charge)).amount_refunded : 0;
-    return applyMapping(doc ?? (await activeDoc(tenantId, 'payment_to_deal')), { ...pi, amount: pi.amount - refunded });
-  }
+    return { ...pi, amount: pi.amount - refunded };
+  };
+
+  const dealProps = async (c: Clients, tenantId: TenantId, pi: StripePaymentIntent, doc?: MappingDoc): Promise<Record<string, string>> =>
+    applyMapping(doc ?? (await activeDoc(tenantId, 'payment_to_deal')), await afterRefunds(c, pi));
 
   async function syncPayment(c: Clients, tenantId: TenantId, id: string): Promise<void> {
     const pi = await c.stripe.getPaymentIntent(id);
     if (pi.status !== 'succeeded') return;
-    const doc = await activeDoc(tenantId, 'payment_to_deal');
-    const props = await dealProps(c, tenantId, pi, doc);
+    const { doc, link, props } = await prepare(tenantId, 'payment_to_deal', 'payment_intent', id, await afterRefunds(c, pi));
     const wrote = await c.hubspot.upsert('deals', 'stripe_payment_intent_id', id, props)
       .catch(fieldGone(tenantId, 'payment_intent'));
     const dealId = wrote.id;
     const remembered = whatBothHold(doc, props, wrote);
-    let on = (await linkOf(tenantId, 'payment_intent', id))?.contactId ?? null;
+    let on = link?.contactId ?? null;
     const save = (contactId: string | null) =>
       withTenant(sql, tenantId, (tx) => saveLink(tx, tenantId, 'payment_intent', id, 'deals', { id: dealId, contactId }, remembered));
     await save(on);
