@@ -368,7 +368,7 @@ With two ways on, the job of a customer does what `reconcile` says, once:
 
 1. It reads the customer, and its contact with every mapped field.
 2. It writes to HubSpot what differs there, saves the link, and then writes to Stripe what differs there. A job that finds nothing
-   to change costs those two reads.
+   to change costs those two reads, when the customer has a contact of its own.
 3. It remembers what both sides hold. Of a field that it wrote, HubSpot's side is HubSpot's answer. Of any other it is the contact as it
    was read, because the answer can have what a person typed in between, and that is still to be seen as a change.
 
