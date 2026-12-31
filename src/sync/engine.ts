@@ -2,13 +2,15 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } from 'node:crypto';
 import { ProviderError } from '../core/types.ts';
 import type {
-  Attempt, Clock, ErrorClass, Evidence, Flow, HubSpotClient, HubSpotObject, HubSpotObjectType, HubSpotProperty, HttpResponse, MappingDoc, Provider, StripeClient,
-  StripeCustomer, StripeEvent, StripePaymentIntent, SyncEngine, TenantId, Transport,
+  Attempt, Clock, ErrorClass, Evidence, FieldMap, Flow, HubSpotClient, HubSpotObject, HubSpotObjectType, HubSpotProperty, HttpResponse, MappingDoc,
+  Provider, StripeClient, StripeCustomer, StripeCustomerChange, StripeEvent, StripePaymentIntent, SyncEngine, TenantId, Transport,
 } from '../core/types.ts';
 import { withSystem, withTenant } from '../db/pool.ts';
 import type { Sql, Tx } from '../db/pool.ts';
 import { aboutMissing, diagnose } from '../diagnosis/diagnose.ts';
-import { applyMapping, defaultMappings, oneWay } from '../mapping/mapping.ts';
+import { applyMapping, CHANGEABLE, defaultMappings, oneWay, read } from '../mapping/mapping.ts';
+import { reconcile } from '../mapping/reconcile.ts';
+import type { Owner, Policy, Reconciled } from '../mapping/reconcile.ts';
 import { createHubSpotClient } from '../providers/hubspot.ts';
 import { createStripeClient } from '../providers/stripe.ts';
 import { verifyStripeSignature } from '../providers/webhook.ts';
@@ -177,7 +179,8 @@ export async function provisionTenant(
 /**
  * Nothing but timeouts from HubSpot can be an outage or answers lost on the way back. The next answer
  * tells which, so diagnosis waits for one, but not for ever. While a stopped worker holds the test call nobody asks:
- * that silence is ours, and the minute starts again after it (`held`). Stripe is only read from: nothing to wait for.
+ * that silence is ours, and the minute starts again after it (`held`). Of Stripe it is no question: after a write without an
+ * answer the next try asks Stripe itself (wentThrough).
  */
 function undecided(attempts: Attempt[], provider: Provider, now: Date, held: boolean): boolean {
   if (provider === 'stripe') return false;
@@ -264,12 +267,18 @@ interface Link {
 /**
  * Where a customer ended up. `emailHeldBy` is the other contact that has its email, and `held` the email seen on that
  * one. `behind` is the customer whose contact it shares although the email they have in common is not on that contact
- * yet. `email` is what its own contact has now, when that is known. `wrote` is HubSpot's answer to the write to its own contact.
+ * yet. `email` is what its own contact has now, when that is known. `remembered` is what both sides hold of its own contact.
+ * With two ways on, `waiting` is what waits for a person, and `toStripe` what Stripe is still to get.
  */
 interface Place {
   id: string; shared: boolean; emailHeldBy?: string; held?: string | null; behind?: string; email?: string | null;
-  wrote?: Wrote;
+  remembered?: Remembered; waiting?: Reconciled['ask']; toStripe?: ToStripe;
 }
+/**
+ * Writes a customer to a contact and says what both hold then: to the one with this HubSpot id, or to its own (null), which
+ * is made when there is none. `takenOver`: the contact was a customer's that is deleted. `withoutEmail`: another one has it.
+ */
+type Write = (contact: string | null, how?: { takenOver?: boolean; withoutEmail?: boolean }) => Promise<Place>;
 /** HubSpot's answer to a write: what the record has, since when by HubSpot's clock, and whether the write made it. */
 type Wrote = Pick<HubSpotObject, 'properties' | 'updatedAt'> & { created?: boolean };
 /** What we need to know about a contact to tell whose it is. */
@@ -280,8 +289,19 @@ const LOOK_UP_MAX = 10;
  * What each side held at the last sync, by HubSpot property. Stripe's values as the mapping gives them; '' is empty.
  * `at`: when HubSpot stored that sync's write, by HubSpot's own clock. `removed`: the fields that its answer left out, which
  * are empty or removed, and those removed since. They are '' here until it was read what they held at that time.
+ * `left`, with two ways on: the fields in which the contact has what its earlier, deleted customer left there.
  */
-interface Remembered { at?: string; stripe: Record<string, string>; hubspot: Record<string, string>; removed?: string[] }
+interface Remembered { at?: string; stripe: Record<string, string>; hubspot: Record<string, string>; removed?: string[]; left?: string[] }
+
+/** How a customer syncs two ways, and its writes under way: noted before the call, so the next try can ask whether they went through. */
+interface TwoWays { settings: Record<string, Owner>; policy: Policy; toHubspot: ToHubspot | null; toStripe: ToStripe | null }
+/**
+ * A write to a contact, or a contact to be made (null). `at`: when the contact last changed as it was read before, by HubSpot's
+ * clock. `before` and `after`: what both sides hold when it did not go through, and when it did.
+ */
+interface ToHubspot { contact: string | null; at: string; values: Record<string, string>; before: Remembered | null; after: Remembered }
+/** A write to the customer. `since`: when it was noted, in seconds. What both hold when it did not go through is on the link. */
+interface ToStripe { change: StripeCustomerChange; key: string; since: number; after: Remembered }
 const emailHash = (email: string | null | undefined) => (email ? createHash('sha256').update(email.toLowerCase()).digest('hex') : null);
 
 /** SQL for the time of a link's last write by HubSpot's clock. By ours when HubSpot gave none, or from before it was kept (migration 017). */
@@ -300,9 +320,15 @@ const quoted = (field: string) => JSON.stringify(field).replace(/[.*+?^${}()|[\]
 const namedRemoved = (field: string) => String.raw`"removed": ?\[[^\]]*${quoted(field)}`;
 const knownEmpty = (field: string) => String.raw`"hubspot": ?\{[^}]*${quoted(field)}: ?""`;
 
-/** What is stored: without `removed` when there is none. */
-const remembering = ({ at, stripe, hubspot }: Remembered, removed: string[]): Remembered =>
-  ({ ...(at ? { at } : {}), stripe, hubspot, ...(removed.length ? { removed } : {}) }); // wroteAt looks for `at` in front
+/** What is stored: without `removed` or `left` when there is none. */
+const remembering = ({ at, stripe, hubspot, left }: Remembered, removed: string[]): Remembered => ({
+  ...(at ? { at } : {}), stripe, hubspot, ...(removed.length ? { removed } : {}), ...(left?.length ? { left } : {}), // wroteAt looks for `at` in front
+});
+/** HubSpot's time of a change, as it is remembered. Undefined when it gave none. */
+const timeOf = (updatedAt: string): string | undefined => {
+  const at = new Date(updatedAt);
+  return Number.isNaN(at.getTime()) ? undefined : at.toISOString();
+};
 
 /** Stores what these links remember now, except where that was changed after `was` was read. */
 const rewrite = (tx: Tx, rows: { id: string; was: string; now: Remembered }[]) => tx`
@@ -351,12 +377,14 @@ export async function unlessGone<T>(call: Promise<T>): Promise<T | undefined> {
 /** What a job does for one record. The go-live test run uses these too, so it proves the real path. */
 export function createHandlers(deps: EngineDeps) {
   const { sql, clock } = deps;
-  const docIn = async (tx: Tx, flow: Flow): Promise<MappingDoc> => {
-    const [row] = await tx<{ doc: MappingDoc }[]>`select doc from mappings where flow = ${flow} and active order by version desc limit 1`;
+  const rulesIn = async (tx: Tx, flow: Flow) => {
+    const [row] = await tx<{ doc: MappingDoc; twoWay: boolean; settings: Record<string, Owner>; policy: Policy }[]>`
+      select m.doc, t.two_way as "twoWay", t.field_settings as settings, t.clash_rule as policy
+      from mappings m join tenants t on t.id = m.tenant_id where m.flow = ${flow} and m.active order by m.version desc limit 1`;
     if (!row) throw new Error(`no active mapping for ${flow}`);
-    return row.doc;
+    return row;
   };
-  const activeDoc = (tenantId: TenantId, flow: Flow) => withTenant(sql, tenantId, (tx) => docIn(tx, flow));
+  const activeDoc = async (tenantId: TenantId, flow: Flow) => (await withTenant(sql, tenantId, (tx) => rulesIn(tx, flow))).doc;
   const linkOf = async (tenantId: TenantId, stripeType: string, stripeId: string): Promise<Link | undefined> => {
     const [row] = await withTenant(sql, tenantId, (tx) => tx<Link[]>`
       select hubspot_id as id, shared, contact_id as "contactId", remembered from links
@@ -366,11 +394,21 @@ export function createHandlers(deps: EngineDeps) {
   /**
    * What to write for a record, its mapping and its link. The fields that get a value are noted before the call, beside the ones of
    * earlier tries that nobody noted an answer to: HubSpot may have those values, so they are emptied if Stripe has none now.
+   * Of a customer with two ways on nothing is decided or noted yet: its contact is still to be read (bothWays).
    */
   const prepare = (
     tenantId: TenantId, flow: Flow, stripeType: string, stripeId: string, source: unknown,
-  ): Promise<{ doc: MappingDoc; link: Link | undefined; props: Record<string, string> }> => withTenant(sql, tenantId, async (tx) => {
-    const doc = await docIn(tx, flow);
+  ): Promise<{ doc: MappingDoc; link: Link | undefined; props: Record<string, string>; two?: TwoWays }> => withTenant(sql, tenantId, async (tx) => {
+    const { doc, twoWay, settings, policy } = await rulesIn(tx, flow);
+    if (twoWay && flow === 'customer_to_contact') {
+      const [row] = await tx<(Link & Pick<TwoWays, 'toHubspot' | 'toStripe'>)[]>`
+        select l.hubspot_id as id, l.shared, l.contact_id as "contactId", l.remembered, s.to_hubspot as "toHubspot", s.to_stripe as "toStripe"
+        from (select ${stripeType}::text as type, ${stripeId}::text as id) x
+        left join links l on l.stripe_type = x.type and l.stripe_id = x.id
+        left join sending s on s.stripe_type = x.type and s.stripe_id = x.id`;
+      const { toHubspot, toStripe, ...link } = row!;
+      return { doc, link: link.id ? link : undefined, props: {}, two: { settings, policy, toHubspot, toStripe } };
+    }
     const [row] = await tx<(Link & { sent: string[] })[]>`
       with s as (
         insert into sending (tenant_id, stripe_type, stripe_id, fields)
@@ -384,19 +422,20 @@ export function createHandlers(deps: EngineDeps) {
   });
   const saveLink = async (
     tx: Tx, tenantId: TenantId, stripeType: string, stripeId: string, hubspotType: string,
-    l: { id: string; shared?: boolean; emailHeldBy?: string | null; held?: string | null; contactId?: string | null },
+    l: { id: string; shared?: boolean; emailHeldBy?: string | null; held?: string | null; contactId?: string | null; waiting?: Reconciled['ask'] },
     remembered: Remembered | null,
   ): Promise<void> => {
     // On another customer's contact nothing was written, so what this one sends stays noted until it has a contact of its own.
     await tx`
       with noted as (delete from sending
         where tenant_id = ${tenantId} and stripe_type = ${stripeType} and stripe_id = ${stripeId} and not ${l.shared ?? false})
-      insert into links (tenant_id, stripe_type, stripe_id, hubspot_type, hubspot_id, shared, email_held_by, synced_hash, contact_id, synced_at, remembered)
+      insert into links (tenant_id, stripe_type, stripe_id, hubspot_type, hubspot_id, shared, email_held_by, synced_hash, contact_id, synced_at, remembered, waiting)
       values (${tenantId}, ${stripeType}, ${stripeId}, ${hubspotType}, ${l.id}, ${l.shared ?? false}, ${l.emailHeldBy ?? null},
-        ${emailHash(l.held)}, ${l.contactId ?? null}, ${clock.now()}, ${remembered && JSON.stringify(remembered)}::text::json)
+        ${emailHash(l.held)}, ${l.contactId ?? null}, ${clock.now()}, ${remembered && JSON.stringify(remembered)}::text::json,
+        ${l.waiting?.length ? JSON.stringify(l.waiting) : null}::text::json)
       on conflict (tenant_id, stripe_type, stripe_id) do update set hubspot_id = excluded.hubspot_id, shared = excluded.shared,
         email_held_by = excluded.email_held_by, synced_hash = excluded.synced_hash, contact_id = excluded.contact_id,
-        synced_at = excluded.synced_at, remembered = excluded.remembered`;
+        synced_at = excluded.synced_at, remembered = excluded.remembered, waiting = excluded.waiting`;
   };
 
   /**
@@ -409,9 +448,8 @@ export function createHandlers(deps: EngineDeps) {
     const fields = doc.fields.map((f) => f.to);
     const all = (from: Record<string, string | null>) =>
       Object.fromEntries(fields.map((to) => [to, (Object.hasOwn(from, to) ? from[to] : null) ?? '']));
-    const at = new Date(wrote.updatedAt);
     return remembering(
-      { at: Number.isNaN(at.getTime()) ? undefined : at.toISOString(), stripe: all(props), hubspot: all(wrote.properties) },
+      { at: timeOf(wrote.updatedAt), stripe: all(props), hubspot: all(wrote.properties) },
       wrote.created ? [] : fields.filter((to) => !Object.hasOwn(wrote.properties, to)),
     );
   };
@@ -454,12 +492,139 @@ export function createHandlers(deps: EngineDeps) {
    * Puts a customer on the contact that already has its email. When that contact is the copy of another live
    * customer nothing is written: they are one person to HubSpot, and the first customer's details stand.
    */
-  async function useHolder(c: Clients, id: string, holder: HubSpotObject, props: Record<string, string>): Promise<Place> {
+  async function useHolder(id: string, holder: HubSpotObject, write: Write): Promise<Place> {
     const { stripe_customer_id: owner, stripe_customer_deleted: gone } = holder.properties;
     if (owner && owner !== id && gone !== 'true') return { id: holder.id, shared: true };
-    const wrote = await c.hubspot.update('contacts', holder.id, gone === 'true' ? { ...props, stripe_customer_deleted: 'false' } : props);
-    return { id: holder.id, shared: false, email: props.email, wrote };
+    return write(holder.id, { takenOver: gone === 'true' });
   }
+
+  /** How a one-way customer is written: what Stripe has, whatever the contact has. */
+  const oneWayOnly = (c: Clients, id: string, doc: MappingDoc, props: Record<string, string>): Write => async (contact, how = {}) => {
+    const { email, ...rest } = props;
+    const values = { ...(how.withoutEmail ? rest : props), ...(how.takenOver ? { stripe_customer_deleted: 'false' } : {}) };
+    const wrote = contact ? await c.hubspot.update('contacts', contact, values) : await c.hubspot.upsert('contacts', 'stripe_customer_id', id, values);
+    return { id: contact ?? wrote.id, shared: false, email, remembered: whatBothHold(doc, props, wrote) };
+  };
+
+  /** Whether a write to Stripe that got no answer was carried out: the customer has it all, or had since, by Stripe's log. */
+  // ponytail: goes through all customers' changes since then. Stripe's clock may be five seconds behind ours.
+  async function wentThrough(c: Clients, customer: StripeCustomer, { change, since }: ToStripe): Promise<boolean> {
+    const paths = CHANGEABLE.filter((path) => read(change, path) !== undefined);
+    const has = (x: unknown) => paths.every((path) => (read(x, path) ?? '') === read(change, path));
+    if (has(customer)) return true;
+    for (let after: string | undefined; ;) {
+      const page = await c.stripe.listEvents({ types: ['customer.updated'], createdGte: since - 5, startingAfter: after, limit: 100 });
+      if (page.data.some((e) => e.data.object.id === customer.id && has(e.data.object))) return true;
+      if (!page.has_more || !page.data.length) return false;
+      after = page.data.at(-1)!.id;
+    }
+  }
+
+  /**
+   * How a customer with two ways on is written. The contact is read as it is now, `reconcile` decides about both sides, and only
+   * what differs is written: HubSpot's part here, Stripe's by syncCustomer once the link is saved. A write is noted before its
+   * call. When a try finds one that nobody noted an answer to, it finds out whether it went through, from what the contact
+   * held since, so that a person's change after our write is not taken for one before it.
+   */
+  const bothWays = (c: Clients, tenantId: TenantId, customer: StripeCustomer, doc: MappingDoc, link: Link | undefined, two: TwoWays): Write => async (contactId, how = {}) => {
+    const { id } = customer;
+    const names = doc.fields.map((f) => f.to);
+    const readContact = (key: string, by?: string) =>
+      c.hubspot.get('contacts', key, [...new Set([...names, ...Object.keys(doc.constants ?? {}), ...HOLDER])], by);
+    const send = <T>(w: ToHubspot, call: () => Promise<T>): Promise<T> => withTenant(sql, tenantId, (tx) => tx`
+      insert into sending (tenant_id, stripe_type, stripe_id, fields, to_hubspot)
+      values (${tenantId}, 'customer', ${id}, ${Object.keys(w.values).filter((f) => w.values[f])}::text[], ${JSON.stringify(w)}::text::json)
+      on conflict (tenant_id, stripe_type, stripe_id) do update set to_hubspot = excluded.to_hubspot,
+        fields = array(select distinct unnest(sending.fields || excluded.fields))`).then(call);
+
+    const contact = contactId ? await readContact(contactId)
+      : (link && !link.shared ? await unlessGone(readContact(link.id)) : undefined) ?? await unlessGone(readContact(id, 'stripe_customer_id'));
+    if (!contact) {
+      // Made, the first time or again: it gets all that Stripe has, whoever may change a field later.
+      const props = applyMapping(doc, customer);
+      const after = whatBothHold(doc, props, { properties: props, updatedAt: '', created: true });
+      const wrote = await send({ contact: null, at: '', values: props, before: null, after }, () => c.hubspot.upsert('contacts', 'stripe_customer_id', id, props));
+      return { id: wrote.id, shared: false, email: props.email, remembered: whatBothHold(doc, props, wrote) };
+    }
+
+    const now = contact.properties;
+    const there = (f: string) => Object.hasOwn(now, f); // HubSpot leaves out a field that it does not have, and gives an empty one as null
+    const known = link && !link.shared && link.id === contact.id;
+    const sent = two.toHubspot && (two.toHubspot.contact ?? (now.stripe_customer_id === id && contact.id)) === contact.id ? two.toHubspot : null;
+    const asked = known ? two.toStripe : null;
+    const bases = [known ? link.remembered : null, sent?.before, sent?.after, asked?.after].filter((r) => !!r);
+    // The history is read only where the values of now do not say enough: after a write without an answer, of a field that was
+    // away, and of one that is empty now and was not: a person emptied it, or it was made anew and is empty on every contact.
+    const doubt = names.concat(Object.keys(sent?.values ?? {})).filter((f, i, all) => all.indexOf(f) === i && there(f) && (
+      (sent?.contact && Object.hasOwn(sent.values, f)) || bases.some((r) => r.removed?.includes(f) || (!now[f] && r.hubspot[f]))));
+    const past = doubt.length ? (await c.hubspot.getHistory('contacts', [contact.id], doubt))[0]?.propertiesWithHistory ?? {} : {};
+    const written = sent ? Object.keys(sent.values).filter(there) : [];
+    const arrived = !!sent && (!sent.contact || (written.length > 0 && written.every((f) =>
+      past[f]?.some((v) => Date.parse(v.timestamp) > Date.parse(sent.at) && v.value.toLowerCase() === sent.values[f]!.toLowerCase()))));
+    const through = !!asked && await wentThrough(c, customer, asked);
+    const base = how.takenOver ? null : arrived ? sent!.after : through ? asked!.after : sent ? sent.before : known ? link.remembered : null;
+    if (base) {
+      for (const f of names.filter(there)) {
+        if (base.removed?.includes(f)) base.hubspot[f] = heldAt(past[f] ?? [], new Date(base.at ?? 0));
+        if (!now[f] && base.hubspot[f] && !past[f]?.length) base.hubspot[f] = '';
+      }
+    }
+
+    // What a deleted customer left on the contact is not this one's: it is not brought to Stripe until a person changes it.
+    const sameSource = (f: FieldMap) => doc.fields.filter((g) => g.from === f.from);
+    const isLeft = (f: FieldMap) => how.takenOver || (sameSource(f).some((g) => base?.left?.includes(g.to))
+      && sameSource(f).every((g) => (now[g.to] ?? '') === base!.hubspot[g.to]));
+    const left = doc.fields.filter(isLeft).map((f) => f.to);
+    const settings = Object.fromEntries(Object.entries(two.settings).filter(([f]) => !left.includes(f)));
+    const { toStripe: change, toHubspot: values, remember, ask } = reconcile(doc, settings, two.policy, base, customer, now);
+    const after: Remembered = { at: timeOf(contact.updatedAt), ...remember };
+    const missing = names.filter((f) => !there(f));
+    const ofStripe = oneWay(doc, customer, base);
+    // With one half of a name away the other half was not decided either. Were it, with the missing half empty, the job waits too.
+    const would = reconcile(doc, settings, two.policy, base, customer, { ...now, ...Object.fromEntries(missing.map((f) => [f, ''])) });
+    const undecided = would.toStripe.name !== change.name || would.ask.length > ask.length
+      || Object.keys(would.toHubspot).some((f) => !Object.hasOwn(values, f));
+    for (const f of missing) {
+      // HubSpot refuses a field that it does not have, which raises the incident, and the job waits for the field.
+      if (Object.hasOwn(ofStripe, f)) values[f] = ofStripe[f]!;
+      else if (undecided) values[f] = '';
+      after.hubspot[f] = '';
+      after.stripe[f] ??= '';
+    }
+    for (const f of left) {
+      after.stripe[f] ??= '';
+      after.hubspot[f] ??= now[f] ?? '';
+    }
+    after.left = left.filter((f) => !after.stripe[f] && after.hubspot[f]);
+    if (how.takenOver) values.stripe_customer_deleted = 'false';
+    if (how.withoutEmail) {
+      delete values.email;
+      after.hubspot.email = now.email ?? '';
+    }
+
+    // What both hold while Stripe has not got its part: what goes there still counts as before.
+    const half: Remembered = { ...after, stripe: { ...after.stripe }, hubspot: { ...after.hubspot } };
+    for (const { to } of doc.fields.filter((f) => read(change, f.from) !== undefined)) {
+      delete half.stripe[to];
+      if (base && Object.hasOwn(base.stripe, to)) half.stripe[to] = base.stripe[to]!;
+      if (Object.hasOwn(values, to)) continue;
+      delete half.hubspot[to];
+      if (base && Object.hasOwn(base.hubspot, to)) half.hubspot[to] = base.hubspot[to]!;
+    }
+    if (Object.keys(values).length) {
+      const wrote = await send({ contact: contact.id, at: contact.updatedAt, values, before: base, after: remembering(half, missing) },
+        () => c.hubspot.update('contacts', contact.id, values));
+      // Of the other fields the contact as it was read counts: the answer can have what a person typed since, which is still to be seen.
+      for (const f of names.filter((x) => Object.hasOwn(values, x))) after.hubspot[f] = half.hubspot[f] = wrote.properties[f] ?? '';
+      after.at = half.at = timeOf(wrote.updatedAt);
+    }
+    // The same change under the same key, so that Stripe makes it once. One that went through and is wanted again is another change.
+    const again = asked && !through && JSON.stringify(asked.change) === JSON.stringify(change) ? asked : null;
+    const toStripe = Object.keys(change).length ? {
+      change, key: again?.key ?? randomUUID(), since: again?.since ?? Math.floor(clock.now().getTime() / 1000), after: remembering(after, missing),
+    } : undefined;
+    return { id: contact.id, shared: false, email: values.email ?? now.email, remembered: remembering(half, missing), waiting: ask, toStripe };
+  };
 
   /**
    * No contact has this email, but a customer with a contact of its own may have just changed to it. That one goes
@@ -470,7 +635,7 @@ export function createHandlers(deps: EngineDeps) {
   // still end as an EMAIL_CONFLICT. Only the newest 100 customers with the email are looked at, and of those without a
   // contact of their own on file only LOOK_UP_MAX.
   async function shareWithChanged(
-    c: Clients, tenantId: TenantId, id: string, email: string, on: string | null, props: Record<string, string>,
+    c: Clients, tenantId: TenantId, id: string, email: string, on: string | null, write: Write,
   ): Promise<Place | null> {
     const same = (await c.stripe.listCustomers({ email, limit: 100 })).data.map((x) => x.id).filter((x) => x !== id);
     const links = await withTenant(sql, tenantId, (tx) => tx<{ customer: string; contact: string; shared: boolean; heldBy: string | null; held: string | null }[]>`
@@ -484,7 +649,7 @@ export function createHandlers(deps: EngineDeps) {
       const at = await unlessGone(c.hubspot.get('contacts', contact, HOLDER));
       if (!at) continue; // someone removed or merged it in HubSpot: nothing to share, the new customer goes on without it
       const holder = heldBy && !written(at) ? await unlessGone(c.hubspot.get('contacts', heldBy, HOLDER)) : undefined;
-      if (holder && written(holder)) return useHolder(c, id, holder, props);
+      if (holder && written(holder)) return useHolder(id, holder, write);
       // That customer still waits for an email itself, and nothing has changed there: asking it again would only make it ask back.
       if (holder && emailHash(holder.properties.email) === held) return { id: contact, shared: true };
       return share(customer, contact, at);
@@ -499,7 +664,7 @@ export function createHandlers(deps: EngineDeps) {
 
   /** Writes the customer to its contact, and finds that contact first when it has none of its own. */
   async function place(
-    c: Clients, tenantId: TenantId, customer: StripeCustomer, link: Link | undefined, doc: MappingDoc, props: Record<string, string>,
+    c: Clients, tenantId: TenantId, customer: StripeCustomer, link: Link | undefined, doc: MappingDoc, write: Write,
   ): Promise<Place> {
     const { id } = customer;
     const email = doc.matchBy === 'email' ? customer.email?.toLowerCase() : undefined;
@@ -512,13 +677,12 @@ export function createHandlers(deps: EngineDeps) {
         let at: Place | null;
         if (holder?.properties.email?.toLowerCase() === email) {
           holderId = holder.id;
-          at = await useHolder(c, id, holder, props);
-        } else at = await shareWithChanged(c, tenantId, id, customer.email!, link?.id ?? null, props);
+          at = await useHolder(id, holder, write);
+        } else at = await shareWithChanged(c, tenantId, id, customer.email!, link?.id ?? null, write);
         // A customer with a contact of its own does not leave it for another one's.
         if (at && !(at.shared && (await ownContact(c, id)))) return at;
       }
-      const contact = await c.hubspot.upsert('contacts', 'stripe_customer_id', id, props);
-      return { id: contact.id, shared: false, email: props.email, wrote: contact };
+      return await write(null);
     } catch (e) {
       if (!email || !(e instanceof ProviderError) || e.errorClass !== 'conflict') throw e;
       holderId ??= (e.detail as { existingId?: string } | undefined)?.existingId;
@@ -526,24 +690,28 @@ export function createHandlers(deps: EngineDeps) {
       const own = await ownContact(c, id);
       const holder = await unlessGone(c.hubspot.get('contacts', holderId, HOLDER));
       if (!holder) throw e; // removed this very moment: the next try finds the email free
-      if (!own) return useHolder(c, id, holder, props);
+      if (!own) return useHolder(id, holder, write);
       // Two contacts exist and only a person can say whether they are one. Everything but the email is written.
-      const { email: _, ...rest } = props;
-      const wrote = await c.hubspot.update('contacts', own.id, rest);
-      return { id: own.id, shared: false, emailHeldBy: holderId, held: holder.properties.email, email: own.properties.email, wrote };
+      return { ...await write(own.id, { withoutEmail: true }), emailHeldBy: holderId, held: holder.properties.email, email: own.properties.email };
     }
   }
 
-  /** Stores where a customer is now, and queues everything that depends on it. */
-  const note = (tenantId: TenantId, id: string, link: Link | undefined, at: Place, remembered: Remembered | null) =>
+  /** Stores where a customer is now, and queues everything that depends on it, its own job for `toStripe` when this is not that one. */
+  const note = (tenantId: TenantId, id: string, link: Link | undefined, at: Place, ownJob = false) =>
     withTenant(sql, tenantId, async (tx) => {
-      await saveLink(tx, tenantId, 'customer', id, 'contacts', at, remembered);
+      await saveLink(tx, tenantId, 'customer', id, 'contacts', at, at.remembered ?? null);
+      if (at.toStripe) {
+        await tx`
+          insert into sending (tenant_id, stripe_type, stripe_id, fields, to_stripe)
+          values (${tenantId}, 'customer', ${id}, '{}', ${JSON.stringify(at.toStripe)}::text::json)`;
+        if (!ownJob) await enqueue(tx, { tenantId, kind: 'customer', objectKey: id }, clock.now());
+      }
       // Its job may be done, waiting, or lost with its event. Once it has run, it wakes this customer again.
       if (at.behind) await enqueue(tx, { tenantId, kind: 'customer', objectKey: at.behind }, clock.now());
       if (!at.shared) {
         // It owns the contact now, so a customer that owned it before (deleted since) no longer does.
         await tx`
-          update links set shared = true, remembered = null where stripe_type = 'customer' and hubspot_id = ${at.id} and stripe_id <> ${id} and not shared`;
+          update links set shared = true, remembered = null, waiting = null where stripe_type = 'customer' and hubspot_id = ${at.id} and stripe_id <> ${id} and not shared`;
         await wakeOthers(tx, tenantId, at.id, id, at.email);
       }
       if (!link || link.id === at.id) return;
@@ -555,23 +723,26 @@ export function createHandlers(deps: EngineDeps) {
       await moveDeals(tx, tenantId, link.id);
     });
 
-  /** Resolves where the customer is now, or null for a deleted customer that has no contact. */
-  async function syncCustomer(c: Clients, tenantId: TenantId, id: string): Promise<Place | null> {
+  /**
+   * Resolves where the customer is now, or null for a deleted customer that has no contact. Only the customer's own job writes
+   * to Stripe. Any other, a payment's, would not come back here once the link is there, so it queues that job for it.
+   */
+  async function syncCustomer(c: Clients, tenantId: TenantId, id: string, ownJob = false): Promise<Place | null> {
     const customer = await c.stripe.getCustomer(id);
     if (customer.deleted) {
       const link = await linkOf(tenantId, 'customer', id);
       const own = await ownContact(c, id);
       if (own) {
         await c.hubspot.update('contacts', own.id, { stripe_customer_deleted: 'true' });
-        await note(tenantId, id, link, { id: own.id, shared: false }, null);
+        await note(tenantId, id, link, { id: own.id, shared: false });
         return { id: own.id, shared: false };
       }
       // It never had one, or uses another customer's: that is left alone. A contact that was removed is not made again.
       if (!link) return null;
       if (await unlessGone(c.hubspot.get('contacts', link.id, HOLDER))) {
         // Its own contact no longer names it, so what that one holds is no longer about this customer.
-        if (!link.shared) await withTenant(sql, tenantId, (tx) => tx`update links set remembered = null where stripe_type = 'customer' and stripe_id = ${id}`);
-        return link;
+        if (!link.shared) await withTenant(sql, tenantId, (tx) => tx`update links set remembered = null, waiting = null where stripe_type = 'customer' and stripe_id = ${id}`);
+        return { id: link.id, shared: link.shared };
       }
       await withTenant(sql, tenantId, async (tx) => {
         await tx`delete from links where stripe_type = 'customer' and stripe_id = ${id}`;
@@ -579,10 +750,18 @@ export function createHandlers(deps: EngineDeps) {
       });
       return null;
     }
-    const { doc, link, props } = await prepare(tenantId, 'customer_to_contact', 'customer', id, customer);
-    const at = await place(c, tenantId, customer, link, doc, props).catch(fieldGone(tenantId, 'customer'));
-    // On another customer's contact nothing was written, so there is nothing to remember.
-    await note(tenantId, id, link, at, at.wrote ? whatBothHold(doc, props, at.wrote) : null);
+    const { doc, link, props, two } = await prepare(tenantId, 'customer_to_contact', 'customer', id, customer);
+    const write = two ? bothWays(c, tenantId, customer, doc, link, two) : oneWayOnly(c, id, doc, props);
+    const at = await place(c, tenantId, customer, link, doc, write).catch(fieldGone(tenantId, 'customer'));
+    // On another customer's contact nothing was written, so there is nothing to remember, and nothing goes to Stripe.
+    await note(tenantId, id, link, at, ownJob);
+    if (at.toStripe && ownJob) {
+      const { change, key, after } = at.toStripe;
+      await c.stripe.updateCustomer(id, change, key);
+      await withTenant(sql, tenantId, (tx) => tx`
+        with noted as (delete from sending where stripe_type = 'customer' and stripe_id = ${id})
+        update links set remembered = ${JSON.stringify(after)}::text::json where stripe_type = 'customer' and stripe_id = ${id} and not shared`);
+    }
     return at;
   }
 
@@ -823,7 +1002,7 @@ export function createSyncEngine(deps: EngineDeps, tenants: TenantId[]): SyncEng
             await withTenant(sql, job.tenantId, (tx) =>
               tx`update connections set status = 'active' where provider = ${provider} and status = 'paused_outage'`);
           }
-        } else if (job.kind === 'customer') await syncCustomer(c, job.tenantId, job.objectKey);
+        } else if (job.kind === 'customer') await syncCustomer(c, job.tenantId, job.objectKey, true);
         else if (job.kind === 'payment') await syncPayment(c, job.tenantId, job.objectKey);
         else throw new Error(`unknown job kind ${job.kind}`);
         const flow = flowOf(job.kind);
