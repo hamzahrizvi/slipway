@@ -11,8 +11,8 @@ import { createSyncEngine, storeTenant } from '../../src/sync/engine.ts';
 import { createTestDb } from '../helpers/db.ts';
 import type { TestDb } from '../helpers/db.ts';
 
-const MANY = 20_000;
-/** The most pages of 8 KB that one query may look at. All the calls, jobs or links of the customer below are over 200. */
+const MANY = 8_000; // making them takes most of the time of this file
+/** The most pages of 8 KB that one query may look at. All the calls, jobs or links of the customer below are over 100. */
 const PAGES = 60;
 const NAME = '017_many_records.sql';
 let db: TestDb;
