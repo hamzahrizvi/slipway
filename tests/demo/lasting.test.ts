@@ -766,7 +766,9 @@ describe('two servers on one database', () => {
     const s = setup();
     const first = await s.start();
     await s.pass(MINUTE);
-    // It falls asleep with a payment in its hands, waiting for Stripe's answer.
+    // It falls asleep with a payment in its hands, waiting for Stripe's answer. The database measures that silence in real time,
+    // so from here on the servers' clock keeps up with the real one.
+    let real = Date.now();
     let answer: (() => void) | null = null;
     s.wire.stripe = async (req, next) => {
       if (/payment_intents/.test(req.url) && !answer) await new Promise<void>((done) => { answer = done; });
@@ -776,13 +778,21 @@ describe('two servers on one database', () => {
     for (const { deliveryId, request } of s.stripe.admin.dueDeliveries()) s.stripe.admin.reportDelivery(deliveryId, (await first.receive(request)).status);
     await expect.poll(() => answer, SOON).not.toBeNull();
     const had = by(s, first).length;
+    // How long the one that has the turn has said nothing, by the database's own clock. Nothing once nobody has it.
+    const silence = async () => (await db.admin<{ secs: number }[]>`
+      select extract(epoch from clock_timestamp() - a.state_change)::float8 as secs from pg_locks l join pg_stat_activity a using (pid)
+      where l.locktype = 'advisory' and l.objid = 733103 and l.granted and a.datname = current_database()`)[0]?.secs;
     const second = await s.beside();
-    const from = Date.now();
+    const from = s.clock.now().getTime();
     while (!by(s, second).length) {
-      expect(Date.now() - from).toBeLessThan(MINUTE);
-      s.clock.advance(5_000); // the second looks every 20 seconds
+      const silent = await silence();
+      expect(silent ?? 0).toBeLessThan(40);
+      expect(s.clock.now().getTime() - from).toBeLessThan(MINUTE); // the second looks every 20 seconds
+      const now = Date.now();
+      s.clock.advance(Math.max(1_000, now - real));
+      real = now;
       await second.beat();
-      await new Promise((done) => setTimeout(done, 1_000)); // the silence is measured by the database, on its own clock
+      if (silent !== undefined) await new Promise((done) => setTimeout(done, 1_000)); // only the silence has to be waited for
     }
     answer!();
     await s.pass(3 * MINUTE);
