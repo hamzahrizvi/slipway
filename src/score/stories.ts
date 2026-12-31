@@ -10,7 +10,7 @@ import { createWorld as realWorld, stopAnywhere } from '../lab/world.ts';
 import { dice, inLanes, liveFor, workload } from './run.ts';
 import type { CreateWorld } from './run.ts';
 
-export const LEFT_OUT = 'a value emptied in Stripe, an email changed to one that another contact has, changes made in HubSpot';
+export const LEFT_OUT = 'an email changed to one that another contact has, changes made in HubSpot';
 /** Stopping a worker is a step of its own: it happens once, there is nothing to switch off. */
 const SWITCHES = (Object.keys(FAULT_TRUTH) as FaultId[]).filter((f) => f !== 'worker_crash');
 

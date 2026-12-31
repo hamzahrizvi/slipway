@@ -42,7 +42,7 @@ test('tenant A cannot write a row for tenant B, or change one', async () => {
 test('with no tenant set, zero rows are visible', async () => {
   // Also after the same connections have been used for a tenant: the setting must not stick.
   await Promise.all(Array.from({ length: 8 }, () => withTenant(db.sql, a, (tx) => tx`select 1 from links`)));
-  for (const table of ['tenants', 'connections', 'mappings', 'inbox_events', 'jobs', 'links', 'attempts', 'incidents', 'gate_results', 'audit_log', 'imports']) {
+  for (const table of ['tenants', 'connections', 'mappings', 'inbox_events', 'jobs', 'links', 'attempts', 'incidents', 'gate_results', 'audit_log', 'imports', 'sending']) {
     expect(await db.sql`select 1 from ${db.sql(table)}`, table).toHaveLength(0);
   }
 });

@@ -14,6 +14,8 @@ export function checkWorld(world: World): WorldCheck {
 
   const alive = new Set(s.customers.filter((c) => !c.deleted).map((c) => c.id));
   const lower = (v: string | null | undefined) => v?.toLowerCase();
+  const same = (field: string, a: string | null | undefined, b: string | undefined) => (field === 'email' ? lower(a) === lower(b) : a === b);
+  const events = Map.groupBy(s.events, (e) => e.data.object.id);
 
   for (const c of s.customers) {
     const found = h.contacts.filter((o) => o.properties.stripe_customer_id === c.id);
@@ -28,9 +30,14 @@ export function checkWorld(world: World): WorldCheck {
       continue;
     }
     contactOf.set(c.id, found[0]!.id);
-    for (const [k, v] of Object.entries(applyMapping(docs.customer_to_contact, c))) {
+    const want = applyMapping(docs.customer_to_contact, c);
+    for (const { to: k } of docs.customer_to_contact.fields) {
       const got = found[0]!.properties[k];
-      if (k === 'email' ? lower(got) !== lower(v) : got !== v) out.mismatched.push(`${c.id}.${k}`);
+      // Empty in Stripe: HubSpot may have what a person typed there, or an earlier owner of the contact left, but not what
+      // this customer once had itself.
+      const wrong = want[k] !== undefined ? !same(k, got, want[k])
+        : got && events.get(c.id)?.some((e) => same(k, got, applyMapping(docs.customer_to_contact, e.data.object)[k]));
+      if (wrong) out.mismatched.push(`${c.id}.${k}`);
     }
   }
   for (const o of h.contacts) {

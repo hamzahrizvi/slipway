@@ -35,10 +35,10 @@ it('every mapped field is remembered as each side has it, an empty one included'
   const deal = { stripe_payment_intent_id: p.id, amount: '40.00', deal_currency_code: 'EUR', dealname: 'Order 1', closedate: String(p.created * 1000) };
   expect((await remembered(db, w))[p.id]).toEqual({ stripe: deal, hubspot: deal });
 
-  // Emptied in Stripe is told apart from never filled: Stripe's side is '' now, HubSpot still has the old value.
+  // Emptied in Stripe is told apart from never filled: the last name is '' on both sides now, the phone only in Stripe.
   s.updateCustomer(c.id, { name: 'Ines' });
   await w.settle();
-  expect((await remembered(db, w))[c.id]).toMatchObject({ stripe: { lastname: '' }, hubspot: { lastname: 'Varga' } });
+  expect((await remembered(db, w))[c.id]).toMatchObject({ stripe: { lastname: '', phone: '' }, hubspot: { lastname: '', phone: '555-0199' } });
   expect(await remembered(db, w)).toEqual(held(w));
 }, 60_000);
 
