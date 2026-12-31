@@ -2,6 +2,12 @@ import type { AttemptSink, Clock, HttpRequest, HubSpotClient, HubSpotObject, Hub
 import { call } from './http.ts';
 import type { Api } from './http.ts';
 
+/** HubSpot's name for the time a contact last changed. */
+const CHANGED = 'lastmodifieddate';
+const changedAt = (o: HubSpotObject | undefined) => Date.parse(o?.properties[CHANGED] ?? '');
+/** HubSpot's search is some seconds behind its records, and its clock need not agree with ours. */
+const SEARCH_BEHIND_MS = 60_000;
+
 export function createHubSpotClient(opts: {
   transport: Transport;
   token: string | (() => string);
@@ -54,6 +60,52 @@ export function createHubSpotClient(opts: {
           limit: 10,
         }, undefined, [propertyName, ...(properties ?? [])])
       ).results,
+    async *changedContacts(since, properties) {
+      type Page = { results: HubSpotObject[]; paging?: { next?: { after: string } } };
+      let next = opts.clock.now().getTime() - SEARCH_BEHIND_MS;
+      // A search ends at 10,000 results, so each page is a new search from the time of the last contact before it. Only among
+      // contacts that share that one time it goes on by number.
+      // ponytail: more than about 9,800 contacts with one time end in HubSpot's 400. Page those by hs_object_id if it happens.
+      let from = since.getTime();
+      let after = 0;
+      let wentBack = false;
+      let given = new Set<string>(); // of the contacts changed at `from`
+      const isGiven = (o: HubSpotObject | undefined) => changedAt(o) === from && given.has(o!.id);
+      for (;;) {
+        const { results, paging } = await call<Page>(api, 'POST', '/crm/v3/objects/contacts/search', {
+          body: JSON.stringify({
+            filterGroups: [{ filters: [{ propertyName: CHANGED, operator: 'GTE', value: String(from) }] }],
+            sorts: [{ propertyName: CHANGED, direction: 'ASCENDING' }],
+            properties: [CHANGED, ...properties],
+            limit: 200,
+            after: String(after),
+          }),
+          properties: [CHANGED, ...properties],
+          rejects: (d) => !Array.isArray((d as Partial<Page> | null | undefined)?.results),
+        });
+        // A page by number begins with the last contact of the one before. If not, some of those before it changed again or were
+        // deleted, and others moved up past us: back to the first of this time, once. After that the next question starts here.
+        if (after > 0 && !isGiven(results[0])) {
+          if (!wentBack) {
+            wentBack = true;
+            after = 0;
+            continue;
+          }
+          next = Math.min(next, from);
+        }
+        const more = paging?.next?.after;
+        yield { contacts: results.filter((o) => !isGiven(o)), next: more ? null : new Date(next) };
+        if (!more) return;
+        const last = changedAt(results.at(-1));
+        if (last > from) {
+          from = last;
+          after = 0;
+          wentBack = false;
+          given = new Set();
+        } else after = Number(more) - 1;
+        for (const o of results) if (changedAt(o) === from) given.add(o.id);
+      }
+    },
     get: (t, id, properties, idProperty) =>
       call<HubSpotObject>(api, 'GET', `/crm/v3/objects/${t}/:id`, {
         params: { id },

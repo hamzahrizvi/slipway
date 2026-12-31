@@ -19,7 +19,7 @@ events whose webhook never arrived.
 | `src/core` | shared | Types, clock, small helpers, and the words for how a connection is doing |
 | `src/db` | product | Postgres start-up for dev and tests, migrations runner, tenant-scoped transactions |
 | `src/queue` | product | Job table access: enqueue (coalescing), claim, complete, fail with backoff, lease reaper |
-| `src/providers` | product | Stripe and HubSpot clients over a `Transport`, the `Transport` over the network (`fetchTransport`), webhook signature checks, error classification |
+| `src/providers` | product | Stripe and HubSpot clients over a `Transport`, the `Transport` over the network (`fetchTransport`), webhook signature checks, the reading of a HubSpot webhook, error classification |
 | `src/mapping` | product | Apply and validate a `MappingDoc`; `reconcile`, the one step that decides everything about a contact both ways |
 | `src/diagnosis` | product | `diagnose(evidence)`: coded rules from evidence to findings |
 | `src/sync` | product | Receiver, job handlers, sweep, connection health (built after the above) |
@@ -348,6 +348,39 @@ changing a record costs no call for its fields.
 and filled in HubSpot, a last name beside a name of one word in Stripe included. `reconcile` would bring such a value to Stripe
 once HubSpot may change the field. Most are typed in HubSpot, but one that was emptied in Stripe before Slipway first saw the
 customer, or that a deleted customer left on the contact, looks the same. The switch is not built.
+
+## Changes made in HubSpot
+
+Two ways to hear of one: HubSpot's webhooks, and a question that also finds what a lost webhook would have told. Both are
+in `src/providers` and nothing uses them yet: the running app has no address for these webhooks and never asks.
+
+**A webhook** is checked by `verifyHubSpotSignature`, with the reasons for a refusal that Stripe's check has.
+
+- The v3 signature covers the method, the address, the body and the time. A time more than five minutes off is refused. In the
+  address the twelve encoded characters that HubSpot's page lists are decoded first, and no others.
+- HubSpot's guide promises only the older v1 for these webhooks. Without a v3 header v1 is accepted, and the answer says
+  `timeChecked: false`, because v1 covers the body only. When the v3 header is there it alone decides, so a wrong v3 beside a right
+  v1 is refused.
+- So whoever has an old message can send it again, without v3. That does no harm: a message only says which contact to read
+  anew, and what is then written comes from the contact as it is now. Nobody can make up a message without the secret. Whoever
+  uses a message has to keep to this: never write a value from it, and take no contact for deleted without having asked HubSpot.
+- `readHubSpotChanges` makes a list of changes of the body: the contact, the time, `created`, `edited` with the field, `merged` with
+  the ids that went away, or `deleted`, and by whom. `app` is any app, not only Slipway. A source that is neither an app nor a
+  person at the screen, such as an import, is `unknown`. Other kinds of event are left out. A body that is no list of events,
+  or in which one of these four kinds lacks what it needs, is `malformed` as a whole.
+
+**The question** is `changedContacts(since, properties)` of the HubSpot client: the contacts changed since a moment, oldest
+change first, up to 200 with each call.
+
+- HubSpot's search ends at 10,000 results, so each page is a new search from the time of the last contact before it. There is
+  no limit to how many contacts come, unless more than about 9,800 of them share one time: that ends in HubSpot's refusal.
+- HubSpot's search is some seconds behind. So the last page comes with the moment to ask from the next time, a minute before
+  this question was asked. A contact changed in that minute may therefore come twice, in this answer and the next. So may one that
+  changes again while the pages are read.
+- When more than a page of contacts share one time and some of them change or go away between the pages, the others move up.
+  Then those of that time are read again from the first. If it happens to them a second time, the next question begins at their time.
+- A deleted or merged-away contact never comes this way. Only a webhook tells of it, or reading the contact by its id.
+- A refusal ends the question with the usual error. The pages before it are good; the moment for the next time did not come.
 
 ## Customers with one email
 
