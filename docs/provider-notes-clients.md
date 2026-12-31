@@ -48,12 +48,27 @@ agreed wire format; the points below are where that format left a choice, and wh
   with the original error as `cause`.
 - **Header names are trusted to be lower-case**, as the `Transport` contract says. They are not normalised.
 
-## Signature check
+## Signature check: Stripe
 
 - Signature first, age second: a wrongly signed old delivery is `bad_signature`, not `stale_timestamp`.
 - A timestamp more than the tolerance in the *future* is also `stale_timestamp`.
 - The hex is compared as text, so an upper-case signature is `bad_signature`.
 - Parts other than `t` and `v1` (such as `v0`) are ignored. With no `t` or no `v1` the header is `malformed`.
+
+## Signature check: HubSpot
+
+Written from HubSpot's page on request validation, read on 31 December 2026
+(https://developers.hubspot.com/docs/apps/developer-platform/build-apps/authentication/request-validation). Not tried on a real webhook.
+
+- **The address is decoded as a whole**, as the page's text says and the simulator does. The page's own code samples decode only
+  the part after the question mark. The two differ only when the path has an encoded character, so give HubSpot an
+  address without one.
+- **`req.url` has to be the address that HubSpot was given**, `https://` and the public name included. Behind a proxy the server
+  sees another one, and every v3 signature then fails.
+- Signature first, age second, as for Stripe. A v3 or v1 that does not have the form of a signature is `malformed`.
+- HubSpot's guide does not say which values `changeSource` can have. `INTEGRATION` is read as an app, `CRM_UI` as a person, the
+  rest as `unknown`. Its page on signatures shows `CRM`, the guide `ACADEMY` and `IMPORT`.
+- `contact.privacyDeletion` and `contact.restore` are kinds of their own in the guide, and left out here.
 
 ## Known ceilings
 
@@ -62,6 +77,8 @@ agreed wire format; the points below are where that format left a choice, and wh
 - `upsert` with a 2xx and no result throws `unknown` with status 200, but the Attempt for that call was
   already recorded as a success.
 - `search` returns the first 10 matches and does not page.
+- `changedContacts` does not slow itself down. HubSpot allows five searches a second for the whole account; past that comes the usual 429,
+  which ends the question.
 - The timeout is a constant 10 seconds (`DEFAULT_TIMEOUT_MS`); the client options have no way to change it.
 
 ## Doubts about the real APIs (not checked against them)

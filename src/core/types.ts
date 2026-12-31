@@ -220,6 +220,19 @@ export interface HubSpotProperty {
   modificationMetadata?: { readOnlyValue: boolean };
 }
 
+/** A change to a contact, as a webhook of HubSpot's tells it. A hint to read the contact anew, not the truth about it. */
+export type HubSpotChange = {
+  /** For a merge the contact that is left. */
+  contactId: string;
+  at: Date;
+  /** `app`: through the API, by us or by any other app. `unknown`: a source that is neither, such as an import. */
+  by: 'app' | 'person' | 'unknown';
+} & (
+  | { kind: 'created' | 'deleted' }
+  | { kind: 'edited'; field: string }
+  | { kind: 'merged'; goneIds: string[] }
+);
+
 export interface HubSpotClient {
   getTokenInfo(): Promise<{ hubId: number; scopes: string[] }>;
   listProperties(objectType: HubSpotObjectType): Promise<HubSpotProperty[]>;
@@ -240,6 +253,12 @@ export interface HubSpotClient {
   update(objectType: HubSpotObjectType, id: string, properties: Record<string, string>): Promise<HubSpotObject>;
   /** Only a few default properties come back unless the others are named. */
   search(objectType: HubSpotObjectType, propertyName: string, value: string, properties?: string[]): Promise<HubSpotObject[]>;
+  /**
+   * The contacts changed at `since` or later, oldest change first, with the named properties. One call a page, made when the
+   * page is asked for; a page can be empty. A contact can come twice; a deleted or merged-away one never comes. `next` comes
+   * with the last page: the moment to ask from the next time.
+   */
+  changedContacts(since: Date, properties: string[]): AsyncIterable<{ contacts: HubSpotObject[]; next: Date | null }>;
   /** One record by its HubSpot id, or by its value of the unique `idProperty`, with the named properties. */
   get(objectType: HubSpotObjectType, id: string, properties: string[], idProperty?: string): Promise<HubSpotObject>;
   /** Up to 100 records by HubSpot id or a unique property, with the named properties. Missing records are left out. */
