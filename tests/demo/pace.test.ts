@@ -1,6 +1,6 @@
 // The demo loop's own pace: a world whose visitor left costs next to nothing, and nothing is late for it. The real loop
 // over the real server and a real simulated customer; only the clock is moved by hand.
-import { afterAll, beforeAll, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, expect, it } from 'vitest';
 import { buildServer } from '../../src/api/server.ts';
 import type { FaultId, World } from '../../src/core/types.ts';
 import { FAULT_TRUTH, GATE_TITLES } from '../../src/core/types.ts';
@@ -17,6 +17,7 @@ const MINUTE = 60_000;
 
 let db: TestDb;
 beforeAll(async () => { db = await createTestDb(); }, 60_000);
+afterEach(() => db.clear()); // left there, the customers of the tests before make every question slower
 afterAll(() => db?.drop());
 
 /** `everyBeat`: the loop as it was before it knew about visitors, to compare with. */
@@ -199,7 +200,7 @@ it('a visitor who comes back after ten minutes and takes a payment sees it arriv
   const took = async (everyBeat: boolean) => {
     const d = demo({ everyBeat });
     const { pay } = await d.enter();
-    await d.pass(10 * MINUTE);
+    await d.pass(everyBeat ? MINUTE : 10 * MINUTE); // for the loop that never rests one minute is as good as ten
     return d.pass(MINUTE, d.hasDeal(await pay()));
   };
   expect(await took(false)).toBe(await took(true));

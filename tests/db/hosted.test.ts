@@ -61,7 +61,7 @@ test('set up online, the product signs in with its own password and those of the
   const port = await freePort();
   const data = path.join(databaseDir, 'data');
   const log = path.join(databaseDir, 'server.log');
-  copyEmptyCluster(data);
+  await copyEmptyCluster(data);
   onTestFinished(async () => {
     // Not the package's own stop(): it kills process by process, and a child the server starts meanwhile stays behind and keeps the folder.
     await pgCtl(['stop', '-w', '-m', 'immediate', '-D', data]);
