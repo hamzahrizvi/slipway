@@ -477,14 +477,20 @@ sixth payment was refunded in part or whole, and one more customer with a paymen
 
 - **20 interruptions**, one at a random moment in each twentieth of the records. The import is asked to stop, or it breaks off before one of
   its own calls or transactions, or the worker stops in a job, as in the stories: each at least three times. After each one a new
-  worker goes on, with nothing but the database. With fewer than some 100 records there are too few pages for all of them.
+  worker goes on, with nothing but the database. With fewer than some 100 records there are too few pages for all of them. Fewer
+  than 13 are refused before any database is made, because the company would have no customer to delete.
 - **It fails**, with exit code 1, when a record is lost, doubled or different, a job is left, an incident is open or has
   another cause than a stopped worker, an interruption was not played, or the import began again at the top of Stripe's list.
+  An import that makes no page for an hour of simulated time is given up as failed, also in the middle of an interruption.
 - **It prints** how far it is, each interruption, how long it all took on this PC and in simulated time, and the most memory that its own
   process used. For the first and the last tenth it prints the time for each record, with what the simulators took and what the
   sweep and the tick took apart. A slow last tenth does not make it fail. The same seed and size play the same import.
-- **What grows** is the tick, which runs every five seconds and not once for each record: every time it goes through all the
-  customer's calls and jobs, and every 30 seconds through all its links.
+- **What does not grow** is the sweep and the tick, which run every five seconds and not once for each record. Indexes lead them to
+  the newest call to each provider, the calls not read yet, the jobs that are not done, the last job of a record that was given up
+  on, the oldest last write of the links and the links with a field to read again (`tests/db/many-records.test.ts`).
+- **What grows** is what the tick does with the stored webhooks: it goes through all of the customer's every time, and an import
+  brings none. While a mapped field is missing in HubSpot, or was made anew after the oldest link's last write, the look every 30
+  seconds also goes through all the links of that kind.
 
 ## Replay
 

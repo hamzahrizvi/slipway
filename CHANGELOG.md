@@ -5,6 +5,7 @@ minor version is made when a piece of the [roadmap](ROADMAP.md) is finished.
 
 ## Unreleased
 
+- Many old records do not slow Slipway's regular round down, and the import trial refuses a size it cannot play
 - Groundwork for two-way sync: Slipway can check HubSpot's webhooks and ask HubSpot which contacts changed
 - A value emptied in Stripe is emptied in HubSpot
 - Editing many customers at once no longer doubles the calls to HubSpot, and what Slipway remembers of a removed field is right

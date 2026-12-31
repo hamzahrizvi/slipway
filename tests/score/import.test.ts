@@ -7,7 +7,7 @@ import { afterAll, beforeAll, it } from 'vitest';
 import { DONE_LIST } from '../../src/db/embedded.ts';
 import { withTenant } from '../../src/db/pool.ts';
 import { createWorld } from '../../src/lab/world.ts';
-import { playImport, toldImport } from '../../src/score/import.ts';
+import { oldCompany, playImport, SMALLEST, toldImport } from '../../src/score/import.ts';
 import { createTestDb } from '../helpers/db.ts';
 import type { TestDb } from '../helpers/db.ts';
 
@@ -89,3 +89,28 @@ it.concurrent('it is interrupted in each way at least three times, among custome
   expect(count((x) => x.phase)).toHaveLength(2);
   expect(Math.min(...count((x) => x.phase))).toBeGreaterThanOrEqual(8);
 }, 120_000);
+
+it.concurrent('the smallest size that the command takes is the smallest whose company can be made', async ({ expect }) => {
+  const make = (records: number) => oldCompany(db.sql, 7, Math.ceil(records / 2), Math.floor(records / 2));
+  await expect(make(SMALLEST - 1)).rejects.toThrow('No such customer');
+  expect((await make(SMALLEST)).w.stripe.admin.snapshot().customers.filter((c) => c.deleted)).toHaveLength(1);
+});
+
+// With seed 5 the first import that breaks off would do so after its first look at the database, which is as far as a stuck one gets.
+it.concurrent.for([['the import broke off', 5], ['the worker stopped in a job', 7]] as const)('it fails after an hour without a page when it is stuck for good while "%s" is played', { timeout: 180_000 }, async ([stuckIn, seed], { expect }) => {
+  let refused = false;
+  const run = await playImport(db.sql, seed, RECORDS, {
+    beforeStop: async (kind, w) => {
+      if (refused || kind !== stuckIn) return;
+      refused = true;
+      w.faults.inject('auth_expired'); // and nobody enters a new key
+      await w.engine.runOnce('refused'); // the page has a job left, which hears it: the connection is paused
+    },
+  });
+  expect(refused).toBe(true);
+  expect(run.interruptions.map((x) => x.kind)).not.toContain(stuckIn); // it never came to an end
+  expect(run.wrong).toContainEqual(expect.stringMatching(/^the import is running and counts \d+ of 100 records$/));
+  expect(run.wrong).toContain(`only ${run.interruptions.length} of 20 interruptions were played`);
+  expect(run.simulatedMs).toBeGreaterThanOrEqual(3_600_000);
+  expect(toldImport(run)).toMatch(/^seed \d: failed\./m);
+});
