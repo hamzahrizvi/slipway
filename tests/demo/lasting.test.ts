@@ -1,7 +1,7 @@
 // The lasting customer: its two accounts are the simulators, each behind a web server, and it reaches them with real web
 // calls. Every key here is invented. Only the clock is moved by hand. The real server is in lasting-server.test.ts.
 import postgres from 'postgres';
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { HttpRequest, Transport } from '../../src/core/types.ts';
 import { withTenant } from '../../src/db/pool.ts';
 import { LASTING_ID, openLasting, readAccounts } from '../../src/demo/lasting.ts';
@@ -29,7 +29,24 @@ const clear = async () => {
   await db.clear();
 };
 afterEach(clear);
-afterAll(() => db?.drop());
+// A call is given up after 10 real seconds, and some tests hold an answer until another server has done its part. On a busy PC
+// that takes longer, and the answer would then come to nobody.
+beforeEach(() => { vi.spyOn(AbortSignal, 'timeout').mockImplementation(() => new AbortController().signal); });
+afterEach(() => { vi.restoreAllMocks(); });
+afterAll(async () => {
+  await spare?.end();
+  await db?.drop();
+});
+
+/** A server's own connections. One takes a quarter of a second to open and a server needs three: these open side by side. */
+function connections(): postgres.Sql {
+  const { host, port, database, user, pass } = db.sql.options as unknown as { host: string[]; port: number[]; database: string; user: string; pass: string };
+  const pool = postgres({ host: host[0], port: port[0], database, user, pass, max: 3, onnotice: () => {} });
+  void Promise.all([1, 2, 3].map(() => pool`select pg_sleep(0.1)`)).catch(() => {}); // cut off before they were all open
+  return pool;
+}
+/** Those of the next server, opened while the one before it is at work. */
+let spare: postgres.Sql | null = null;
 
 /** How many servers have the turn to work. The database lets go of it a moment after a server was cut off. */
 const turns = async () => (await db.admin`select 1 from pg_locks where locktype = 'advisory' and objid = 733103 and granted
@@ -70,8 +87,8 @@ function setup() {
   /** A server beside the ones that are up. It has connections of its own, as a process has: cut off, it loses them all. */
   const beside = async (more: Partial<Accounts> = {}): Promise<Server> => {
     const by = ++count;
-    const { host, port, database, user, pass } = db.sql.options as unknown as { host: string[]; port: number[]; database: string; user: string; pass: string };
-    const pool = postgres({ host: host[0], port: port[0], database, user, pass, max: 3, onnotice: () => {} });
+    const pool = spare ?? connections();
+    spare = connections();
     const sql = new Proxy(pool, {
       get: (target, key) => key !== 'begin' ? Reflect.get(target, key) : (...args: [never]) => { transactions.push(at()); return target.begin(...args); },
       apply: (target, self, args) => { transactions.push(at()); return Reflect.apply(target as never, self, args); },
@@ -83,7 +100,7 @@ function setup() {
       up = up.filter((x) => x.by !== by);
       const working = await turns();
       await pool.end({ timeout: 0 });
-      if (working && !up.length) await expect.poll(turns).toBe(0);
+      if (working && !up.length) await expect.poll(turns, SOON).toBe(0);
     };
     ends.push(cutOff);
     const opened = await openLasting({
@@ -245,7 +262,7 @@ it('a server that starts while another is still setting up leaves that to it, an
   };
   const first = await s.start();
   const settingUp = first.beat();
-  await expect.poll(() => s.calls.at(-1)?.to).toBe('stripe POST /v1/webhook_endpoints');
+  await expect.poll(() => s.calls.at(-1)?.to, SOON).toBe('stripe POST /v1/webhook_endpoints');
   const second = await s.beside(); // a deploy: the new server beside the old one, on the same database
   await second.beat();
   answer();
@@ -445,7 +462,7 @@ it('stopping waits for what is under way, and nothing begins after it', async ()
   s.clock.advance(MINUTE);
   s.calls.length = 0;
   const round = s.server().beat();
-  await expect.poll(() => s.calls.at(-1)?.to).toBe('stripe GET /v1/events');
+  await expect.poll(() => s.calls.at(-1)?.to, SOON).toBe('stripe GET /v1/events');
   let ended = false;
   const stopped = s.server().stop().then(() => { ended = true; });
   await new Promise((done) => setTimeout(done, 100));
@@ -753,7 +770,9 @@ describe('two servers on one database', () => {
     const s = setup();
     const first = await s.start();
     await s.pass(MINUTE);
-    // It falls asleep with a payment in its hands, waiting for Stripe's answer.
+    // It falls asleep with a payment in its hands, waiting for Stripe's answer. The database measures that silence in real time,
+    // so from here on the servers' clock keeps up with the real one.
+    let real = Date.now();
     let answer: (() => void) | null = null;
     s.wire.stripe = async (req, next) => {
       if (/payment_intents/.test(req.url) && !answer) await new Promise<void>((done) => { answer = done; });
@@ -761,15 +780,23 @@ describe('two servers on one database', () => {
     };
     const payment = s.pay();
     for (const { deliveryId, request } of s.stripe.admin.dueDeliveries()) s.stripe.admin.reportDelivery(deliveryId, (await first.receive(request)).status);
-    await expect.poll(() => answer).not.toBeNull();
+    await expect.poll(() => answer, SOON).not.toBeNull();
     const had = by(s, first).length;
+    // How long the one that has the turn has said nothing, by the database's own clock. Nothing once nobody has it.
+    const silence = async () => (await db.admin<{ secs: number }[]>`
+      select extract(epoch from clock_timestamp() - a.state_change)::float8 as secs from pg_locks l join pg_stat_activity a using (pid)
+      where l.locktype = 'advisory' and l.objid = 733103 and l.granted and a.datname = current_database()`)[0]?.secs;
     const second = await s.beside();
-    const from = Date.now();
+    const from = s.clock.now().getTime();
     while (!by(s, second).length) {
-      expect(Date.now() - from).toBeLessThan(MINUTE);
-      s.clock.advance(1_000);
+      const silent = await silence();
+      expect(silent ?? 0).toBeLessThan(40);
+      expect(s.clock.now().getTime() - from).toBeLessThan(MINUTE); // the second looks every 20 seconds
+      const now = Date.now();
+      s.clock.advance(Math.max(1_000, now - real));
+      real = now;
       await second.beat();
-      await new Promise((done) => setTimeout(done, 1_000)); // the silence is measured by the database, on its own clock
+      if (silent !== undefined) await new Promise((done) => setTimeout(done, 1_000)); // only the silence has to be waited for
     }
     answer!();
     await s.pass(3 * MINUTE);
@@ -868,12 +895,16 @@ it('calls older than 30 days are deleted, some at a time, and what tells how a c
   await s.start();
   await s.pass(MINUTE);
   const states = () => withTenant(db.sql, LASTING_ID, connectionStates);
-  const [, hubspot] = await states(); // its last call was in the set-up, and will be 40 days old
-  // 40 days at rest: a sweep every 30 seconds.
-  const from = s.clock.now();
+  const [, hubspot] = await states(); // its last call was in the set-up
+  // The database ends a turn after 30 real seconds of silence, and the rows can take longer. So they go in while no server has
+  // the turn: the new one takes it at its first beat, and sets up again before the 40 days begin.
+  await s.start();
+  const from = new Date(s.clock.now().getTime() + MINUTE);
+  // 40 days at rest: a sweep every 30 seconds. Of all those only the ones that matter are here: 1,500 that are over 30 days old
+  // by then, and those of the next three hours, which get to be.
   await db.admin`
     insert into attempts (tenant_id, provider, route, status, latency_ms, at, diagnosed)
-    select ${LASTING_ID}, 'stripe', 'GET /v1/events', 200, 100, ${from}::timestamptz + n * interval '30 seconds', true from generate_series(1, 40 * 2880) n`;
+    select ${LASTING_ID}, 'stripe', 'GET /v1/events', 200, 100, ${from}::timestamptz + interval '10 days' + n * interval '30 seconds', true from generate_series(-1499, 3 * 120) n`;
   // Before that HubSpot refused the token, and then gave no answer: the refusal says that the key is still to blame.
   await db.admin`
     insert into attempts (tenant_id, provider, route, status, error_class, latency_ms, at, diagnosed) values
@@ -881,16 +912,17 @@ it('calls older than 30 days are deleted, some at a time, and what tells how a c
       (${LASTING_ID}, 'hubspot', 'GET /failed', 500, 'server', 1, ${new Date(from.getTime() + 2_000)}, true),
       (${LASTING_ID}, 'hubspot', 'GET /newest', null, 'timeout', 1, ${new Date(from.getTime() + 3_000)}, true)`;
   await db.admin`analyze attempts`; // Postgres does it by itself in time
+  await s.pass(MINUTE);
   s.clock.advance(40 * DAY);
   const rows = async () => (await db.admin`select count(*)::int as n from attempts`)[0]!.n as number;
   const all = await rows();
   await s.pass(1_000);
   expect(all - await rows()).toBeGreaterThan(900);
   expect(all - await rows()).toBeLessThanOrEqual(1_000);
-  await s.pass(20 * MINUTE);
+  await s.pass(2 * MINUTE);
   const kept = await db.admin`select provider, route from attempts where at < ${new Date(s.clock.now().getTime() - 30 * DAY - HOUR)} order by at`;
   expect([...kept]).toEqual([{ provider: 'hubspot', route: 'GET /refused' }, { provider: 'hubspot', route: 'GET /newest' }]);
-  expect(await rows()).toBeLessThan(30 * 2_880 + 200);
+  expect(await rows()).toBeLessThan(3 * 120 + 200);
   expect(hubspot).toMatchObject({ provider: 'hubspot', label: 'Connected' });
   expect((await states())[1]).toMatchObject({ provider: 'hubspot', route: 'GET /newest', label: 'Provider not answering' });
   const before = await rows();
