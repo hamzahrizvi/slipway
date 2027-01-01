@@ -44,7 +44,7 @@ async function readByTick(tenant: string): Promise<number> {
 
 it('looking for unread calls does not go through the ones that were read', async () => {
   expect(await readByTick(await manyCalls())).toBeLessThan(10);
-}, 60_000);
+}, 180_000); // waits until the server has written the 90,000 calls and gone through them, as the next one
 
 it('a database from before the index gets it at the next start and keeps its rows', async () => {
   await db.admin`drop index attempts_unread`;
@@ -55,4 +55,4 @@ it('a database from before the index gets it at the next start and keeps its row
   expect(await migrate(db.admin)).toEqual(['014_unread_calls.sql']);
   expect(await rows()).toEqual(before);
   expect(await readByTick(tenant)).toBeLessThan(10);
-}, 60_000);
+}, 180_000); // and until it has compared them all and made the index again: on a busy PC it ran out at 60

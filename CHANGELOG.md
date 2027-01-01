@@ -5,6 +5,7 @@ minor version is made when a piece of the [roadmap](ROADMAP.md) is finished.
 
 ## Unreleased
 
+- No test waits alone for the database any more, so a full test run fits into its 20 minutes
 - The go-live preview names every record that the test run will write and what changes in it, and 'customer' means one thing only
 - Groundwork for two-way sync: for a customer switched to two ways, one job brings Stripe and HubSpot in line
 - Many old records do not slow Slipway's regular round down, and the import trial refuses a size it cannot play
