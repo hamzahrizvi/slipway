@@ -56,7 +56,8 @@ async function edge(server: string): Promise<number> {
   return (gate.address() as AddressInfo).port;
 }
 
-test('set up online, the product signs in with its own password and those of the first migration are refused', { timeout: 120_000 }, async () => {
+// It waits for a database server of its own to start and for the product to start on it twice: 127 and 128 seconds on a busy PC.
+test('set up online, the product signs in with its own password and those of the first migration are refused', { timeout: 300_000 }, async () => {
   const databaseDir = mkdtempSync(hostedFolder());
   const port = await freePort();
   const data = path.join(databaseDir, 'data');

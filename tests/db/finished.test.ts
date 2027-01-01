@@ -13,9 +13,9 @@ beforeAll(async () => {
   db = await createTestDb();
   root = postgres(await startDb(), { max: 1 });
 });
-// The server writes out all that the run has left before it drops a database. At the end of a full run that takes 15 seconds,
-// and ran out at 120 on a busy PC. What is new by then, the second test waits for in the same way.
-beforeAll(async () => { await root`checkpoint`; }, 300_000); // until S-052, which takes away what it waits for
+// The server writes out all that the run has made so far before it drops a database. Late in a full run that takes minutes,
+// so this file goes first (vitest.config.ts). What is new by then, the second test waits for in the same way.
+beforeAll(async () => { await root`checkpoint`; });
 afterAll(() => root?.end());
 
 const there = async (names: string[]) => (await root`select datname from pg_database where datname = any(${names})`).map((r) => r.datname);
@@ -44,4 +44,4 @@ test('a database whose process was killed while it was being made is dropped, an
   expect(existsSync(list)).toBe(false);
   expect(await there(names)).toEqual([]);
   expect(await root`select 1 from pg_stat_activity where query like ${`create database ${names[0]}%`} and state = 'active'`).toHaveLength(0);
-}, 120_000); // until S-052: on a busy PC it ran out at 20
+}, 120_000); // the drop waits until the server has written out what the files beside this one made: on a busy PC it ran out at 20
