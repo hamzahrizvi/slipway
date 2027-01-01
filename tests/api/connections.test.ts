@@ -1,6 +1,6 @@
 // An incident leads to the place where it is put right: what the Connections cards, the incidents, the go-live checks and
 // the runbook say about an account that has a problem. The real server and the demo's own loop; only the clock is moved by hand.
-import { afterAll, beforeAll, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, expect, it } from 'vitest';
 import { buildServer } from '../../src/api/server.ts';
 import type { FaultId, Provider, World } from '../../src/core/types.ts';
 import { CAUSE_TITLES, GATE_TITLES } from '../../src/core/types.ts';
@@ -12,6 +12,7 @@ import type { TestDb } from '../helpers/db.ts';
 
 let db: TestDb;
 beforeAll(async () => { db = await createTestDb(); }, 60_000);
+afterEach(() => db.clear()); // left there, the customers of the tests before make every question slower
 afterAll(() => db?.drop());
 
 interface Card { provider: Provider; status: string; label: string; tone: string; note: string | null; incidents: { id: string; cause: keyof typeof CAUSE_TITLES }[]; reconnectedAt: string | null; stillDown: boolean }
