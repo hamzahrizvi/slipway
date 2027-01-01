@@ -475,14 +475,27 @@ HubSpot allows one contact per email; Stripe allows any number of customers with
   sign-off included.
 - The permissions gate asks for read and write access to both the objects and the schemas of contacts and deals.
   Setup needs schema write access to create the fields that hold Stripe ids.
-- The dry run reads up to 20 of the newest records and writes nothing. It reads contacts by Stripe id and email and
-  deals by payment id in three batches at most, so it sees changes while search is still behind.
-  The test run writes those records with the same handlers that real events use. For each object type it reads
-  the links together, reads back the records by HubSpot id in one batch and compares every field. A missing result
-  or a refused currency fails the test run and names the record. After go-live a payment refused for its currency
-  follows the usual retries and raises a `GAVE_UP` incident without holding up other payments.
-  When a record shares a contact that waits for the email of an older customer, that customer is synced with it,
-  because no job runs before go-live.
+- The dry run lists up to 20 of the newest records, and with them the older customers they bring along: the one who paid
+  a listed payment, and the one whose contact a listed customer shares. It writes nothing. `src/golive/preview.ts` plays the
+  steps of the sync on what HubSpot holds, so keep the two alike. For a contact or deal that is there already it names
+  every mapped field that would change, with its value now and afterwards, emptied ones included. A payment in a currency
+  that HubSpot's `deal_currency_code` does not offer counts as one that would fail.
+- A contact can name a customer that this Stripe account does not know, left by an earlier connection or typed by hand. A
+  listed customer with its email shares that contact, as in the sync. The unknown one is not listed and nothing is written.
+- The dry run reads contacts by Stripe id and by email and deals by payment id, each in one batch, so it sees changes while
+  search is still behind, and asks once which currencies HubSpot offers. An older customer that is not among the newest hundred
+  costs one call to Stripe, and at most two to HubSpot when it is only found through a shared contact. Finding that Stripe
+  does not know a customer costs that one call too.
+- The test run writes the records that the dry run listed (their ids are in its evidence) and no others, with the same
+  handlers that real events use. For each object type it reads the links together, reads back the records by HubSpot id in
+  one batch and compares every field. For a customer deleted in Stripe it expects the mark only on a contact that still has
+  that customer's id: elsewhere nothing is written. A missing result or a refused record fails the test run and names the record. After
+  go-live a payment refused for its currency follows the usual retries and raises a `GAVE_UP` incident without holding up
+  other payments.
+- A listed customer can turn out to share the contact of an older one that the dry run could not know of. The test run then
+  stops before it touches that contact, and the checklist goes back to the dry run, which now finds it.
+- The test report shows the details of the dry run that counts, of every run that failed, and of every earlier dry run: once a
+  test run has written, only that one knows what the contacts held before.
 - Going live runs the four read-only checks once more. If one fails, the checklist goes back to that gate.
 - The checks' own failed calls are reported by the gate and raise no incident.
 
@@ -607,12 +620,12 @@ TLS adds to the bytes:
 | Refresh of Break it | 6 when something happened since the last one, otherwise 0 |
 | A new visitor's customer | 36 |
 | Checks: credentials, permissions, required fields, mapping | 36, 48, 36, 84 |
-| Checks: dry run, test run, sign-off, live | 120, 858, 25, 135 |
+| Checks: dry run, test run, sign-off, live | 132, 841, 25, 135 |
 | One payment | 6 for the request and 68 to bring it to HubSpot |
 
-The dry run and test run figures are calculated for checks run back to back on the new demo customer, with the
+The dry run and test run figures are measured for checks run back to back on the new demo customer, with the
 four existing contacts still outside the simulator's ten-second search window. Each check reads its payment mapping
-once for the preview or comparison. From setup through live this takes an estimated 77 HubSpot calls, under the
+once for the preview or comparison. From setup through live this takes 72 HubSpot calls, under the
 budget of 90 in one ten-second window. The test in `tests/golive/checks.test.ts` counts them at the transport.
 
 ## The lasting customer

@@ -5,6 +5,7 @@ minor version is made when a piece of the [roadmap](ROADMAP.md) is finished.
 
 ## Unreleased
 
+- The go-live preview names every record that the test run will write and what changes in it, and 'customer' means one thing only
 - Groundwork for two-way sync: for a customer switched to two ways, one job brings Stripe and HubSpot in line
 - Many old records do not slow Slipway's regular round down, and the import trial refuses a size it cannot play
 - Groundwork for two-way sync: Slipway can check HubSpot's webhooks and ask HubSpot which contacts changed

@@ -30,7 +30,7 @@ const doc = async (name: string) => (await get(`/api/golive/documents/${name}`))
 
 it('documents are drafts until go-live, then say what really happened, and never run what a customer typed', async () => {
   w.stripe.admin.createCustomer({ name: '<script>alert(1)</script> Smith', email: 'script@example.test' });
-  expect(await doc('mapping')).toContain('Draft: this customer has not gone live yet.');
+  expect(await doc('mapping')).toContain('Draft: your company has not gone live yet.');
   expect(await doc('test-report')).toContain('No check has been run yet.');
   w.faults.inject('auth_expired');
   await post('/api/golive/credentials/check');

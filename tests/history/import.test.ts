@@ -269,9 +269,9 @@ it('a payment that a broken test run left without its contact is finished', asyn
   w.hubspot.handle = async (req, o) => (req.method === 'PUT' ? { status: 500, headers: {}, body: '{}' } : handle(req, o));
   expect(await check('test_run')).toBe('failed');
   w.hubspot.handle = handle;
-  // By the next try newer payments have taken its place among those that are tried.
+  // By the next dry run newer payments have taken its place on the list that the test run follows.
   for (let i = 0; i < 12; i++) w.stripe.admin.createSucceededPayment({ customer: null, amount: 900, currency: 'eur' });
-  for (const g of GATES.slice(5, 7)) expect(await check(g)).toBe('passed');
+  for (const g of GATES.slice(4, 7)) expect(await check(g)).toBe('passed');
   clock.advance(1_000);
   expect(await check('live')).toBe('passed');
   await w.settle();

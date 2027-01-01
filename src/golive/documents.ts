@@ -15,9 +15,10 @@ const h = (v: unknown) => String(v).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt
 const when = (d: Date | string) => `${new Date(d).toISOString().slice(0, 16).replace('T', ' ')} UTC`;
 const ul = (html: string[]) => `<ul>${html.map((i) => `<li>${i}</li>`).join('')}</ul>`;
 const list = (items: string[]) => ul(items.map(h));
-const table = (head: string[], rows: string[][]) =>
+/** A cell can be text, or a text with a list under it. */
+const table = (head: string[], rows: (string | [string, string[]])[][]) =>
   `<table><thead><tr>${head.map((c) => `<th scope="col">${h(c)}</th>`).join('')}</tr></thead><tbody>${
-    rows.map((r) => `<tr>${r.map((c, i) => `<td data-label="${h(head[i])}">${h(c)}</td>`).join('')}</tr>`).join('')}</tbody></table>`;
+    rows.map((r) => `<tr>${r.map((c, i) => `<td data-label="${h(head[i])}">${typeof c === 'string' ? h(c) : h(c[0]) + list(c[1])}</td>`).join('')}</tr>`).join('')}</tbody></table>`;
 
 const STYLE = `body{font:16px/1.5 system-ui,sans-serif;max-width:60rem;margin:2rem auto;padding:0 1rem;color:#111;background:#fff;overflow-wrap:anywhere}
 h2{margin-top:2rem}h3{margin-bottom:.2rem}table{border-collapse:collapse;width:100%}th,td{border:1px solid #999;padding:.4rem .6rem;text-align:left;vertical-align:top;overflow-wrap:break-word}
@@ -66,16 +67,19 @@ function mapping(docs: MappingDoc[]): string {
   ])}`;
 }
 
-interface Run { gate: Gate['id']; passed: boolean; text: string; checked_at: Date }
+interface Run { gate: Gate['id']; passed: boolean; text: string; details: string[]; checked_at: Date }
 
 function testReport(gates: Gate[], runs: Run[]): string {
   const status = { passed: 'Passed', failed: 'Failed', waiting: 'Not passed' };
+  // What failed, and what HubSpot held before an earlier test run: a dry run that was run again no longer finds that.
+  const more = (r: Run) => r.details.length > 0
+    && (!r.passed || (r.gate === 'dry_run' && !gates.some((g) => g.id === r.gate && g.checkedAt === r.checked_at.toISOString())));
   return `<h2>Result of each check</h2>${table(
     ['Check', 'Result', 'Evidence', 'When'],
     gates.map((g, i) => [`${i + 1}. ${GATE_TITLES[g.id]}`, status[g.status], g.evidence, g.checkedAt ? when(g.checkedAt) : '']),
   )}${gates.filter((g) => g.details.length).map((g) => `<h3>${h(GATE_TITLES[g.id])}: in detail</h3>${list(g.details)}`).join('')}
   <h2>Every run, failed ones included</h2>${runs.length
-    ? table(['When', 'Check', 'Result', 'Evidence'], runs.map((r) => [when(r.checked_at), GATE_TITLES[r.gate], r.passed ? 'Passed' : 'Failed', r.text]))
+    ? table(['When', 'Check', 'Result', 'Evidence'], runs.map((r) => [when(r.checked_at), GATE_TITLES[r.gate], r.passed ? 'Passed' : 'Failed', more(r) ? [r.text, r.details] : r.text]))
     : '<p>No check has been run yet.</p>'}`;
 }
 
@@ -161,7 +165,7 @@ export async function renderDocument(sql: Sql, clock: Clock, tenantId: TenantId,
       return ['Mapping document', mapping(docs.map((r) => r.doc)), t!] as const;
     }
     if (id === 'test-report') {
-      const runs = await tx<Run[]>`select gate, passed, evidence->>'text' as text, checked_at from gate_results order by id`;
+      const runs = await tx<Run[]>`select gate, passed, evidence->>'text' as text, evidence->'details' as details, checked_at from gate_results order by id`;
       return ['Test report', testReport(gates, runs), t!] as const;
     }
     const open = await tx<Now['open']>`select cause, detected_at, affected, summary, missing_fields from incidents where state <> 'resolved' order by detected_at`;
@@ -178,7 +182,7 @@ export async function renderDocument(sql: Sql, clock: Clock, tenantId: TenantId,
       about: await describeRecords(tx, [...open.flatMap((i) => i.affected), ...dead.map((j) => j.object_key)]),
     }), t!] as const;
   });
-  const draft = tenant.live_at ? '' : '<p class="draft">Draft: this customer has not gone live yet.</p>';
+  const draft = tenant.live_at ? '' : '<p class="draft">Draft: your company has not gone live yet.</p>';
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>${h(title)}: ${h(tenant.name)}</title><style>${STYLE}</style></head>
-<body><h1>${h(title)}</h1><p class="meta">Customer: ${h(tenant.name)}. Stripe to HubSpot. Written by Slipway on ${when(clock.now())}.</p>${draft}${body}</body></html>`;
+<body><h1>${h(title)}</h1><p class="meta">Company: ${h(tenant.name)}. Stripe to HubSpot. Written by Slipway on ${when(clock.now())}.</p>${draft}${body}</body></html>`;
 }

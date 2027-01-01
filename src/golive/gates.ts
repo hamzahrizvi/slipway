@@ -4,15 +4,17 @@ import type { Trouble } from '../core/connection.ts';
 import { ProviderError } from '../core/types.ts';
 import type {
   DocumentId, Gate, GateId, GoLive, HubSpotClient, HubSpotObjectType, HubSpotProperty, MappingDoc, Provider, StripeClient,
-  StripeCustomer, StripePaymentIntent, TenantId, Transport,
+  StripePaymentIntent, TenantId, Transport,
 } from '../core/types.ts';
 import { withTenant } from '../db/pool.ts';
 import type { Tx } from '../db/pool.ts';
 import { applyMapping, validateMapping } from '../mapping/mapping.ts';
 import { troubleOf } from './connections.ts';
 import { renderDocument } from './documents.ts';
+import { preview, readBy, sameValue } from './preview.ts';
+import type { Preview, Sample } from './preview.ts';
 import { HISTORY } from './records.ts';
-import { clientsFor, createHandlers, HOLDER, OUR_PROPERTIES } from '../sync/engine.ts';
+import { clientsFor, createHandlers, OUR_PROPERTIES } from '../sync/engine.ts';
 import type { EngineDeps } from '../sync/engine.ts';
 
 const ORDER: GateId[] = ['credentials', 'permissions', 'required_fields', 'mapping', 'dry_run', 'test_run', 'sign_off', 'live'];
@@ -26,7 +28,11 @@ const SAMPLE = 20;
 const SAMPLE_PAYMENTS = 10;
 const RATE_WINDOW_MS = 10_000;
 
-interface Outcome { passed: boolean; text: string; details?: string[] }
+/**
+ * `records`: what a dry run listed, which is what the test run then writes. `gate`: the check that this is the result of, when
+ * another one found it.
+ */
+interface Outcome { passed: boolean; text: string; details?: string[]; records?: Preview['records']; gate?: GateId }
 interface Clients { stripe: StripeClient; hubspot: HubSpotClient }
 
 const refuse = (statusCode: number, message: string): never => {
@@ -46,23 +52,6 @@ function plain(e: ProviderError): string {
   return `${who} refused a call: ${e.code ?? e.errorClass}.`;
 }
 
-/** What HubSpot gives back is the same value in its own words: 49 for 49.00, an ISO date for milliseconds. */
-function sameValue(sent: string, got: string | null | undefined, type: HubSpotProperty['type'] | undefined, name: string): boolean {
-  if (got == null) return false;
-  if (type === 'number') return Number(sent) === Number(got);
-  if (type === 'date' || type === 'datetime') {
-    const ms = (v: string) => new Date(/^\d+$/.test(v) ? Number(v) : v).getTime();
-    return ms(sent) === ms(got);
-  }
-  return name === 'email' ? sent.toLowerCase() === got.toLowerCase() : sent === got;
-}
-
-/** A sample fits in one batch per lookup. Shared contacts need only one read. */
-async function readBy(hub: HubSpotClient, type: HubSpotObjectType, ids: string[], fields: string[], by?: string) {
-  const rows = ids.length ? await hub.getMany(type, [...new Set(ids)], fields, by) : [];
-  return new Map(rows.map((o) => [by ? o.properties[by] : o.id, o]));
-}
-
 export function createGoLive(deps: EngineDeps): GoLive {
   const { sql, clock } = deps;
   // The checks make many calls in a burst. One polite wait for the rate window to pass, then the answer stands.
@@ -75,15 +64,16 @@ export function createGoLive(deps: EngineDeps): GoLive {
   const checkDeps: EngineDeps = { ...deps, transportFor: (t, p) => patient(deps.transportFor(t, p)) };
   const handlers = createHandlers(checkDeps);
 
-  /** The newest records: up to ten payments, the rest customers. Oldest first, as real events would bring them. */
-  async function sample(c: Clients): Promise<{ customers: StripeCustomer[]; payments: StripePaymentIntent[]; more: boolean }> {
+  /** The newest records: up to ten payments, the rest customers. */
+  async function sample(c: Clients): Promise<Sample> {
     // Stripe's event log goes back 30 days, so a quieter account gives fewer payments and more customers.
     const events = await c.stripe.listEvents({ types: ['payment_intent.succeeded'], limit: SAMPLE_PAYMENTS });
     const ids = new Set(events.data.map((e) => String(e.data.object.id)));
     const payments: StripePaymentIntent[] = [];
     for (const id of ids) payments.push(await c.stripe.getPaymentIntent(id));
-    const page = await c.stripe.listCustomers({ limit: SAMPLE - payments.length });
-    return { customers: page.data.reverse(), payments: payments.reverse(), more: page.has_more };
+    // A full page costs no more than a short one, and says more about who else has to be listed.
+    const page = await c.stripe.listCustomers({ limit: 100 });
+    return { customers: page.data.slice(0, SAMPLE - payments.length).reverse(), payments: payments.reverse(), page: page.data, more: page.has_more };
   }
 
   /**
@@ -172,48 +162,21 @@ export function createGoLive(deps: EngineDeps): GoLive {
     async dry_run(c, tenantId) {
       const s = await sample(c);
       if (!s.customers.length && !s.payments.length) return nothing;
-      const doc = await handlers.activeDoc(tenantId, 'customer_to_contact');
-      const fine: string[] = [];
-      const problems: string[] = [];
-      const emails = new Map<string, string>();
-      // Searches can miss recent writes. All three keys are unique, so read by them directly.
-      const contacts = await readBy(c.hubspot, 'contacts', s.customers.map((x) => x.id), HOLDER, 'stripe_customer_id');
-      const holders = await readBy(c.hubspot, 'contacts', s.customers.flatMap((x) => x.email ? [x.email.toLowerCase()] : []), HOLDER, 'email');
-      for (const customer of s.customers) {
-        const email = customer.email?.toLowerCase();
-        const mine = contacts.get(customer.id);
-        const holder = email ? holders.get(email) : undefined;
-        const twin = email ? emails.get(email) : undefined;
-        if (email && !twin) emails.set(email, customer.id);
-        const other = holder && holder.id !== mine?.id ? holder : undefined;
-        const owner = other?.properties.stripe_customer_deleted === 'true' ? undefined : other?.properties.stripe_customer_id;
-        if (other && (mine || doc.matchBy !== 'email')) {
-          problems.push(`${customer.id}: its email already belongs to contact ${other.id}${mine ? `, and it has a contact of its own (${mine.id})` : ''}`);
-        } else if (twin || owner) {
-          fine.push(`${customer.id}: share the contact of ${owner ?? twin}, which has the same email (nothing is written)`);
-        } else {
-          const props = applyMapping(doc, customer);
-          const target = mine ? `update contact ${mine.id}` : other ? `take over existing contact ${other.id}` : 'create a contact';
-          fine.push(`${customer.id}: ${target} (${Object.entries(props).filter(([k]) => k !== 'stripe_customer_id').map(([k, v]) => `${k}: ${v}`).join(', ')})`);
-        }
-      }
-      const deals = await readBy(c.hubspot, 'deals', s.payments.map((x) => x.id), ['stripe_payment_intent_id'], 'stripe_payment_intent_id');
-      const payment = s.payments.length ? await handlers.activeDoc(tenantId, 'payment_to_deal') : undefined;
-      for (const pi of s.payments) {
-        const deal = deals.get(pi.id);
-        const props = await handlers.dealProps(c, tenantId, pi, payment);
-        fine.push(`${pi.id}: ${deal ? `update deal ${deal.id}` : 'create a deal'} (${props.amount} ${props.deal_currency_code ?? ''})`);
-      }
+      const { fine, problems, records, leftOut } = await preview(sql, handlers, c, tenantId, s);
       const total = fine.length + problems.length;
-      const rest = s.more ? ' Stripe holds more customers than this: older ones are synced when they next change.' : '';
+      const rest = leftOut
+        ? ' Stripe has older customers that are not listed. The test run leaves them alone, and after go-live each is synced when it next changes, pays or gets a refund.'
+        : '';
       return problems.length
-        ? { passed: false, text: `Dry run on ${n(total, 'record')}: ${problems.length} would fail. Nothing was written.${rest}`, details: [...problems, ...fine] }
-        : { passed: true, text: `Dry run on ${n(total, 'record')}: all would sync. Nothing was written.${rest}`, details: fine };
+        ? { passed: false, text: `Dry run on ${n(total, 'record')}: ${problems.length} would fail. Nothing was written.${rest}`, details: [...problems, ...fine], records }
+        : { passed: true, text: `Dry run on ${n(total, 'record')}: all would sync. Nothing was written.${rest}`, details: fine, records };
     },
 
     async test_run(c, tenantId) {
-      const s = await sample(c);
-      if (!s.customers.length && !s.payments.length) return nothing;
+      // What the dry run listed and nothing else, also when Stripe has newer records by now.
+      const [dry] = await withTenant(sql, tenantId, (tx) => tx<{ records: Preview['records'] }[]>`
+        select evidence->'records' as records from gate_results where gate = 'dry_run' order by id desc limit 1`);
+      const { customers, payments } = dry!.records;
       await keepHistory(c, tenantId);
       const problems: string[] = [];
       const types: Record<HubSpotObjectType, Map<string, HubSpotProperty['type']>> = { contacts: new Map(), deals: new Map() };
@@ -221,9 +184,10 @@ export function createGoLive(deps: EngineDeps): GoLive {
 
       const written: Record<HubSpotObjectType, Map<string, Record<string, string>>> = { contacts: new Map(), deals: new Map() };
       /** Write through the event handler and keep the expected fields for a separate read. */
-      const tryOne = async (id: string, type: HubSpotObjectType, sync: () => Promise<Record<string, string>>) => {
+      const tryOne = async (id: string, type: HubSpotObjectType, sync: () => Promise<Record<string, string> | null>) => {
         try {
-          written[type].set(id, await sync());
+          const want = await sync();
+          if (want) written[type].set(id, want);
         } catch (e) {
           // A refusal is about this record, so the others are still worth trying. Anything else is about the provider.
           if (!(e instanceof ProviderError) || !['validation', 'conflict', 'not_found'].includes(e.errorClass)) throw e;
@@ -231,18 +195,33 @@ export function createGoLive(deps: EngineDeps): GoLive {
         }
       };
       const doc = await handlers.activeDoc(tenantId, 'customer_to_contact');
-      for (const x of s.customers) {
-        await tryOne(x.id, 'contacts', async () => {
-          const at = await handlers.syncCustomer(c, tenantId, x.id);
+      let notListed: string | undefined;
+      const gone = new Set<string>();
+      for (const id of customers) {
+        const x = await c.stripe.getCustomer(id);
+        await tryOne(id, 'contacts', async () => {
+          const at = await handlers.syncCustomer(c, tenantId, id);
           // A shared contact can be waiting for its owner's job, and no job runs before go-live.
-          if (at?.behind) await handlers.syncCustomer(c, tenantId, at.behind);
-          return applyMapping(doc, x);
+          if (at?.behind && customers.includes(at.behind)) await handlers.syncCustomer(c, tenantId, at.behind);
+          else notListed = at?.behind;
+          if (!x.deleted) return applyMapping(doc, x);
+          // One that was deleted in Stripe has its contact marked, if it has one.
+          gone.add(id);
+          return at && { stripe_customer_deleted: 'true' };
         });
+        if (notListed) {
+          // Nobody has seen what would change in that one, so it is not touched. The next dry run finds it by our link.
+          return {
+            gate: 'dry_run', passed: false,
+            text: `The test run stopped: ${id} shares the contact of ${notListed}, an older customer that was not listed. That contact was left as it is. Run this check again to see what would change in it.`,
+          };
+        }
       }
-      const payment = s.payments.length ? await handlers.activeDoc(tenantId, 'payment_to_deal') : undefined;
-      for (const x of s.payments) {
-        await tryOne(x.id, 'deals', async () => {
-          await handlers.syncPayment(c, tenantId, x.id);
+      const payment = payments.length ? await handlers.activeDoc(tenantId, 'payment_to_deal') : undefined;
+      for (const id of payments) {
+        const x = await c.stripe.getPaymentIntent(id);
+        await tryOne(id, 'deals', async () => {
+          await handlers.syncPayment(c, tenantId, id);
           return handlers.dealProps(c, tenantId, x, payment);
         });
       }
@@ -252,7 +231,7 @@ export function createGoLive(deps: EngineDeps): GoLive {
         const links = await withTenant(sql, tenantId, (tx) => tx<{ stripe_id: string; hubspot_id: string; shared: boolean }[]>`
           select stripe_id, hubspot_id, shared from links
           where stripe_type = ${type === 'contacts' ? 'customer' : 'payment_intent'} and stripe_id = any(${[...expected.keys()]}::text[])`);
-        const fields = [...new Set([...expected.values()].flatMap((want) => Object.keys(want)))];
+        const fields = [...new Set([...(type === 'contacts' ? ['stripe_customer_id'] : []), ...[...expected.values()].flatMap((want) => Object.keys(want))])];
         const records = await readBy(c.hubspot, type, links.map((l) => l.hubspot_id), fields);
         for (const [id, want] of expected) {
           const link = links.find((l) => l.stripe_id === id);
@@ -261,6 +240,8 @@ export function createGoLive(deps: EngineDeps): GoLive {
             problems.push(`${id}: HubSpot did not return the record.`);
             continue;
           }
+          // Only a contact that names the deleted customer is marked. On one that no longer does, nothing was written.
+          if (gone.has(id) && got.properties.stripe_customer_id !== id) continue;
           for (const [name, value] of Object.entries(want)) {
             // A customer sharing a contact wrote nothing to it. The email is what they have in common.
             if (link.shared && name !== 'email') continue;
@@ -270,7 +251,7 @@ export function createGoLive(deps: EngineDeps): GoLive {
           }
         }
       }
-      const synced = `${n(s.customers.length, 'customer')} and ${n(s.payments.length, 'payment')}`;
+      const synced = `${n(customers.length, 'customer')} and ${n(payments.length, 'payment')}`;
       return problems.length
         ? { passed: false, text: `Synced ${synced} to HubSpot and read them back: ${n(problems.length, 'problem')}.`, details: problems }
         : { passed: true, text: `Synced ${synced} to HubSpot and read them back. Every field matched.` };
@@ -289,7 +270,7 @@ export function createGoLive(deps: EngineDeps): GoLive {
 
   const record = (tx: Tx, tenantId: TenantId, gate: GateId, o: Outcome) => tx`
     insert into gate_results (tenant_id, gate, passed, evidence, checked_at)
-    values (${tenantId}, ${gate}, ${o.passed}, ${tx.json({ text: o.text, details: o.details ?? [] })}, ${clock.now()})`;
+    values (${tenantId}, ${gate}, ${o.passed}, ${tx.json({ text: o.text, details: o.details ?? [], ...(o.records ? { records: o.records } : {}) } as never)}, ${clock.now()})`;
   const audit = (tx: Tx, tenantId: TenantId, actor: string, action: string) => tx`
     insert into audit_log (tenant_id, actor, action, at) values (${tenantId}, ${actor}, ${action}, ${clock.now()})`;
   const liveAt = async (tenantId: TenantId): Promise<Date | null> => {
@@ -315,7 +296,7 @@ export function createGoLive(deps: EngineDeps): GoLive {
 
   async function check(tenantId: TenantId, id: GateId, signedOffBy?: string): Promise<Gate[]> {
     if (!ORDER.includes(id)) refuse(404, 'No such check.');
-    if (await liveAt(tenantId)) refuse(409, 'This customer is already live.');
+    if (await liveAt(tenantId)) refuse(409, 'Your company is already live.');
     const before = (await gates(tenantId)).slice(0, ORDER.indexOf(id));
     if (before.some((g) => g.status !== 'passed')) refuse(409, 'An earlier check has not passed yet.');
 
@@ -335,7 +316,7 @@ export function createGoLive(deps: EngineDeps): GoLive {
       }
       await withTenant(sql, tenantId, async (tx) => {
         const [first] = await tx`update tenants set live_at = ${clock.now()} where live_at is null returning id`;
-        if (!first) refuse(409, 'This customer is already live.');
+        if (!first) refuse(409, 'Your company is already live.');
         const [held] = await tx<{ n: number }[]>`select count(*)::int as n from jobs where state = 'ready'`;
         const waiting = held!.n ? ` ${n(held!.n, 'change')} that arrived before this ${held!.n === 1 ? 'is' : 'are'} now being synced.` : '';
         await record(tx, tenantId, id, { passed: true, text: `Live.${waiting}` });
@@ -343,7 +324,7 @@ export function createGoLive(deps: EngineDeps): GoLive {
       });
     } else {
       const o = await run(id, tenantId);
-      await withTenant(sql, tenantId, (tx) => record(tx, tenantId, id, o));
+      await withTenant(sql, tenantId, (tx) => record(tx, tenantId, o.gate ?? id, o));
     }
     return gates(tenantId);
   }
