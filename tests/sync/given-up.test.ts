@@ -119,3 +119,37 @@ it('a job given up on because its worker kept dying raises one too, and no incid
   expect(crash!.fix).not.toMatch(/was run again/);
   expect(crash!.fix).toContain('unless that was its last try');
 }, 60_000);
+
+it("a payment and its customer both given up on: replaying the payment's incident alone closes both, because it brings the customer in", async () => {
+  const { w, add, incidents, mend } = await refused(25);
+  const id = add('one');
+  const paid = w.stripe.admin.createSucceededPayment({ customer: id, amount: 4_900, currency: 'eur' }).id;
+  await w.settle();
+  expect((await incidents()).map((i) => [i.cause, i.state, i.affected[0]]).sort()).toEqual([['GAVE_UP', 'open', id], ['GAVE_UP', 'open', paid]].sort());
+
+  mend();
+  await w.engine.replay(w.tenantId, (await incidents()).find((i) => i.affected[0] === paid)!.id);
+  await w.settle();
+  expect(checkWorld(w)).toEqual({ lost: [], duplicated: [], mismatched: [] });
+  expect((await incidents()).map((i) => [i.state, i.actions.at(-1)])).toEqual(Array(2).fill(['resolved', 'Resolved: the record went through.']));
+  expect(await db.admin`select 1 from jobs where kind = 'customer' and state <> 'done'`).toHaveLength(0); // so the runbook no longer lists it
+}, 60_000);
+
+it("replaying a payment that does not write its customer leaves the customer's incident open", async () => {
+  const { w, add, incidents, mend } = await refused(26);
+  const id = add('one');
+  mend();
+  await w.settle(); // the customer is in HubSpot, and then an edit of it and a payment are given up on
+  const real = w.hubspot.handle;
+  w.hubspot.handle = async (req, o) => (/batch\/upsert|\/contacts\/\d/.test(req.url) && req.method !== 'GET' ? { status: 400, headers: {}, body: '{"category":"VALIDATION_ERROR"}' } : real(req, o));
+  w.stripe.admin.updateCustomer(id, { name: 'Edited Since' });
+  const paid = w.stripe.admin.createSucceededPayment({ customer: id, amount: 4_900, currency: 'eur' }).id;
+  await w.settle();
+  expect(await incidents()).toHaveLength(2);
+
+  w.hubspot.handle = real;
+  await w.engine.replay(w.tenantId, (await incidents()).find((i) => i.affected[0] === paid)!.id);
+  await w.settle();
+  expect(Object.fromEntries((await incidents()).map((i) => [i.affected[0], i.state]))).toEqual({ [id]: 'open', [paid]: 'resolved' });
+  expect(checkWorld(w).mismatched).not.toEqual([]); // the edit is still to come
+}, 60_000);

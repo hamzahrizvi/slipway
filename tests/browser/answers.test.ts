@@ -124,7 +124,7 @@ test('an incident opens where it can be seen, leads back to the list, and stays 
   const { page, button, focused, goTo } = await (await demo.visitor({ width: 390, height: 844 })).tab('break-it');
   const incident = (n: number) => ({
     id: `inc_${n}`, cause: 'AUTH_EXPIRED', side: 'customer_config', provider: 'hubspot', state: 'open', detectedAt: new Date().toISOString(), resolvedAt: null,
-    summary: `Summary ${n} ${LONG}`, fix: 'None.', affected: [`cus_${n}`], about: { [`cus_${n}`]: LONG }, actions: [LONG],
+    summary: `Summary ${n} ${LONG}`, fix: 'None.', affected: [`cus_${n}`], about: { [`cus_${n}`]: LONG }, actions: [{ text: LONG, at: null }],
   });
   let incidents = [8, 7, 6, 5, 4, 3, 2, 1].map(incident);
   await page.route('**/api/incidents', (r) => r.fulfill({ json: incidents }));

@@ -792,7 +792,10 @@ function Incidents({ id }: { id: string | undefined }) {
             ) : (
               <ol className="plain">
                 {shown.actions.map((a, n) => (
-                  <li key={n}>{a}</li>
+                  <li key={n}>
+                    {a.at && <span className="meta">{when(a.at)}: </span>}
+                    {a.text}
+                  </li>
                 ))}
               </ol>
             )}

@@ -68,6 +68,35 @@ function lastError(error: string): { side: Side; provider: Provider | null; why:
   return { side: 'platform', provider: null, why };
 }
 
+const count = (stuck: number, of: number) =>
+  of === 1 ? 'The record' : stuck === of ? `None of the ${of} records` : `${stuck} of the ${of} records`;
+
+/** How a replay of `of` records ended, as a sentence. `stuck` of them did not get through, and `why` says what they wait for. */
+export const replayEnded = (of: number, stuck = 0, why = ''): string =>
+  !stuck ? (of === 1 ? 'The record got through.' : `All ${of} records got through.`)
+    : `${count(stuck, of)} ${stuck === of && of > 1 ? 'got' : 'did not get'} through: ${why}`;
+
+/** What keeps a record from getting through, and what has to happen first. By itself it goes in after that. */
+export const WAITS_FOR = {
+  go_live: () => 'the company is not live yet. What waits goes in by itself once the go-live checklist has passed.',
+  auth: (p: Provider) => `${NAMES[p]} still refuses our ${p === 'stripe' ? 'key. Slipway needs a new Stripe key' : 'login. Reconnect HubSpot'} first, and what waits then goes in by itself.`,
+  outage: (p: Provider) => `${NAMES[p]} does not answer yet. What waits goes in by itself once it answers again.`,
+  rate_limit: (p: Provider) => `${NAMES[p]} still turns our calls away. What waits goes in by itself once it takes them again.`,
+  field: () => 'a field that is written to is still missing in HubSpot. What waits goes in by itself once it is put back.',
+  email: () => 'the email still belongs to a different HubSpot contact. Put that right first, then replay again.',
+};
+
+/**
+ * The same for a job that has not got in, from the last error that the queue kept. Null while it may still get in by trying again:
+ * only a job that was given up on (`dead`) is over after any error.
+ */
+export function stuckOn(error: string | null, dead: boolean): string | null {
+  const [, provider, errorClass, code] = /^(stripe|hubspot) (\w+)(?: (.+))?$/.exec(error ?? '') ?? [];
+  if (code === 'PROPERTY_DOESNT_EXIST') return WAITS_FOR.field();
+  if (!dead) return errorClass === 'auth' || errorClass === 'rate_limit' ? WAITS_FOR[errorClass](provider as Provider) : null;
+  return `${lastError(error ?? '').why.replace(/\.$/, '')}. Put that right first, then replay again.`;
+}
+
 /** Coded rules from what the product observed to what went wrong. At most one finding per cause and provider, except GAVE_UP: one per record. */
 export function diagnose(evidence: Evidence): Finding[] {
   const findings: Finding[] = [];

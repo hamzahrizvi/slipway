@@ -14,6 +14,7 @@ import { withSystem, withTenant } from '../db/pool.ts';
 import { connectionStates } from '../golive/connections.ts';
 import { describeRecords, HISTORY } from '../golive/records.ts';
 import { ENDED_REFUSED } from '../sync/engine.ts';
+import type { Replay } from '../sync/engine.ts';
 
 /** The largest payment a visitor can take, in cents. */
 const MAX_PAYMENT = 100_000_000;
@@ -84,14 +85,14 @@ const NOTED = {
   duplicate_webhook: `${CAUSE_TITLES.DUPLICATE_DELIVERY}. Stripe sent the same event more than once. Each repeat was recognised by its event id and dropped, so nothing is needed.`,
   out_of_order: `${CAUSE_TITLES.OUT_OF_ORDER}. An event came after a newer one for the same record. Slipway reads the record itself from Stripe, so the late event changed nothing and nothing is needed.`,
 };
-/** How each kind of incident ends. `them` is the provider it was about. */
+/** How each kind of incident ends. `them` is the provider it was about. A change may still wait for something else, such as the other one. */
 const RECOVERED: Record<Exclude<Cause, 'DUPLICATE_DELIVERY' | 'OUT_OF_ORDER'>, (them: string) => string> = {
   MISSED_WEBHOOK: (them) => `The missing events were found in ${them}'s own log and handled.`,
-  SIGNATURE_MISMATCH: (them) => `The rejected events were found in ${them}'s own log and handled.`,
-  AUTH_EXPIRED: (them) => `${them} accepts our login again and no change is waiting.`,
-  RATE_LIMITED: (them) => `${them} takes our calls again and no change is waiting.`,
-  PROVIDER_OUTAGE: (them) => `${them} answers again and no change is waiting.`,
-  AMBIGUOUS_TIMEOUT: (them) => `The call to ${them} was made again. Writes are keyed on the Stripe id, so there is no second record.`,
+  SIGNATURE_MISMATCH: (them) => `The rejected events were found in ${them}'s own log and no change is waiting for ${them}.`,
+  AUTH_EXPIRED: (them) => `${them} accepts our login again and no change is waiting for that.`,
+  RATE_LIMITED: (them) => `${them} takes our calls again and no change is waiting for that.`,
+  PROVIDER_OUTAGE: (them) => `${them} answers again and no change is waiting for that.`,
+  AMBIGUOUS_TIMEOUT: (them) => `${them} answers again. Writes are keyed on the Stripe id, so making the call again leaves no second record.`,
   SCHEMA_DRIFT: (them) => `${them} takes every field we send again and no change is waiting.`,
   WORKER_CRASH: () => 'The job went back to the queue and another worker ran it, unless that was its last try.',
   EMAIL_CONFLICT: () => 'The email clash is settled.',
@@ -238,7 +239,7 @@ export function buildServer(opts: ServerOptions) {
   // ponytail: three small reads for every poll of the page. Let the engine report as it goes if many visitors watch at once.
   const catchUp = async (s: Sandbox) => {
     const seen = await withTenant(sql, s.world.tenantId, async (tx) => ({
-      incidents: await tx`select id, cause, provider, summary, detected_at, resolved_at, actions from incidents order by detected_at`,
+      incidents: await tx`select id, cause, provider, summary, detected_at, resolved_at, actions, replays from incidents order by detected_at`,
       inbox: await tx`
         select out_of_order, received_at, last_duplicate_at from inbox_events
         where out_of_order or last_duplicate_at is not null order by received_at`,
@@ -253,6 +254,9 @@ export function buildServer(opts: ServerOptions) {
     for (const i of seen.incidents) {
       const cause = i.cause as keyof typeof RECOVERED;
       once(`noticed ${i.id}`, 'effect', `Slipway noticed: ${CAUSE_TITLES[cause]}. ${i.summary}`, i.id, i.detected_at);
+      for (const { action, ended } of i.replays as Replay[]) {
+        if (ended) once(`replay ${i.id} ${action}`, ended.ok ? 'recovery' : 'effect', `Replay ended: ${CAUSE_TITLES[cause]}. ${ended.how}`, i.id, new Date(ended.at));
+      }
       if (!i.resolved_at) continue;
       const them = (i.provider as Provider | null) === 'stripe' ? 'Stripe' : 'HubSpot';
       const how = i.actions.includes(ENDED_REFUSED) ? `${them} answers again, but refuses our login.` : RECOVERED[cause](them);
@@ -548,11 +552,16 @@ export function buildServer(opts: ServerOptions) {
       const fault = r.state !== 'resolved' && r.provider === 'hubspot' ? ONLY_SWITCHED_OFF[r.cause as Cause] : undefined;
       return fault && activeFaults(s).includes(fault) ? fault : null;
     };
+    /** A replay is told with its time and, once that is known, how it ended. */
+    const done = (r: (typeof rows)[number]) => (r.actions as string[]).map((text, n) => {
+      const replay = (r.replays as Replay[]).find((x) => x.action === n);
+      return { text: replay?.ended ? `${text} ${replay.ended.how}` : text, at: replay?.at ?? null };
+    });
     return rows.map((r) => ({
       id: r.id, cause: r.cause, side: r.side, provider: r.provider, state: r.state,
       detectedAt: (r.detected_at as Date).toISOString(), resolvedAt: (r.resolved_at as Date | null)?.toISOString() ?? null,
       summary: r.summary, fix: r.fix, demoFault: demoFault(r), affected: r.affected as string[],
-      about: Object.fromEntries((r.affected as string[]).flatMap((id) => (about[id] ? [[id, about[id]]] : []))), actions: r.actions as string[],
+      about: Object.fromEntries((r.affected as string[]).flatMap((id) => (about[id] ? [[id, about[id]]] : []))), actions: done(r),
     }));
   };
 
@@ -562,9 +571,10 @@ export function buildServer(opts: ServerOptions) {
     const s = visitor(req);
     const { id } = req.params as { id: string };
     const incident = (await incidents(s)).find((i) => i.id === id) ?? refuse(404, 'No such incident.');
+    const pressed = clock.now(); // the line about how it ended comes after this one
     const count = await s.world.engine.replay(s.world.tenantId, incident.id as string);
     if (!count) refuse(409, 'This incident touched no records, so there is nothing to replay.');
-    say(s, 'action', `Incident replayed: ${count} record${count === 1 ? '' : 's'} queued again.`, id);
+    say(s, 'action', `Incident replayed: ${count} record${count === 1 ? '' : 's'} queued again.`, id, pressed);
     return (await incidents(s)).find((i) => i.id === id);
   });
 

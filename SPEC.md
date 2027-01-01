@@ -59,7 +59,7 @@ every start gives `slipway_app` that password and leaves `slipway_lab` without o
 | `jobs` | The queue | `kind`, `object_key`, `state` (`ready`, `running`, `done`, `dead`), `run_at`, `attempts`, `locked_by`, `locked_at`, `last_error`, `diagnosed` (a dead job that has raised its incident); unique partial index on `(tenant_id, kind, object_key) where state = 'ready'` |
 | `links` | Stripe id to HubSpot id | unique `(tenant_id, stripe_type, stripe_id)`; `synced_at`; `email_held_by`, the contact that has a customer's email, and `synced_hash`, a hash of the email seen on it then; `remembered`, what each side held at the last sync (see Two-way rules); `waiting`, what waits for a person, with both values (see The two-way job) |
 | `attempts` | Every outbound call, except the regular look at HubSpot's fields while HubSpot answers (see Two-way rules). Those of the lasting customer are kept for 30 days | the `Attempt` type plus `tenant_id`, `job_id` |
-| `incidents` | Open and past findings | `cause`, `side`, `provider`, `state` (`open`, `recovering`, `resolved`), `detected_at`, `resolved_at`, `summary`, `fix`, `missing_fields` (see Removed fields) |
+| `incidents` | Open and past findings | `cause`, `side`, `provider`, `state` (`open`, `recovering`, `resolved`), `detected_at`, `resolved_at`, `summary`, `fix`, `missing_fields` (see Removed fields), `replays`: the time of each replay and how it ended (see Replay) |
 | `gate_results` | Go-live checklist | `gate`, `passed`, `evidence jsonb`, `checked_at` |
 | `sending` | The fields a sync gave a value and of which HubSpot's answer is not noted yet (see Sync rules) | one row per record, with field names only. With two ways on also the write under way to each side, `to_hubspot` and `to_stripe`, with its values, until the link remembers it |
 | `imports` | The history import, one per customer | `state` (`running`, `stopped`, `finished`), `customers_done`, `payments_done`, and its place: `phase` and `page` (see History import) |
@@ -92,7 +92,8 @@ is never touched.
 - **Given up:** the next tick turns a dead job into a `GAVE_UP` incident that names the record and the last error in
   plain words; whose side it is on follows from that error. A refusal with a status that has no class of its own (402, 423) is
   told with its number. A record has at most one open: another give-up updates it.
-  It closes when a later job for that record goes through, replayed or not, and never just because the queue is quiet.
+  It closes when a later job for that record goes through, replayed or not, and never just because the queue is quiet. That of a
+  customer closes too when a payment's job has written that customer, as it does for one that was not in HubSpot yet.
 - **Lease:** a `running` job whose `locked_at` is older than the lease goes back to `ready`, put there by a worker that
   serves its customer. Handlers are therefore idempotent. A worker ends, fails or puts back only a job that is still locked
   under its own name (`locked_by`), so one that wakes up late changes nothing of a job that another has taken over.
@@ -137,6 +138,12 @@ is never touched.
   tick plans one for any paused connection that has none waiting or running. A `validation` error
   naming a property pauses that flow only (see Removed fields).
 
+- **When trouble with one provider is over** its incident closes: a refused key, an outage, timeouts, a rate limit, or a wrong signing
+  secret (see Rejected webhooks). For the first four that is once the newest call to that provider was answered and the connection
+  is neither paused nor on hold. It closes within two minutes, also while a change still waits for something else: for go-live,
+  for the other provider, or for a removed field. While a change of a live customer still waits for that same
+  provider, it stays open. Where no job calls HubSpot, because the changes wait for Stripe, the look at HubSpot's fields asks.
+- The other incidents, except that of a given-up record, close once they are no longer seen and no job waits at all.
 - The sweep leaves an event alone for 30 seconds, because its webhook may still be on the way, and never looks
   further back than the moment the customer connected. It asks for the five kinds of event that Slipway follows
   (`STRIPE_EVENTS`): Stripe has many more, which are never sent to us and so are not missed.
@@ -172,8 +179,11 @@ so what changed meanwhile arrives afterwards, once. The tick goes on as always: 
 | Server errors, no connection, timeouts | goes on asking: it is its own test call, and pauses nothing | `PROVIDER_OUTAGE`, after three sweeps in a row, or when jobs opened the circuit |
 
 - The incident stays open until a call to Stripe is answered, also when no job waits. It is one incident for as long as that takes.
+  Before go-live, or while HubSpot refuses our login, it closes then too, although changes wait (see Sync rules).
   A refused key is an answer too: an outage or a rate limit before it is then over, and only `AUTH_EXPIRED` stays open.
-  Activity then says that the provider answers but refuses our login, not that no change is waiting.
+  Activity then says that the provider answers but refuses our login, not that no change is waiting for that.
+- A refused key, whoever was told, ends the count of sweeps without an answer. So after a new key it takes three in a row again to
+  name an outage.
 - After a refusal only the key matters. A call that fails in another way, such as a go-live check or one that was under way
   at that moment, does not send the sweep back to Stripe and raises no incident.
 - A timeout at Stripe is never `AMBIGUOUS_TIMEOUT`. One-way sync only reads there, and after a write of two-way sync the next try
@@ -230,7 +240,8 @@ answered `400` and raises no incident.
   30 seconds old, and queues its record; the next tick raises `SIGNATURE_MISMATCH`, which names the records.
 - **It stays open**, and takes in every later record, however quiet it is and also after a replay, until another secret is
   entered. It then closes 30 seconds later at the earliest, when the sweep has found everything that was rejected before,
-  and only when no job waits. Entering the secret that is already on file changes nothing.
+  and not while a change of a live customer waits for Stripe. One that waits for HubSpot, a removed field or go-live
+  does not keep it open. Entering the secret that is already on file changes nothing.
 - It also closes when a webhook for an event newer than all of that passes the check: the secret on file is right.
 - **A new secret that is wrong too** cannot be told from a right one until Stripe sends something: the incident closes, and
   the next rejected webhook of Stripe's raises a new one.
@@ -350,6 +361,7 @@ changing a record costs no call for its fields.
   once cost 63 calls, 60 writes, the list and two reads. HubSpot's guide allows 100 records in a batch and names no number for a read
   with history, so it is half of that.
 - Of a customer at rest it costs two calls every 30 seconds at most, or as often as the server ticks. It writes nothing to HubSpot.
+- While the newest call to HubSpot failed and an incident about that is open, the look is made also when nothing is remembered yet.
 - It raises no incident and waits while the connection is paused or on hold. A look that gets no answer is made again 30 seconds
   later. It makes `attempts` rows only while the newest call to HubSpot on file was refused, turned away or not answered.
 
@@ -562,9 +574,16 @@ sixth payment was refunded in part or whole, and one more customer with a paymen
 ## Replay
 
 - An incident keeps the Stripe ids of the records it touched. While a connection is paused, that includes every record
-  waiting for it.
+  waiting for it. A worker that stopped during a test call touched none, so there is nothing to replay (`409`).
 - Replaying queues those records again. Each job reads the record from Stripe as it is now and writes to the same HubSpot
   record, so a replay is safe at any time, before the cause is fixed included.
+- **Recovering** means that a replay is under way and nothing is known to stand in its way. When Slipway knows of nothing, it asks
+  HubSpot first for the fields of each kind of record it replays: two calls at most, which are not kept. While the customer is not
+  live, a connection is paused or on hold, HubSpot does not take the call or a field is missing, the incident stays open.
+- **Each replay is kept with its time and how it ended,** once the tick knows: every record got through, or how many did not and why. That
+  is when one was given up on again, or waits for what trying again does not bring: go-live, a new login or key, an answer, the end
+  of a rate limit, a removed field. What waits goes in by itself after that, and the incident closes without a second replay. What
+  was said of the first one stays. Activity has a line for each that ended.
 - The Incidents page and the runbook's "What needs attention" say whose each record is: a payment's amount, currency and
   customer's name, a customer's name. This comes from the newest event stored about the record (`src/golive/records.ts`),
   so no provider is called. The amount is what was paid, also after a refund. A payment without a customer says so. A

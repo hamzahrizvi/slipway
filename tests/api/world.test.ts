@@ -67,7 +67,7 @@ it('an incident lists its records, is in the runbook while open, and can be repl
   expect(text(await doc('runbook'))).toMatch(new RegExp(`Open incident since .*${CAUSE_TITLES.EMAIL_CONFLICT}\\. Records: ${b!.id}`));
 
   const replayed = await post(`/api/incidents/${incident.id}/replay`);
-  expect(replayed.json()).toMatchObject({ state: 'recovering', actions: ['Replayed: 1 record queued again.'] });
+  expect(replayed.json()).toMatchObject({ state: 'recovering', actions: [{ text: 'Replayed: 1 record queued again.' }] });
   await w.settle();
   expect((await get('/api/incidents')).json()[0].state).toBe('open'); // nothing was put right, so it is still a problem
   expect((await post('/api/incidents/nope/replay')).statusCode).toBe(404);
