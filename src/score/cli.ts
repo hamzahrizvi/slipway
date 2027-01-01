@@ -11,7 +11,7 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { createTestDb } from '../lab/scratch-db.ts';
-import { playImport, toldImport } from './import.ts';
+import { playImport, SMALLEST, toldImport } from './import.ts';
 import { byCause, passed, playPair, runPairs, untold } from './pairs.ts';
 import { playWorld, runScore } from './run.ts';
 import { LEFT_OUT, playStory, runStories, told } from './stories.ts';
@@ -35,6 +35,10 @@ const given = {
   stories: whole('stories'), story: whole('story'), pairs: whole('pairs'), pair: whole('pair'),
   import: whole('import'),
 };
+if (values.import !== undefined && given.import < SMALLEST) {
+  console.error(`--import must be at least ${SMALLEST}, or the company that is made has too few customers`);
+  process.exit(1);
+}
 const { seed } = given;
 
 const LANES = 4;

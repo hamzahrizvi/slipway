@@ -1,11 +1,16 @@
 // Lab code: compares what Stripe holds with what reached HubSpot.
 import type { World } from '../core/types.ts';
 import { applyMapping, defaultMappings } from '../mapping/mapping.ts';
+import type { Owner } from '../mapping/reconcile.ts';
 
 export interface WorldCheck { lost: string[]; duplicated: string[]; mismatched: string[] }
 
 // ponytail: checks against the default mappings. Pass the tenant's active mapping in when a scenario changes it.
-export function checkWorld(world: World): WorldCheck {
+/**
+ * `settings`: who may change each contact field, for a customer with two ways on. Then what is empty on one side only is wrong
+ * too, unless that side has the field to itself, and a name may be split in any way. A field that waits for a person is mismatched.
+ */
+export function checkWorld(world: World, settings?: Record<string, Owner>): WorldCheck {
   const out: WorldCheck = { lost: [], duplicated: [], mismatched: [] };
   const s = world.stripe.admin.snapshot();
   const h = world.hubspot.admin.snapshot();
@@ -14,6 +19,7 @@ export function checkWorld(world: World): WorldCheck {
 
   const alive = new Set(s.customers.filter((c) => !c.deleted).map((c) => c.id));
   const lower = (v: string | null | undefined) => v?.toLowerCase();
+  const nameOf = (p: Record<string, string | null>) => [p.firstname, p.lastname].filter(Boolean).join(' ');
   const same = (field: string, a: string | null | undefined, b: string | undefined) => (field === 'email' ? lower(a) === lower(b) : a === b);
   const events = Map.groupBy(s.events, (e) => e.data.object.id);
 
@@ -33,6 +39,11 @@ export function checkWorld(world: World): WorldCheck {
     const want = applyMapping(docs.customer_to_contact, c);
     for (const { to: k } of docs.customer_to_contact.fields) {
       const got = found[0]!.properties[k];
+      if (settings && k.endsWith('name') && nameOf(found[0]!.properties) === nameOf(want)) continue;
+      if (settings?.[k] && settings[k] !== 'stripe') {
+        if (!same(k, got || undefined, want[k]) && (got || settings[k] !== 'hubspot')) out.mismatched.push(`${c.id}.${k}`);
+        continue;
+      }
       // Empty in Stripe: HubSpot may have what a person typed there, or an earlier owner of the contact left, but not what
       // this customer once had itself.
       const wrong = want[k] !== undefined ? !same(k, got, want[k])
