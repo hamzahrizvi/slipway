@@ -578,8 +578,11 @@ sixth payment was refunded in part or whole, and one more customer with a paymen
 - Replaying queues those records again. Each job reads the record from Stripe as it is now and writes to the same HubSpot
   record, so a replay is safe at any time, before the cause is fixed included.
 - **Recovering** means that a replay is under way and nothing is known to stand in its way. When Slipway knows of nothing, it asks
-  HubSpot first for the fields of each kind of record it replays: two calls at most, which are not kept. While the customer is not
+  HubSpot first for its contact fields, and for its deal fields when a payment is replayed: two calls at most, which are not kept. A
+  payment needs the contact fields too, because it writes its customer when that is not in HubSpot yet. While the customer is not
   live, a connection is paused or on hold, HubSpot does not take the call or a field is missing, the incident stays open.
+- HubSpot is asked also while its connection waits out an outage or a rate limit, because that may be over since the last call. When
+  it answers, the connection is no longer paused or on hold, as after a test call that got through, and the replay goes at once.
 - **Each replay is kept with its time and how it ended,** once the tick knows: every record got through, or how many did not and why. That
   is when one was given up on again, or waits for what trying again does not bring: go-live, a new login or key, an answer, the end
   of a rate limit, a removed field. What waits goes in by itself after that, and the incident closes without a second replay. What

@@ -938,22 +938,24 @@ export function createSyncEngine(deps: EngineDeps, tenants: TenantId[]): SyncEng
 
   /**
    * Whether HubSpot takes our calls now and has every field that these records need: asked when a replay is pressed, because Slipway
-   * may not have met the trouble yet. Two calls at most. They say nothing about a record: how a replay ends, its jobs tell.
+   * may not have met the trouble yet, or not that it is over. Two calls at most. They say nothing about a record: how a replay ends,
+   * its jobs tell. Resolves `field` when one is missing, and the error's class when a call fails.
    */
-  async function hubspotIsReady(tenantId: TenantId, records: string[]): Promise<boolean> {
+  async function askHubSpot(tenantId: TenantId, records: string[]): Promise<'ready' | 'field' | ErrorClass> {
     const hubspot = await quietHubSpot(deps, tenantId);
     try {
       for (const [flow, type] of [['customer_to_contact', 'contacts'], ['payment_to_deal', 'deals']] as const) {
-        if (!records.some((id) => id.startsWith('cus_') === (type === 'contacts'))) continue;
+        // A payment writes its customer too when that is not in HubSpot yet, and only its job finds out.
+        if (type === 'deals' && records.every((id) => id.startsWith('cus_'))) continue;
         const has = (await hubspot.listProperties(type)).map((p) => p.name);
         const doc = await activeDoc(tenantId, flow);
         const needs = [...doc.fields.map((f) => f.to), ...Object.keys(doc.constants ?? {}), ...OUR_PROPERTIES.filter((p) => p.type === type).map((p) => p.name)];
-        if (needs.some((f) => !has.includes(f))) return false;
+        if (needs.some((f) => !has.includes(f))) return 'field';
       }
-      return true;
+      return 'ready';
     } catch (e) {
       if (!(e instanceof ProviderError)) throw e;
-      return false;
+      return e.errorClass;
     }
   }
 
@@ -1362,7 +1364,10 @@ export function createSyncEngine(deps: EngineDeps, tenants: TenantId[]): SyncEng
       const [found, waits] = await withTenant(sql, tenantId, async (tx) => [await find(tx), await heldBy(tx, tenantId, clock.now())] as const);
       if (!found) return null;
       if (!found.affected.length) return 0;
-      const ready = !waits && await hubspotIsReady(tenantId, found.affected);
+      // An outage or a rate limit of HubSpot's may be over since Slipway last asked. Only HubSpot knows.
+      const passing = [WAITS_FOR.outage('hubspot'), WAITS_FOR.rate_limit('hubspot')];
+      const answer = !waits || passing.includes(waits) ? await askHubSpot(tenantId, found.affected) : null;
+      const answers = answer === 'ready' || answer === 'field';
       const now = clock.now();
       return withTenant(sql, tenantId, async (tx) => {
         const incident = await find(tx);
@@ -1373,13 +1378,23 @@ export function createSyncEngine(deps: EngineDeps, tenants: TenantId[]): SyncEng
         }
         // What an earlier try ran into says nothing about this replay (endReplays).
         await tx`update jobs set last_error = null where state = 'ready' and kind in ('customer', 'payment') and object_key = any(${records}::text[])`;
-        const why = await heldBy(tx, tenantId, now);
+        if (waits && answers) {
+          // As after a test call that got through: the jobs may go now.
+          await tx`
+            update connections set not_before = null, status = case when status = 'paused_outage' then 'active' else status end
+            where provider = 'hubspot'`;
+        }
+        let why = await heldBy(tx, tenantId, now);
+        if (why && passing.includes(why)) { // still, or by now for another reason
+          if (answer === 'auth' || answer === 'rate_limit') why = WAITS_FOR[answer]('hubspot');
+          else if (NO_ANSWER.some((x) => x === answer)) why = WAITS_FOR.outage('hubspot');
+        }
         const replay: Replay = { at: now.toISOString(), action: done, records };
         if (why) replay.ended = { at: replay.at, ok: false, how: replayEnded(records.length, records.length, why) };
         await tx`
           update incidents set actions = actions || ${`Replayed: ${records.length} record${records.length === 1 ? '' : 's'} queued again.`}::text,
             replays = ${tx.json([...replays, replay] as never)},
-            state = case when state = 'resolved' then state when ${ready && !why} then 'recovering' else 'open' end
+            state = case when state = 'resolved' then state when ${answer === 'ready' && !why} then 'recovering' else 'open' end
           where id = ${incidentId}`;
         await tx`
           insert into audit_log (tenant_id, actor, action, detail, at)

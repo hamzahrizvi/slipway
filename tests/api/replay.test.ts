@@ -12,12 +12,13 @@ import type { TestDb } from '../helpers/db.ts';
 let db: TestDb;
 let w: World;
 let app: ReturnType<typeof buildServer>;
+let company = false;
 const clock = createManualClock();
 beforeAll(async () => {
   db = await createTestDb();
   app = buildServer({
     sql: db.sql, clock, sessionSecret: 's', webDir: 'no-such-folder',
-    createWorld: async (o) => (w = await createWorld(o)),
+    createWorld: async (o) => (w = await createWorld({ ...o, company })),
   });
 }, 60_000);
 afterAll(() => db?.drop());
@@ -119,6 +120,71 @@ it('Field removed: a replay that failed and a later one that worked are told apa
     'Incident replayed: 1 record queued again.',
     'Replay ended: A mapped field was removed or changed. The record got through.',
   ]);
+}, 60_000);
+
+it.each((['provider_down', 'rate_limit'] as const).flatMap((fault) => [0, 1, 3].map((s) => [fault, s] as const)))(
+  'pressed while HubSpot fails (%s) and again %i s after that is over: the second is not told as failed, and ends as got through', async (fault, s) => {
+    const v = await visitor();
+    await v.fault(fault, true);
+    const paid = v.pay();
+    await v.wait(30_000);
+    const { id } = await v.incident();
+    await v.replay(id);
+    await v.wait(7_000); // how it ended is known by now
+    // By itself Slipway asks HubSpot again in five seconds at the earliest, so it does not know yet that HubSpot answers.
+    const soon = () => new Date(clock.now().getTime() + 5_000);
+    while (!(await db.admin`
+      select 1 from connections c where tenant_id = ${v.world.tenantId} and (not_before > ${soon()} or exists (
+        select 1 from jobs j where j.tenant_id = c.tenant_id and j.kind = 'probe' and j.state = 'ready' and j.run_at > ${soon()}))`).length) await v.wait(1_000);
+    await v.fault(fault, false);
+    await v.wait(s * 1_000);
+    expect(v.deals()).toEqual([]);
+    const again = await v.replay(id);
+    expect(again.actions).toEqual([
+      { at: expect.any(String), text: expect.stringMatching(WAITS[fault][1]) },
+      { at: clock.now().toISOString(), text: 'Replayed: 1 record queued again.' },
+    ]);
+    await v.wait(10_000);
+    expect(v.deals()).toEqual([paid]);
+    const i = await v.incident();
+    expect(i.state).toBe('resolved');
+    expect(i.actions.slice(0, 2)).toEqual([again.actions[0], { ...again.actions[1], text: 'Replayed: 1 record queued again. The record got through.' }]);
+    expect((await v.feed()).filter((l) => l.text.startsWith('Replay ended')).map((l) => /got through\.$/.test(l.text))).toEqual([true, false]);
+  }, 60_000);
+
+it.each(['auth_expired', 'rate_limit', 'schema_drift'] as const)('HubSpot answers again but something else is wrong by then (%s): the replay says that, not that HubSpot does not answer', async (next) => {
+  const v = await visitor();
+  await v.fault('provider_down', true);
+  v.pay();
+  await v.wait(30_000);
+  const { id } = await v.incident('PROVIDER_OUTAGE');
+  await v.fault('provider_down', false);
+  await v.fault(next, true);
+  expect((await v.replay(id)).state).toBe('open');
+  for (let s = 0; s < 10; s++) {
+    await v.wait(1_000);
+    expect((await v.incident('PROVIDER_OUTAGE')).state).not.toBe('recovering');
+  }
+  expect((await v.incident('PROVIDER_OUTAGE')).actions.find((a) => a.at)!.text).toMatch(WAITS[next][1]);
+}, 60_000);
+
+it('a contact field is gone and the incident lists only a payment, whose customer is not in HubSpot yet: Open at every moment', async () => {
+  company = true;
+  const v = await visitor().finally(() => { company = false; });
+  v.world.hubspot.admin.archiveProperty('contacts', 'firstname');
+  const customer = v.world.stripe.admin.snapshot().customers.find((c) => !c.deleted && c.email && c.name !== 'Dara Whitlock')!.id;
+  const paid = v.world.stripe.admin.createSucceededPayment({ customer, amount: 4_900, currency: 'eur', description: 'Order 1' }).id;
+  await v.wait(20_000);
+  const { id } = await v.incident();
+  expect(await v.replay(id)).toMatchObject({ cause: 'SCHEMA_DRIFT', state: 'open', affected: [paid] });
+  for (let s = 0; s < 90; s++) {
+    await v.wait(1_000);
+    expect((await v.incident()).state, `after ${s + 1} s`).toBe('open');
+  }
+  expect((await v.incident()).actions[0]!.text).toMatch(WAITS.schema_drift[1]);
+  v.world.hubspot.admin.restoreProperty('contacts', 'firstname');
+  await v.wait(90_000);
+  expect((await v.incident()).state).toBe('resolved');
 }, 60_000);
 
 it('a replay of a record that is given up on again says so, and one before go-live says that it waits for that', async () => {
