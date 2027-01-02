@@ -293,7 +293,7 @@ it('Activity: an outage that ends in a refused login is not said to have left no
   await v.call('DELETE', '/api/lab/faults/auth_expired');
   await v.wait(60_000);
   expect(await v.unsynced()).toEqual([]);
-  expect((await resolved()).toSorted()).toEqual(['Resolved: Login expired. HubSpot accepts our login again and no change is waiting.', outage]);
+  expect((await resolved()).toSorted()).toEqual(['Resolved: Login expired. HubSpot accepts our login again and no change is waiting for that.', outage]);
 }, 60_000);
 
 it('Activity: two tabs that press one fault at the same moment get one line, and a replay links to its incident', async () => {

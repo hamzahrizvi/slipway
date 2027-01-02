@@ -107,7 +107,9 @@ interface Incident {
   affected: string[];           // Stripe ids of the records it touched
   // by Stripe id: "49.00 EUR from Ada Example", "49.00 EUR, no customer", or a customer's name. An id with nothing stored is left out
   about: Record<string, string>;
-  actions: string[];            // what was done, oldest first
+  // what was done, oldest first. `at`: when a replay was pressed, null for the others. The text of a replay says how it ended
+  // once that is known: "Replayed: 1 record queued again. The record got through."
+  actions: { text: string; at: string | null }[];
 }
 
 interface NightlyRun {
@@ -149,8 +151,8 @@ interface NightlyRun {
   stands beside it.
 - `feed` entries are full sentences. The UI adds nothing to them but the time and the kind, and makes an entry with an
   `incidentId` a link to that incident.
-- Besides what the visitor did, `feed` says once: that Slipway noticed an incident and that it was resolved; that events
-  came twice or out of order, for every time that fault is switched on (these raise no incident); and that a customer
+- Besides what the visitor did, `feed` says once: that Slipway noticed an incident and that it was resolved; how each replay
+  ended; that events came twice or out of order, for every time that fault is switched on (these raise no incident); and that a customer
   added or edited, or a payment, has reached HubSpot. Two changes to one record that arrive together get one line.
 - The line for a fault that is switched on ends with its `slow` text from `FAULTS`, for the three that take half a minute or
   a minute to be noticed.

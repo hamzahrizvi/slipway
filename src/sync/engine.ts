@@ -2,12 +2,12 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } from 'node:crypto';
 import { ProviderError } from '../core/types.ts';
 import type {
-  Attempt, Clock, ErrorClass, Evidence, FieldMap, Flow, HubSpotClient, HubSpotObject, HubSpotObjectType, HubSpotProperty, HttpResponse, MappingDoc,
+  Attempt, Cause, Clock, ErrorClass, Evidence, FieldMap, Flow, HubSpotClient, HubSpotObject, HubSpotObjectType, HubSpotProperty, HttpResponse, MappingDoc,
   Provider, StripeClient, StripeCustomer, StripeCustomerChange, StripeEvent, StripePaymentIntent, SyncEngine, TenantId, Transport,
 } from '../core/types.ts';
 import { withSystem, withTenant } from '../db/pool.ts';
 import type { Sql, Tx } from '../db/pool.ts';
-import { aboutMissing, diagnose } from '../diagnosis/diagnose.ts';
+import { aboutMissing, diagnose, replayEnded, stuckOn, WAITS_FOR } from '../diagnosis/diagnose.ts';
 import { applyMapping, CHANGEABLE, defaultMappings, oneWay, read } from '../mapping/mapping.ts';
 import { reconcile } from '../mapping/reconcile.ts';
 import type { Owner, Policy, Reconciled } from '../mapping/reconcile.ts';
@@ -29,6 +29,8 @@ export const SWEEP_GRACE_MS = 30_000;
 const TIMEOUT_VERDICT_MS = 60_000;
 /** The last line of an outage's or a rate limit's incident that ended in a refused key: jobs may still wait. */
 export const ENDED_REFUSED = 'Resolved: the provider answers again, but refuses our access.';
+/** Trouble that is over as soon as the provider answers our calls again. */
+const UNTIL_ANSWERED: Cause[] = ['AUTH_EXPIRED', 'PROVIDER_OUTAGE', 'RATE_LIMITED', 'AMBIGUOUS_TIMEOUT'];
 const KEEP_REJECTED_MS = 24 * 60 * 60_000;
 /**
  * The kinds of event Slipway follows. Stripe has some hundred more: the sweep asks for these only, or each of the others would
@@ -193,9 +195,22 @@ function undecided(attempts: Attempt[], provider: Provider, now: Date, held: boo
 const merged = (tx: Tx, more: string[] | ReturnType<Tx>) =>
   tx`array(select distinct r collate "C" from unnest(affected || ${more as string[]}::text[]) r order by 1)`;
 
-/** SQL for how the newest call to Stripe failed. Null when it did not, or when there was none. */
-const lastAtStripe = (tx: Tx, tenantId: TenantId) => tx`(
-  select error_class from attempts where tenant_id = ${tenantId} and provider = 'stripe' order by at desc, id desc limit 1)`;
+/** SQL for whether connection `c` is paused or on hold. */
+const onHold = (tx: Tx, now: Date, c = tx`c`) => tx`(${c}.status <> 'active' or coalesce(${c}.not_before > ${now}, false))`;
+
+/** SQL for whether the newest call over connection `c` was answered, so that the account takes our calls. True when there was none. */
+const answered = (tx: Tx) => tx`coalesce((
+  select a.error_class from attempts a where a.tenant_id = c.tenant_id and a.provider = c.provider
+  order by a.at desc, a.id desc limit 1), '') <> all(${NOT_TAKEN}::text[])`;
+
+/**
+ * SQL for whether job `j`, of a live customer, waits for the provider of connection `c`: that is on hold, or did not take the job's last
+ * call, or the job is for a record that incident `i` lists and has only its turn to wait for. One that the other connection (`o`)
+ * holds up does not, nor one whose last try failed there or was refused for what it asked.
+ */
+const waitsFor = (tx: Tx, now: Date) => tx`(${onHold(tx, now)} or (not ${onHold(tx, now, tx`o`)}
+  and case when j.last_error ~ '^(stripe|hubspot) ' then j.last_error ~ ('^' || c.provider || ' (' || ${NOT_TAKEN.join('|')}::text || ')')
+    else j.object_key = any(i.affected) end))`;
 
 /**
  * SQL for when connection `c` had its key refused, while that still stands: it is paused for it and no call got through
@@ -255,6 +270,12 @@ function namedEvent(body: string): string {
     return '';
   }
 }
+
+/**
+ * One press of Replay, as its incident keeps it. `action`: its line in `actions`. `ended` once it is known: `ok` when every
+ * record got through, and `how` in words.
+ */
+export interface Replay { at: string; action: number; records: string[]; ended?: { at: string; ok: boolean; how: string } }
 
 interface Link {
   /** The HubSpot id. */
@@ -705,6 +726,9 @@ export function createHandlers(deps: EngineDeps) {
           insert into sending (tenant_id, stripe_type, stripe_id, fields, to_stripe)
           values (${tenantId}, 'customer', ${id}, '{}', ${JSON.stringify(at.toStripe)}::text::json)`;
         if (!ownJob) await enqueue(tx, { tenantId, kind: 'customer', objectKey: id }, clock.now());
+      } else if (!ownJob) {
+        // A payment has done what the customer's own job was given up on for, so that one is no longer given up.
+        await tx`update jobs set state = 'done' where tenant_id = ${tenantId} and kind = 'customer' and object_key = ${id} and state = 'dead'`;
       }
       // Its job may be done, waiting, or lost with its event. Once it has run, it wakes this customer again.
       if (at.behind) await enqueue(tx, { tenantId, kind: 'customer', objectKey: at.behind }, clock.now());
@@ -813,7 +837,7 @@ export function createHandlers(deps: EngineDeps) {
 export function createSyncEngine(deps: EngineDeps, tenants: TenantId[]): SyncEngine {
   const { sql, clock } = deps;
   const rand = deps.rand ?? Math.random;
-  const { syncCustomer, syncPayment } = createHandlers(deps);
+  const { activeDoc, syncCustomer, syncPayment } = createHandlers(deps);
   // ponytail: failures in a row are counted in memory, per process. Move to the connections row when
   // more than one worker process shares a tenant. The sweep has a count of its own: its success says nothing about the
   // calls that jobs make, nor theirs about the event log.
@@ -898,6 +922,75 @@ export function createSyncEngine(deps: EngineDeps, tenants: TenantId[]): SyncEng
   }
 
   const sweepOf = (tenantId: TenantId) => `${tenantId}:sweep`;
+  /** A refused key is an answer of Stripe's, whoever was told: the sweeps without one are then no longer in a row. */
+  const endsCount = (tenantId: TenantId, e: ProviderError) => {
+    if (e.provider === 'stripe' && e.errorClass === 'auth') failures.delete(sweepOf(tenantId));
+  };
+
+  /** Why no job of this customer gets through now, as far as Slipway knows without a call. Null: nothing it knows of. */
+  const heldBy = async (tx: Tx, tenantId: TenantId, now: Date): Promise<string | null> => {
+    const [t] = await tx`select 1 from tenants where id = ${tenantId} and live_at is not null`;
+    if (!t) return WAITS_FOR.go_live();
+    const [c] = await tx<{ provider: Provider; status: string }[]>`
+      select provider, status from connections c where tenant_id = ${tenantId} and ${onHold(tx, now)} order by status = 'active', status, provider limit 1`;
+    return c ? WAITS_FOR[c.status === 'active' ? 'rate_limit' : c.status === 'paused_outage' ? 'outage' : 'auth'](c.provider) : null;
+  };
+
+  /**
+   * Whether HubSpot takes our calls now and has every field that these records need: asked when a replay is pressed, because Slipway
+   * may not have met the trouble yet, or not that it is over. Two calls at most. They say nothing about a record: how a replay ends,
+   * its jobs tell. Resolves `field` when one is missing, and the error's class when a call fails.
+   */
+  async function askHubSpot(tenantId: TenantId, records: string[]): Promise<'ready' | 'field' | ErrorClass> {
+    const hubspot = await quietHubSpot(deps, tenantId);
+    try {
+      for (const [flow, type] of [['customer_to_contact', 'contacts'], ['payment_to_deal', 'deals']] as const) {
+        // A payment writes its customer too when that is not in HubSpot yet, and only its job finds out.
+        if (type === 'deals' && records.every((id) => id.startsWith('cus_'))) continue;
+        const has = (await hubspot.listProperties(type)).map((p) => p.name);
+        const doc = await activeDoc(tenantId, flow);
+        const needs = [...doc.fields.map((f) => f.to), ...Object.keys(doc.constants ?? {}), ...OUR_PROPERTIES.filter((p) => p.type === type).map((p) => p.name)];
+        if (needs.some((f) => !has.includes(f))) return 'field';
+      }
+      return 'ready';
+    } catch (e) {
+      if (!(e instanceof ProviderError)) throw e;
+      return e.errorClass;
+    }
+  }
+
+  /**
+   * Notes how the replays ended of which that is known by now: every record got through, or what is left was given up on or waits
+   * for something that trying again does not bring. With none under way any more the incident is no longer recovering.
+   */
+  async function endReplays(tx: Tx, tenantId: TenantId, conflicts: string[], now: Date): Promise<void> {
+    const rows = await tx<{ id: string; cause: Cause; replays: Replay[] }[]>`
+      select id, cause, replays from incidents
+      where tenant_id = ${tenantId} and jsonb_path_exists(replays, '$[*] ? (!exists(@.ended))') for update`;
+    const held = rows.length ? await heldBy(tx, tenantId, now) : null;
+    for (const { id, cause, replays } of rows) {
+      for (const r of replays.filter((x) => !x.ended)) {
+        // Of each record the jobs that wait or run, or else how its last one ended.
+        const jobs = await tx<{ record: string; state: string; error: string | null }[]>`
+          select object_key as record, state, last_error as error from jobs j
+          where tenant_id = ${tenantId} and kind in ('customer', 'payment') and object_key = any(${r.records}::text[])
+            and (state in ('ready', 'running') or not exists (select 1 from jobs n where n.tenant_id = j.tenant_id
+              and n.object_key = j.object_key and n.kind = j.kind and (n.state in ('ready', 'running') or n.seq > j.seq)))`;
+        const why = jobs.filter((j) => j.state !== 'done')
+          .map((j) => ({ record: j.record, why: j.state === 'running' ? null : j.state === 'dead' ? stuckOn(j.error, true) : held ?? stuckOn(j.error, false) }));
+        if (why.some((x) => !x.why)) continue; // still under way
+        if (cause === 'EMAIL_CONFLICT') {
+          for (const record of r.records) if (conflicts.includes(record)) why.push({ record, why: WAITS_FOR.email() });
+        }
+        const stuck = new Set(why.map((x) => x.record)).size;
+        r.ended = { at: now.toISOString(), ok: !stuck, how: replayEnded(r.records.length, stuck, why[0]?.why ?? '') };
+      }
+      await tx`
+        update incidents set replays = ${tx.json(replays as never)},
+          state = case when state = 'recovering' and ${replays.every((r) => r.ended)} then 'open' else state end
+        where id = ${id}`;
+    }
+  }
 
   /**
    * After a refused login or a rate limit: resolves when the jobs may try again, or null for any other error. A refused
@@ -914,6 +1007,7 @@ export function createSyncEngine(deps: EngineDeps, tenants: TenantId[]): SyncEng
   async function onError(job: Job, workerId: string, e: unknown): Promise<void> {
     const now = clock.now();
     const message = e instanceof Error ? e.message : String(e);
+    if (e instanceof ProviderError) endsCount(job.tenantId, e);
     if (job.kind === 'probe') {
       // Still down: look again later. A probe never dies, the circuit would stay open for ever.
       // After a refused key the next one is due at once: it tries the key saved meanwhile, or ends without a call.
@@ -1039,6 +1133,7 @@ export function createSyncEngine(deps: EngineDeps, tenants: TenantId[]): SyncEng
       } catch (e) {
         // Trouble at Stripe is told by its incident. The checkpoint stays, so the next sweep lists the same events and more.
         if (!(e instanceof ProviderError)) throw e;
+        endsCount(tenantId, e);
         if (await hold(tenantId, e, clock.now())) return null;
         if (!NO_ANSWER.includes(e.errorClass)) throw e;
         failures.set(sweepOf(tenantId), (failures.get(sweepOf(tenantId)) ?? 0) + 1);
@@ -1075,7 +1170,8 @@ export function createSyncEngine(deps: EngineDeps, tenants: TenantId[]): SyncEng
       const due = tenants.filter((id) => now.getTime() - (lookedAt.get(id) ?? 0) >= FIELDS_EVERY_MS);
       const toLook = await withSystem(sql, async (tx) => {
         const crashed = reaped.length
-          ? await tx<{ id: string; tenant_id: string; object_key: string }[]>`select id, tenant_id, object_key from jobs where id = any(${reaped}::uuid[])`
+          ? await tx<{ id: string; tenant_id: string; record: string | null }[]>`
+            select id, tenant_id, case when kind in ('customer', 'payment') then object_key end as record from jobs where id = any(${reaped}::uuid[])`
           : [];
         const served = await tx<{ id: string }[]>`select id from tenants where id = any(${tenants}::uuid[])`;
         // `held`: a worker has the test call, or it was taken back from a stopped one (which sets run_at) less than a minute ago.
@@ -1139,7 +1235,7 @@ export function createSyncEngine(deps: EngineDeps, tenants: TenantId[]): SyncEng
             duplicateDeliveries: inbox.flatMap((r) => Array.from({ length: r.dupes }, () => seen(r))),
             outOfOrderEvents: fresh.filter((r) => r.out_of_order).map(seen),
             sweepRecovered: fresh.filter((r) => r.disposition === 'recovered' && !r.reason).map(seen),
-            expiredLeases: crashed.filter((j) => j.tenant_id === id).map((j) => ({ jobId: j.id, at: now, record: j.object_key })),
+            expiredLeases: crashed.filter((j) => j.tenant_id === id).map((j) => ({ jobId: j.id, at: now, record: j.record })),
             openCircuits: [
               ...paused.filter((c) => c.tenant_id === id).map((c) => c.provider),
               ...((failures.get(sweepOf(id)) ?? 0) >= CIRCUIT_AT ? ['stripe' as const] : []),
@@ -1186,30 +1282,38 @@ export function createSyncEngine(deps: EngineDeps, tenants: TenantId[]): SyncEng
             update incidents i set state = 'resolved', resolved_at = ${now}, actions = actions || ${ENDED_REFUSED}::text
             where tenant_id = ${id} and state <> 'resolved' and cause in ('PROVIDER_OUTAGE', 'RATE_LIMITED')
               and exists (select 1 from connections c where c.tenant_id = i.tenant_id and c.provider = i.provider and ${refusedAt(tx)} is not null)`;
+          await endReplays(tx, id, conflicts.map((c) => c.record), now);
           // A given-up record's incident closes when a later job for it went through, however busy the queue is.
           await tx`
             update incidents i set state = 'resolved', resolved_at = ${now}, actions = actions || 'Resolved: the record went through.'::text
             where tenant_id = ${id} and state <> 'resolved' and cause = 'GAVE_UP' and (
               select j.state from jobs j where j.tenant_id = ${id} and j.object_key = i.affected[1] and j.state in ('done', 'dead')
               order by j.seq desc limit 1) = 'done'`;
+          // These are about one provider and close once that one is well and no change waits for it, whatever else a change waits for.
+          // Well is: it has answered, not that no call was made since the last tick. Somebody always asks: the sweep at Stripe, and
+          // at HubSpot a job, a test call or the look at its fields. After a new signing secret the sweep still has to find what was
+          // rejected just before it: the same incident, not a second one.
+          await tx`
+            update incidents i set state = 'resolved', resolved_at = ${now}, actions = actions || 'Resolved: the cause is over and no change was waiting for it.'::text
+            from connections c join connections o on o.tenant_id = c.tenant_id and o.provider <> c.provider
+            where i.tenant_id = ${id} and i.state <> 'resolved' and c.tenant_id = i.tenant_id and c.provider = i.provider
+              and i.cause || ' ' || i.provider <> all(${findings.map((f) => `${f.cause} ${f.provider}`)}::text[])
+              and case when i.cause = 'SIGNATURE_MISMATCH' then c.webhook_secret_at <= ${new Date(now.getTime() - SWEEP_GRACE_MS)}
+                when i.cause = any(${UNTIL_ANSWERED}::text[]) then not ${onHold(tx, now)} and ${answered(tx)} else false end
+              and not exists (select 1 from jobs j join tenants t on t.id = j.tenant_id
+                where j.tenant_id = ${id} and j.state in ('ready', 'running') and j.kind in ('customer', 'payment')
+                  and t.live_at is not null and ${waitsFor(tx, now)})`;
           const busy = await tx`select 1 from jobs where tenant_id = ${id} and state in ('ready', 'running') limit 1`;
           if (busy.length) continue;
-          // After a new secret the sweep still has to find what was rejected just before it: the same incident, not a second one.
-          // Trouble at Stripe is over when Stripe has answered, not when no call was made since the last tick: the sweep asks.
           await tx`
             update incidents i set state = 'resolved', resolved_at = ${now}, actions = actions || 'Resolved: the cause was no longer seen and no job was waiting.'::text
-            where tenant_id = ${id} and state <> 'resolved' and cause <> 'GAVE_UP'
-              and not (cause = any(${findings.map((f) => f.cause)}::text[]))
-              and not (cause = 'SIGNATURE_MISMATCH' and exists (select 1 from connections c where c.tenant_id = i.tenant_id
-                and c.provider = i.provider and c.webhook_secret_at > ${new Date(now.getTime() - SWEEP_GRACE_MS)}))
-              and not (provider = 'stripe' and cause in ('AUTH_EXPIRED', 'PROVIDER_OUTAGE', 'RATE_LIMITED')
-                and coalesce(${lastAtStripe(tx, id)}, '') = any(${NOT_TAKEN}::text[]))`;
+            where tenant_id = ${id} and state <> 'resolved' and cause <> all(${['GAVE_UP', 'SIGNATURE_MISMATCH', ...UNTIL_ANSWERED]}::text[])
+              and not (cause = any(${findings.map((f) => f.cause)}::text[]))`;
         }
-        // Only where something is remembered or the open incident names a field, and not while HubSpot may not be called.
+        // Only where something is remembered, the open incident names a field or one waits for HubSpot to answer (a change that is held
+        // for Stripe does not ask it), and not while HubSpot may not be called.
         return tx<(Look & { tenant: TenantId })[]>`
-          select m.tenant_id as tenant, t.type, t."objectType", m.doc, l.oldest, l.waiting, i.named, coalesce((
-            select a.error_class from attempts a where a.tenant_id = m.tenant_id and a.provider = 'hubspot'
-            order by a.at desc, a.id desc limit 1) = any(${NOT_TAKEN}::text[]), false) as failing
+          select m.tenant_id as tenant, t.type, t."objectType", m.doc, l.oldest, l.waiting, i.named, not ${answered(tx)} as failing
           from mappings m
           join (values ('customer_to_contact', 'customer', 'contacts'), ('payment_to_deal', 'payment_intent', 'deals')) t (flow, type, "objectType") on t.flow = m.flow
           join connections c on c.tenant_id = m.tenant_id and c.provider = 'hubspot'
@@ -1219,8 +1323,10 @@ export function createSyncEngine(deps: EngineDeps, tenants: TenantId[]): SyncEng
           left join lateral (
             select missing_fields as named from incidents where tenant_id = m.tenant_id and cause = 'SCHEMA_DRIFT' and state <> 'resolved') i on true
           where m.tenant_id = any(${due}::uuid[]) and m.active
-            and (l.oldest is not null or exists (select 1 from unnest(i.named) f where f like t."objectType" || '._%'))
-            and c.status = 'active' and (c.not_before is null or c.not_before <= ${now})`;
+            and (l.oldest is not null or exists (select 1 from unnest(i.named) f where f like t."objectType" || '._%')
+              or (not ${answered(tx)} and exists (select 1 from incidents n where n.tenant_id = m.tenant_id and n.state <> 'resolved'
+                and n.provider = 'hubspot' and n.cause = any(${UNTIL_ANSWERED}::text[]))))
+            and not ${onHold(tx, now)}`;
       });
       for (const [tenantId, flows] of Map.groupBy(toLook, (r) => r.tenant)) {
         lookedAt.set(tenantId, now.getTime());
@@ -1253,18 +1359,42 @@ export function createSyncEngine(deps: EngineDeps, tenants: TenantId[]): SyncEng
     // Nothing is replayed from memory: each job reads the record from Stripe as it is now, and writes are keyed on
     // the Stripe id. So a replay cannot bring old data back or make a second record, whenever it is run.
     async replay(tenantId, incidentId) {
+      const find = async (tx: Tx) => (await tx<{ affected: string[]; replays: Replay[]; done: number }[]>`
+        select affected, replays, cardinality(actions) as done from incidents where id = ${incidentId} for update`)[0];
+      const [found, waits] = await withTenant(sql, tenantId, async (tx) => [await find(tx), await heldBy(tx, tenantId, clock.now())] as const);
+      if (!found) return null;
+      if (!found.affected.length) return 0;
+      // An outage or a rate limit of HubSpot's may be over since Slipway last asked. Only HubSpot knows.
+      const passing = [WAITS_FOR.outage('hubspot'), WAITS_FOR.rate_limit('hubspot')];
+      const answer = !waits || passing.includes(waits) ? await askHubSpot(tenantId, found.affected) : null;
+      const answers = answer === 'ready' || answer === 'field';
       const now = clock.now();
       return withTenant(sql, tenantId, async (tx) => {
-        const [incident] = await tx<{ affected: string[] }[]>`select affected from incidents where id = ${incidentId} for update`;
+        const incident = await find(tx);
         if (!incident) return null;
-        const records = incident.affected;
-        if (!records.length) return 0;
+        const { affected: records, replays, done } = incident;
         for (const id of records) {
           await enqueue(tx, { tenantId, kind: id.startsWith('cus_') ? 'customer' : 'payment', objectKey: id }, now);
         }
+        // What an earlier try ran into says nothing about this replay (endReplays).
+        await tx`update jobs set last_error = null where state = 'ready' and kind in ('customer', 'payment') and object_key = any(${records}::text[])`;
+        if (waits && answers) {
+          // As after a test call that got through: the jobs may go now.
+          await tx`
+            update connections set not_before = null, status = case when status = 'paused_outage' then 'active' else status end
+            where provider = 'hubspot'`;
+        }
+        let why = await heldBy(tx, tenantId, now);
+        if (why && passing.includes(why)) { // still, or by now for another reason
+          if (answer === 'auth' || answer === 'rate_limit') why = WAITS_FOR[answer]('hubspot');
+          else if (NO_ANSWER.some((x) => x === answer)) why = WAITS_FOR.outage('hubspot');
+        }
+        const replay: Replay = { at: now.toISOString(), action: done, records };
+        if (why) replay.ended = { at: replay.at, ok: false, how: replayEnded(records.length, records.length, why) };
         await tx`
           update incidents set actions = actions || ${`Replayed: ${records.length} record${records.length === 1 ? '' : 's'} queued again.`}::text,
-            state = case when state = 'open' then 'recovering' else state end
+            replays = ${tx.json([...replays, replay] as never)},
+            state = case when state = 'resolved' then state when ${answer === 'ready' && !why} then 'recovering' else 'open' end
           where id = ${incidentId}`;
         await tx`
           insert into audit_log (tenant_id, actor, action, detail, at)

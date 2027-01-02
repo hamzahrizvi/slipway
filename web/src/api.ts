@@ -70,8 +70,8 @@ export interface Incident {
   affected: string[];
   /** Whose each of them is, in words, by Stripe id. One that Slipway has no stored event about is left out. */
   about: Record<string, string>;
-  /** What was done about it, oldest first. */
-  actions: string[];
+  /** What was done about it, oldest first. `at` is the time of a replay, whose text says how it ended once that is known. */
+  actions: { text: string; at: string | null }[];
 }
 
 export interface NightlyRun {
@@ -334,7 +334,7 @@ export function createDemoApi(): Api {
     {
       id: 'inc_0007', ...FAULT_TRUTH.rate_limit, state: 'resolved', detectedAt: iso(26 * HOUR), resolvedAt: iso(26 * HOUR - 40_000),
       summary: INCIDENT_TEXT.rate_limit![0], fix: INCIDENT_TEXT.rate_limit![1], affected: ['cus_1002', 'pi_0902'],
-      actions: ['Held 2 jobs for 40 seconds, the time HubSpot asked for.', 'Ran both jobs again. Both records are in sync.'],
+      actions: ['Held 2 jobs for 40 seconds, the time HubSpot asked for.', 'Ran both jobs again. Both records are in sync.'].map((text) => ({ text, at: null })),
     },
   ];
 
@@ -386,7 +386,7 @@ export function createDemoApi(): Api {
     if (!inc) return;
     inc.state = 'resolved';
     inc.resolvedAt = iso();
-    inc.actions.push(action);
+    inc.actions.push({ text: action, at: null });
   };
 
   /** At most one waiting job per record, as in the real queue: a second change rides on the first job. */
@@ -577,7 +577,7 @@ export function createDemoApi(): Api {
       if (!inc) return Promise.reject(new Error('No such incident.'));
       for (const rec of inc.affected) enqueue({ kind: rec.startsWith('cus_') ? 'customer' : 'payment', id: rec, runAt: Date.now() + 600, held: null, retry: null });
       const text = `Replayed ${inc.affected.length} affected records. Writes are keyed on the Stripe id, so a replay cannot create a second record.`;
-      inc.actions.push(text);
+      inc.actions.push({ text, at: iso() });
       say('action', `Incident ${inc.id}: ${text}`, inc.id);
       return out(withNames(inc));
     },

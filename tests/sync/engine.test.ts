@@ -132,12 +132,12 @@ it('an expired login affects every record that waits for it, and says what was d
   expect(await read()).toMatchObject({ state: 'open', affected: [...ids].sort(), actions: [] });
   // Too early: the login is still refused. The jobs wait, and nothing is lost by trying.
   expect(await w.engine.replay(w.tenantId, (await read()).id)).toBe(3);
-  expect((await read()).state).toBe('recovering');
+  expect((await read()).state).toBe('open');
   await w.cure('auth_expired');
   await w.settle();
   expect(await read()).toMatchObject({
     state: 'resolved',
-    actions: ['Replayed: 3 records queued again.', 'HubSpot was reconnected with new credentials.', 'Resolved: the cause was no longer seen and no job was waiting.'],
+    actions: ['Replayed: 3 records queued again.', 'HubSpot was reconnected with new credentials.', 'Resolved: the cause is over and no change was waiting for it.'],
   });
   expect(checkWorld(w)).toEqual({ lost: [], duplicated: [], mismatched: [] });
   expect(await db.admin`select 1 from audit_log where tenant_id = ${w.tenantId} and action = 'incident.replay'`).toHaveLength(1);
