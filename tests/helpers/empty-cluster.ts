@@ -5,8 +5,8 @@
 // nearly 2 minutes while other tests run, copying one takes seconds either way. So it is made once per checkout and
 // kept in node_modules, where `npm ci` clears it.
 // And the databases that the last run left to be dropped are dropped, and the folders that cut-off runs left are removed.
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
-import { rm } from 'node:fs/promises';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { copyFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { TestProject } from 'vitest/node';
@@ -32,8 +32,13 @@ export default async function setup(project: TestProject): Promise<void> {
 }
 
 /** Puts a cluster with nothing in it but the superuser postgres (password postgres) at `to`. */
-export function copyEmptyCluster(to: string): void {
-  cpSync(path.join(CACHE, readFileSync(FINISHED, 'utf8'), 'data'), to, { recursive: true });
+export async function copyEmptyCluster(to: string): Promise<void> {
+  const from = path.join(CACHE, readFileSync(FINISHED, 'utf8'), 'data');
+  const all = readdirSync(from, { recursive: true, withFileTypes: true }).map((e) => ({ folder: e.isDirectory(), name: path.relative(from, path.join(e.parentPath, e.name)) }));
+  mkdirSync(to, { recursive: true });
+  for (const { name } of all.filter((e) => e.folder)) mkdirSync(path.join(to, name), { recursive: true });
+  // Side by side: one after another the thousand files take three times as long, and cpSync holds up the tests beside this one.
+  await Promise.all(all.filter((e) => !e.folder).map(({ name }) => copyFile(path.join(from, name), path.join(to, name))));
   chmodSync(to, 0o700); // a copy is readable by others on Linux, and Postgres will not start from such a folder
 }
 

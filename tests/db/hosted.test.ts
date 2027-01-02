@@ -56,12 +56,13 @@ async function edge(server: string): Promise<number> {
   return (gate.address() as AddressInfo).port;
 }
 
-test('set up online, the product signs in with its own password and those of the first migration are refused', { timeout: 120_000 }, async () => {
+// It waits for a database server of its own to start and for the product to start on it twice: 127 and 128 seconds on a busy PC.
+test('set up online, the product signs in with its own password and those of the first migration are refused', { timeout: 300_000 }, async () => {
   const databaseDir = mkdtempSync(hostedFolder());
   const port = await freePort();
   const data = path.join(databaseDir, 'data');
   const log = path.join(databaseDir, 'server.log');
-  copyEmptyCluster(data);
+  await copyEmptyCluster(data);
   onTestFinished(async () => {
     // Not the package's own stop(): it kills process by process, and a child the server starts meanwhile stays behind and keeps the folder.
     await pgCtl(['stop', '-w', '-m', 'immediate', '-D', data]);
